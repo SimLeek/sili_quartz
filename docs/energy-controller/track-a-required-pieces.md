@@ -251,6 +251,11 @@ Candidates, cheapest first:
 
 ### Decisions of 2026-11-29 (user)
 
+- **Branch scope:** research/energy-controller is ready for review once the
+  recurrence checks (intention carriers on the selected drives) are running
+  or done. Direction after it: a self-supervised system learning on games,
+  then small robots (robot_network) and applications such as KiCad.
+
 - **Deviation is reported, not used to decide.** A different training
   method should move away from the behaviour-cloned base. While curiosity
   trains the input side, the goal is an input system that looks at and

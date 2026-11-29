@@ -581,3 +581,11 @@ reflex add-on is viable; if not, a latency-reduction plan: better hardware,
 and FPGA accelerators with direct IO access (owned), which can also hold a
 large supermimic model (many trained fast responses). Size the supermimic
 model first.
+
+## Backlog (not blockers)
+
+- **Sound input:** robot_network already takes mic and desktop audio; feed it
+  to the model. Useful in many games (footsteps, mobs, cues off screen).
+- **Sound output:** speakers on most robots and the computer; TTS or straight
+  from the transformer's output. Worth doing once something outside the AI
+  actually reacts to sound.
