@@ -314,6 +314,9 @@ def player_state() -> dict:
 CLOSE_CLASSES = {"pcmanfm", "thunar", "nautilus", "firefox", "navigator", "chromium", "google-chrome"}
 DESKTOP_NAMES = {"pcmanfm"}  # pcmanfm's own desktop window: never close
 PRISM_KEEP_PREFIXES = ("Console window", "Prism Launcher")  # Prism's main and console windows
+# Session dialogs the agent must never reach: on 2026-11-29 it opened the desktop's logout dialog
+# (lxsession-logout) and pressed Space on "Shut down", powering the machine off mid-run.
+POWER_DIALOG_CLASSES = ("lxsession", "xfce4-session", "gnome-session", "lxqt-leave")
 
 
 def _xdo(*args) -> str:
@@ -329,16 +332,21 @@ def focus_guard() -> list[str]:
     for w in _xdo("search", "--onlyvisible", "--name", ".").split():
         cls, name = _xdo("getwindowclassname", w).lower(), _xdo("getwindowname", w)
         prism_dialog = cls == "prismlauncher" and not name.startswith(PRISM_KEEP_PREFIXES)
-        if (cls in CLOSE_CLASSES and name not in DESKTOP_NAMES) or prism_dialog:
+        power_dialog = cls.startswith(POWER_DIALOG_CLASSES) or "logout" in name.lower() or "shut down" in name.lower()
+        if power_dialog:
+            subprocess.run(["pkill", "-f", "[l]xsession-logout"])
+        if (cls in CLOSE_CLASSES and name not in DESKTOP_NAMES) or prism_dialog or power_dialog:
             _xdo("windowclose", w)
             did.append(f"closed {cls}: {name[:60]}")
     ids = _xdo("search", "--name", "^Minecraft").split()
     if ids:
         mc = ids[0]
-        if _xdo("getactivewindow") != mc:
+        active = _xdo("getactivewindow")
+        if active != mc:
+            who = f"{_xdo('getwindowclassname', active)}: {_xdo('getwindowname', active)[:60]}" if active else "none"
             _xdo("windowmap", mc)
             _xdo("windowactivate", mc)
-            did.append("re-activated the game window")
+            did.append(f"re-activated the game window (focus was on {who})")
     return did
 
 
