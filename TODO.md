@@ -576,12 +576,17 @@ and in combination where they are not mutually exclusive:
 Offline replay of a run's frames through a checkpoint on the streaming policy,
 on the trained checkpoint and the base (control):
 1. State response vs input change: per-decision state change against frame
-   change (correlation), and coherence on static vs changing screens.
+   change (correlation), and coherence on static vs changing screens. Zero
+   correlation (ignores input) and a state that only copies the latest frame
+   are failures. On predictable input, stability should depend on energy:
+   low energy keeps the state (and the agent) there, high energy should
+   drift and escape (boredom). So state change on static screens is read
+   against the logged energy at that moment, not expected to be zero.
 2. Surprise on spliced transitions (violation of expectation; IntPhys, PLATO):
    state jump and prediction error on never-recorded cuts between two streams
    vs on recorded transitions. A gap is a candidate surprise signal.
-3. State swap / reset mid-replay: how much the next actions change (is the
-   state used, not just informative).
+3. State swap / reset mid-replay: should give surprise (as in 2) and change
+   the next actions (the policy uses the state, not just carries it).
 4. Lag decoding: linear probes for the action / frame features k decisions
    back (memory capacity curve).
 5. Perturbation decay: timescale of a one-off state nudge (a log needs ~8).
