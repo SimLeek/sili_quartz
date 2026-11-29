@@ -553,3 +553,31 @@ Cost axis: steps to 0.95 vs full BPTT ×5–10 at gap 16; at gap 64 BPTT 3/3
 by 250, e-BPTT 1/3 by 750 and 2/3 stuck ~0.4 (cost grows with gap).
 Open: clean in-window test (episode inside one chunk); more steps / seeds
 at gap 64; larger d for the wall-time saving.
+
+## Track A: intention carriers (from 2026-11-28/29)
+
+The agent decides every ~0.36 s and carries almost no intention to the next
+decision (steady-LB runs: median 1 decision; a log needs ~8). Candidates,
+tested on the drive generation's overall winner plus the SVD-outlier drives,
+and in combination where they are not mutually exclusive:
+1. Short thoughts kept in the stream (`--think-tokens`, the length knob;
+   actor side built, trainer side in progress).
+2. Qwen3.5's own recurrent state (18 Gated DeltaNet layers, already carried
+   across every decision by the streaming actor): train it, by starting each
+   trainer window from the actor's saved state (as with energy snapshots) and
+   then credit across windows.
+3. A longer KV window for the 6 full-attention layers (streaming already).
+4. A slower decision model, updated less often (also trained by backprop),
+   added into a block's output of the fast model: the hippocampus idea at a
+   smaller scale and rate.
+
+## Latency (last: after everything above)
+
+Measure the end-to-end loop with no model compute: GStreamer capture ->
+frame at the actor -> action out -> change visible on screen. Logged now:
+frame age at decision start median 16 ms (p90 31 ms); model 356 ms (prefill
+113, decode 242). If the no-model loop is low enough, a fast "supermimic"
+reflex add-on is viable; if not, a latency-reduction plan: better hardware,
+and FPGA accelerators with direct IO access (owned), which can also hold a
+large supermimic model (many trained fast responses). Size the supermimic
+model first.

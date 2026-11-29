@@ -297,6 +297,23 @@ USER_TEXT = "current game screen"
 # one token), so a prefill ending in ">" makes moving left impossible.
 PREFILL_DIRECT = "<think>\n\n</think>\n\n<|action_start|"
 PREFILL_REASONING = "<think>"
+# Short thoughts (think_tokens > 0): the turn is prefilled "<think>" (the template trims the
+# newline), "\n" is fed, up to think_tokens words are sampled (thought_vocab), then the close and
+# the action tag are fed: THINK_CLOSE, or THINK_AFTER_END if the model closed the thought itself.
+THINK_OPEN = "\n"
+THINK_CLOSE = "\n</think>\n\n<|action_start|"
+THINK_AFTER_END = "\n\n<|action_start|"
+
+
+def thought_vocab(tokenizer) -> list[int]:
+    """Token ids a short thought may use: words of ASCII letters with an optional
+    leading space, plus </think> (so the length is the model's choice, up to the
+    budget). No digits, punctuation or newlines: those merge with neighbours
+    when the template's text is tokenized again, and the trainer must see
+    exactly the tokens the actor sampled."""
+    pat = re.compile(r"^ ?[A-Za-z]+$")
+    ids = [i for i in range(len(tokenizer)) if pat.match(tokenizer.decode([i]))]
+    return ids + [tokenizer.convert_tokens_to_ids("</think>")]
 ACTION_END = "<|action_end|>"
 
 
@@ -317,11 +334,13 @@ class GameScalingPolicy:
 
     def __init__(self, model, processor, system_prompt: str, history_len: int = 5,
                  reasoning: bool = False, temperature: float = 1.0, max_new_tokens: int | None = None,
-                 session_turns: int = 0, generator=None, fast_decode: bool = False, max_len: int = 16384):
+                 session_turns: int = 0, generator=None, fast_decode: bool = False, max_len: int = 16384,
+                 think_tokens: int = 0):
         self.model, self.processor, self.system = model, processor, system_prompt
         self.history_len = history_len
         self.turns: list = []  # (frame, assistant content) for the current session
-        self.prefill = PREFILL_REASONING if reasoning else PREFILL_DIRECT
+        self.think_tokens = think_tokens
+        self.prefill = PREFILL_REASONING if (reasoning or think_tokens) else PREFILL_DIRECT
         self.temperature = temperature
         self.logit_post = None  # callable(logits) -> logits before sampling, e.g. output energy
         self.grammar = None  # ActionGrammar: sample only completions that parse
@@ -334,7 +353,21 @@ class GameScalingPolicy:
             from sili_quartz.fast_decode import GraphDecoder
 
             self.vocab = action_vocab(self.tok)
-            self.decoder = GraphDecoder(model, max_len=max_len, vocab_ids=self.vocab)
+            ids = list(self.vocab)  # the decoder's head: the action vocabulary first, then thought words
+            if think_tokens:
+                import torch
+
+                have = set(ids)
+                self.thought_ids = thought_vocab(self.tok)
+                ids += [t for t in self.thought_ids if t not in have]
+                where = {t: i for i, t in enumerate(ids)}
+                self.think_idx = torch.tensor([where[t] for t in self.thought_ids], device=model.device)
+                self.think_end_id = self.tok.convert_tokens_to_ids("</think>")
+                self.open_ids = self.tok.encode(THINK_OPEN, add_special_tokens=False)
+                self.close_ids = self.tok.encode(THINK_CLOSE, add_special_tokens=False)
+                self.after_end_ids = self.tok.encode(THINK_AFTER_END, add_special_tokens=False)
+            self.dvocab = ids
+            self.decoder = GraphDecoder(model, max_len=max_len, vocab_ids=ids)
         self._reset_session()
         self.last_seconds: float | None = None
         self.last_prompt_tokens: int | None = None
@@ -342,6 +375,9 @@ class GameScalingPolicy:
         self.last_reused: bool = False
         self.sampled_logp: list[float] = []  # per sampled token, the last decision
         self.sampled_tokens: list[int] = []
+        self.thought_tokens: list[int] = []  # the last decision's sampled thought tokens and log-probs
+        self.thought_logp: list[float] = []
+        self.think_text: str | None = None  # everything fed after "<think>\n" up to "<|action_start|"
 
     @property
     def history(self):
@@ -448,7 +484,7 @@ class GameScalingPolicy:
         dec = self.decoder
         dec.load(self.cache, len(self.cache_ids), int(self.rope_delta.flatten()[0]))
         vocab = self.vocab
-        logits = logits[0, dec.vocab_ids]
+        logits = logits[0, dec.vocab_ids][:len(vocab)]
         made: list[int] = []
         self.sampled_logp, self.sampled_tokens = [], made
         text = ""
@@ -466,7 +502,7 @@ class GameScalingPolicy:
                 break
             self.cache_ids.append(token)
             self.mm_types.append(0)
-            logits = dec.step(token)[0]
+            logits = dec.step(token)[0][:len(vocab)]
         dec.store(self.cache)
         # the final token is not in the cache: keep the text the cache holds
         held = self.tok.decode(made[:-1], skip_special_tokens=False)
@@ -550,10 +586,10 @@ class StreamingPolicy(GameScalingPolicy):
 
     def __init__(self, model, processor, system_prompt: str, kv_window: int | None = None,
                  history_len: int = 5, temperature: float = 1.0, generator=None, max_len: int = 8192,
-                 max_new_tokens: int | None = None, keep_transcript: bool = False):
+                 max_new_tokens: int | None = None, keep_transcript: bool = False, think_tokens: int = 0):
         super().__init__(model, processor, system_prompt, history_len=history_len, temperature=temperature,
                          max_new_tokens=max_new_tokens, session_turns=0, generator=generator,
-                         fast_decode=True, max_len=max_len)
+                         fast_decode=True, max_len=max_len, think_tokens=think_tokens)
         from PIL import Image
 
         dummy = Image.new("RGB", (64, 64))
@@ -618,7 +654,7 @@ class StreamingPolicy(GameScalingPolicy):
                 torch.cuda.synchronize(dev)
             t1 = time.perf_counter()
             completion, fed = self._decode_stream(out.logits[0, -1])
-        action = parse_action(self.prefill + completion)
+        action = parse_action(PREFILL_DIRECT + completion)
         self.turns.append((None, action.text))
         self.turns = self.turns[-self.history_len:]
         if first:
@@ -639,6 +675,10 @@ class StreamingPolicy(GameScalingPolicy):
         dec = self.decoder
         dec.load(self.cache, self.kv_len, self.next_pos - self.kv_len)
         logits = logits[dec.vocab_ids]
+        fed_think = 0
+        if self.think_tokens:
+            logits, fed_think = self._think(logits)
+        logits = logits[:len(self.vocab)]
         made: list[int] = []
         self.sampled_logp, self.sampled_tokens = [], made
         text = ""
@@ -654,8 +694,8 @@ class StreamingPolicy(GameScalingPolicy):
                     text.count(";") >= STEPS and "<" in text.rsplit(";", 1)[-1]) or (
                     self.grammar is not None and action_prefix_state(gtext) == "done"):
                 break
-            logits = dec.step(token)[0]
-        fed = len(made) - 1
+            logits = dec.step(token)[0][:len(self.vocab)]
+        fed = len(made) - 1 + fed_think
         dec.store(self.cache)
         self.kv_len += fed
         self.next_pos += fed
@@ -668,6 +708,41 @@ class StreamingPolicy(GameScalingPolicy):
             text = text + ACTION_END  # ran out of tokens: close it so the template stays well-formed
         self.owed = text[len(held):] if text.startswith(held) else ACTION_END
         return text, fed
+
+    def _think(self, logits):
+        """The thought phase on the decoder (logits: the decoder head's, after
+        "<think>"): feed "\n", sample up to think_tokens words from
+        thought_vocab (all fed), then feed the close and the action tag.
+        Returns the head's logits for the first action token and how many
+        tokens were fed."""
+        import torch
+
+        dec = self.decoder
+        fed = 0
+        for t in self.open_ids:
+            logits = dec.step(t)[0]
+            fed += 1
+        made, lps = [], []
+        for _ in range(self.think_tokens):
+            lg = logits[self.think_idx].float()
+            logp = (lg / self.temperature).log_softmax(-1) if self.temperature > 0 else lg.log_softmax(-1)
+            i = int(torch.multinomial(logp.exp(), 1, generator=self.generator)) if self.temperature > 0 else int(lg.argmax())
+            token = self.thought_ids[i]
+            made.append(token)
+            lps.append(float(logp[i]))
+            logits = dec.step(token)[0]
+            fed += 1
+            if token == self.think_end_id:
+                break
+        closed = bool(made) and made[-1] == self.think_end_id
+        for t in (self.after_end_ids if closed else self.close_ids):
+            logits = dec.step(t)[0]
+            fed += 1
+        self.thought_tokens, self.thought_logp = made, lps
+        self.think_text = self.tok.decode(made, skip_special_tokens=False) + (THINK_AFTER_END if closed else THINK_CLOSE)
+        if self.keep_transcript:
+            self.transcript.append(THINK_OPEN + self.think_text)
+        return logits, fed
 
 
 def torch_cat_keep(x, head: int, tail: int):

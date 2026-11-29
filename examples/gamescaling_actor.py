@@ -67,7 +67,7 @@ class ReplayRandomPolicy:
 
 
 def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, temperature: float,
-                fast: bool = True, session_turns: int = 30, init: Path | None = None):
+                fast: bool = True, session_turns: int = 30, init: Path | None = None, think_tokens: int = 0):
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     processor = AutoProcessor.from_pretrained(model_dir)
@@ -78,7 +78,9 @@ def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, t
         print(f"init: {load_checkpoint(model, init)} tensors from {init}", flush=True)
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
     if fast:
-        return StreamingPolicy(model, processor, system, history_len=history, temperature=temperature)
+        return StreamingPolicy(model, processor, system, history_len=history, temperature=temperature,
+                               think_tokens=think_tokens)
+    assert not think_tokens, "--think-tokens needs the streaming policy"
     return GameScalingPolicy(model, processor, system, history_len=history, temperature=temperature)
 
 
@@ -128,6 +130,9 @@ def main():
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
     ap.add_argument("--history", type=int, default=5)
     ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--think-tokens", type=int, default=0,
+                    help="short thoughts: up to this many words before each action, kept in the stream (and so in "
+                         "the history) and trained with the action (0 = no thought, the model card's direct mode)")
     ap.add_argument("--decisions", type=int, default=0, help="stop after this many (0 = no limit)")
     ap.add_argument("--seconds", type=float, default=0.0, help="stop after this long (0 = no limit)")
     ap.add_argument("--log", type=Path, default=None)
@@ -163,7 +168,8 @@ def main():
         policy = ReplayRandomPolicy(a.random_from, a.seed)
     else:
         policy = load_policy(a.model, a.device, getattr(torch, a.dtype), a.history, a.temperature,
-                             fast=not a.slow, session_turns=0 if a.slow else 30, init=a.init)
+                             fast=not a.slow, session_turns=0 if a.slow else 30, init=a.init,
+                             think_tokens=a.think_tokens)
     if a.grammar and not a.random_from:
         from sili_quartz.gamescaling import ActionGrammar
 
@@ -254,6 +260,10 @@ def main():
             if getattr(policy, "sampled_tokens", None):
                 row["sampled"] = list(policy.sampled_tokens)
                 row["sampled_logp"] = [round(v, 5) for v in policy.sampled_logp]
+            if getattr(policy, "think_tokens", 0):
+                row["think_text"] = policy.think_text
+                row["thought"] = list(policy.thought_tokens)
+                row["thought_logp"] = [round(v, 5) for v in policy.thought_logp]
             if applier is not None:
                 row["synced_updates"] = applier.applied_updates
             if energy is not None:
