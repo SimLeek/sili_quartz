@@ -2,7 +2,7 @@
 usage: python3 select_sibling.py TAG1 TAG2 ...  -> prints "WINNER <tag>" (or "WINNER none") and one line per sibling.
 Health (absolute, against the untouched model): at least half the scorecard windows healthy (no severe flag vs
 Root_g), repertoire distinct keys >= 0.7 x 13 and LB share <= 0.6, no active fan-in damage pattern. Among the healthy,
-the highest input coherence wins; ties go to the smaller median deviation."""
+the highest input coherence wins; ties go to the larger share of healthy windows (deviation is reported only)."""
 import json, os, sys
 E = os.path.expanduser("~/runs/eval")
 BASE_KEYS, BASE_DRIVE, BASE_OVERLAP = 13, 18.57, 0.188
@@ -25,13 +25,14 @@ for base, tags in groups.items():
             healthy &= rp["distinct_keys"] >= 0.7 * BASE_KEYS and rp["lb_share"] <= 0.6
         if fa:
             healthy &= not (fa["mean_drive"] < 0.9 * BASE_DRIVE and fa["mean_overlap"] > BASE_OVERLAP + 0.01)
-        vals.append((healthy, (rp or {}).get("coherence", 0.0) or 0.0, sc.get("median_deviation") or 99.0))
-        print(f"  {tag}: healthy={healthy} coherence={vals[-1][1]} deviation={vals[-1][2]} "
+        vals.append((healthy, (rp or {}).get("coherence", 0.0) or 0.0, sc["healthy_windows"] / max(1, sc["windows"]),
+                     sc.get("median_deviation")))
+        print(f"  {tag}: healthy={healthy} coherence={vals[-1][1]} deviation={vals[-1][3]} (reported only) "
               f"windows={sc['healthy_windows']}/{sc['windows']} keys={(rp or {}).get('distinct_keys')} "
               f"lb={(rp or {}).get('lb_share')} drive={(fa or {}).get('mean_drive')}")
     if not vals:
         print(f"  {base}: no run"); continue
-    rows.append((all(v[0] for v in vals), sum(v[1] for v in vals) / len(vals), -sum(v[2] for v in vals) / len(vals), base))
+    rows.append((all(v[0] for v in vals), sum(v[1] for v in vals) / len(vals), sum(v[2] for v in vals) / len(vals), base))
 ok = sorted([r for r in rows if r[0]], reverse=True)
 print("WINNER " + (ok[0][3] if ok else "none"))
 print("RUNNERUP " + (ok[1][3] if len(ok) > 1 else "none"))

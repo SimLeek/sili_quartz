@@ -249,6 +249,29 @@ Candidates, cheapest first:
    decisions, or Titans memory-as-weights): the agent-memory bet; no large
    context needed.
 
+### Decisions of 2026-11-29 (user)
+
+- **Deviation is reported, not used to decide.** A different training
+  method should move away from the behaviour-cloned base. While curiosity
+  trains the input side, the goal is an input system that looks at and
+  learns everything it can, not play that stays close to the base. Coherence
+  (actions depend consistently on the screen) and the two-sided severe flags
+  decide; `decide_node.py`, `select_sibling.py` and `margin_check.py` changed
+  accordingly (same winner and runner-up for this generation).
+- **Curiosity first:** empowerment and other world-model-dependent RL need a
+  good world model before they can work; curiosity is what builds it.
+- **Recurrent intention (option 2) must not train on zero state.** Each
+  trainer window starts from the actor's saved recurrent state. Without BPTT
+  or e-BPTT this trains reading the state (listening); writing (storing) is
+  only trained stochastically, by luck. e-BPTT and others optimize that later.
+- **Supermimic:** frame age is low (median 16 ms), promising for a fast
+  reflex add-on, but Minecraft can't use it; that needs other games. Getting
+  better at Minecraft comes first.
+- **The agent may not power off its body:** a polkit rule on Bee denies
+  power-off, reboot, suspend and hibernate to user Bee (root unaffected), and
+  the watcher closes the logout dialog on sight. On 2026-11-29 the agent
+  powered Bee off through that dialog mid-run.
+
 ### Random-init checks (queue 25, after the drive generation)
 
 The base model is behaviour-cloned and near optimal, so a method can look good
