@@ -571,6 +571,22 @@ and in combination where they are not mutually exclusive:
    added into a block's output of the fast model: the hippocampus idea at a
    smaller scale and rate.
 
+### Grading recurrence (`tools/recurrence_probe.py`, to build)
+
+Offline replay of a run's frames through a checkpoint on the streaming policy,
+on the trained checkpoint and the base (control):
+1. State response vs input change: per-decision state change against frame
+   change (correlation), and coherence on static vs changing screens.
+2. Surprise on spliced transitions (violation of expectation; IntPhys, PLATO):
+   state jump and prediction error on never-recorded cuts between two streams
+   vs on recorded transitions. A gap is a candidate surprise signal.
+3. State swap / reset mid-replay: how much the next actions change (is the
+   state used, not just informative).
+4. Lag decoding: linear probes for the action / frame features k decisions
+   back (memory capacity curve).
+5. Perturbation decay: timescale of a one-off state nudge (a log needs ~8).
+1-3 gate the recurrence checks; 4-5 are diagnostics.
+
 ## Latency (last: after everything above)
 
 Measure the end-to-end loop with no model compute: GStreamer capture ->
