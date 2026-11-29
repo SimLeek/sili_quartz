@@ -609,9 +609,14 @@ model first.
 
 - **Sound input:** robot_network already takes mic and desktop audio; feed it
   to the model. Useful in many games (footsteps, mobs, cues off screen).
-- **Energy-level input:** if the energy dose ever varies, tell the model its
-  level (a system-prompt line, only when it changes, and/or an input neuron
-  that follows it) so it can react; until then it acts for its trained dose.
+- **Varying energy dose = homeostasis:** sleep homeostasis, GPU-temperature
+  homeostasis, surprise/learning homeostasis. Pair it with the sleep-annealing
+  notes (sili_peridot: energy forced firing as stochastic annealing, with
+  WeightRenorm, reversed rank collapse) and look at annealing again there,
+  now that energy is also a working curiosity signal. Once the dose varies,
+  tell the model its level (a system-prompt line, only when it changes,
+  and/or an input neuron that follows it) so it can react; until then it
+  acts for its trained dose.
 - **Sound output:** speakers on most robots and the computer; TTS or straight
   from the transformer's output. Worth doing once something outside the AI
   actually reacts to sound.
