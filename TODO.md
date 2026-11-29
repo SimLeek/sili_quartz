@@ -580,8 +580,10 @@ on the trained checkpoint and the base (control):
    correlation (ignores input) and a state that only copies the latest frame
    are failures. On predictable input, stability should depend on energy:
    low energy keeps the state (and the agent) there, high energy should
-   drift and escape (boredom). So state change on static screens is read
-   against the logged energy at that moment, not expected to be zero.
+   drift and escape (boredom). The policy acts for the dose it was trained
+   at, so the probe replays at that dose only: read static-screen state drift
+   as a build-up before the agent leaves (with the dark-room dwell metric),
+   not as a dependence on dose.
 2. Surprise on spliced transitions (violation of expectation; IntPhys, PLATO):
    state jump and prediction error on never-recorded cuts between two streams
    vs on recorded transitions. A gap is a candidate surprise signal.
@@ -607,6 +609,9 @@ model first.
 
 - **Sound input:** robot_network already takes mic and desktop audio; feed it
   to the model. Useful in many games (footsteps, mobs, cues off screen).
+- **Energy-level input:** if the energy dose ever varies, tell the model its
+  level (a system-prompt line, only when it changes, and/or an input neuron
+  that follows it) so it can react; until then it acts for its trained dose.
 - **Sound output:** speakers on most robots and the computer; TTS or straight
   from the transformer's output. Worth doing once something outside the AI
   actually reacts to sound.
