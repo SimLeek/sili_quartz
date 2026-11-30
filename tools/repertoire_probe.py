@@ -39,8 +39,10 @@ from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
 from sili_quartz.continual import load_checkpoint  # noqa: E402
 from sili_quartz.gamescaling import (  # noqa: E402
-    ActionGrammar, GameScalingPolicy, MINECRAFT_KEYS, MINECRAFT_RULES, build_system_prompt,
+    ActionGrammar, GameScalingPolicy, MINECRAFT_KEYS, MINECRAFT_RULES, PREFILL_DIRECT, PREFILL_REASONING,
+    THINK_AFTER_END, THINK_CLOSE, THINK_OPEN, USER_TEXT, StreamingPolicy, build_system_prompt,
 )
+from sili_quartz.stream_state import Replayer  # noqa: E402
 
 
 def parse(text: str):
@@ -66,6 +68,9 @@ def main() -> None:
     ap.add_argument("--sample-seed", type=int, default=None,
                     help="seed of the action sampling (default: --seed); vary it on fixed states to measure the "
                          "probe's own sampling noise")
+    ap.add_argument("--think-tokens", type=int, default=0,
+                    help="sample as a thinking actor does: the streaming policy with short thoughts, primed with "
+                         "each state's history teacher forced (thoughts included where the log has them)")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -90,11 +95,20 @@ def main() -> None:
         model = Qwen3_5ForConditionalGeneration.from_pretrained(a.model, dtype=torch.float32).to(a.device).eval()
         if name != "base":
             load_checkpoint(model, name)
-        pol = GameScalingPolicy(model, proc, system, history_len=5, temperature=1.0, fast_decode=True)
+        if a.think_tokens:
+            pol = StreamingPolicy(model, proc, system, history_len=5, temperature=1.0, think_tokens=a.think_tokens)
+            tok = proc.tokenizer
+            enc = lambda x: tok.encode(x, add_special_tokens=False)  # noqa: E731
+            think_ids = {"open": enc(THINK_OPEN), "close": enc(THINK_CLOSE), "after_end": enc(THINK_AFTER_END),
+                         "end": tok.convert_tokens_to_ids("</think>")}
+            rp = Replayer(model, proc, system, USER_TEXT, PREFILL_REASONING, pol.vocab, think_ids=think_ids)
+        else:
+            pol = GameScalingPolicy(model, proc, system, history_len=5, temperature=1.0, fast_decode=True)
         pol.grammar = ActionGrammar(pol.tok, pol.vocab, pol.max_new_tokens)
         pol.generator = torch.Generator(device=a.device).manual_seed(a.seed if a.sample_seed is None else a.sample_seed)
         keys, actions, mice, lps = collections.Counter(), [], [], []
         kinds = collections.Counter()
+        thoughts = collections.Counter()
         per_state: list[list[frozenset]] = []
         for run, rows, i in states:
             hist = [(frame(run, r), assistant_content(r)) for r in rows[i - 5:i]]
@@ -102,8 +116,20 @@ def main() -> None:
             per_state.append([])
             for _ in range(a.k):
                 pol.reset()
-                pol.turns = list(hist)
+                if a.think_tokens:
+                    # prime the stream: the history decisions teacher forced, then sample this one
+                    rp.reset()
+                    for r in rows[i - 5:i]:
+                        if r.get("sampled"):
+                            rp.step(r, frame(run, r))
+                    pol.cache, pol.kv_len, pol.next_pos, pol.owed = rp.cache, rp.kv_len, rp.next_pos, rp.owed
+                    pol.per_turn = rp.per_turn
+                    rp.cache = None  # the policy owns (and mutates) it now
+                else:
+                    pol.turns = list(hist)
                 action, completion = pol.act(cur)
+                if a.think_tokens:
+                    thoughts[pol.tok.decode(pol.thought_tokens).strip()] += 1
                 m, ks = parse(action.text)
                 keys.update(ks)
                 kinds["unparsed"] += m is None
@@ -133,6 +159,9 @@ def main() -> None:
                **{f"{k}_share": round(kinds[k] / len(actions), 3) for k in ("noop", "unparsed", "mouse", "keys")},
                "top_keys": keys.most_common(6),
                "top_actions": collections.Counter(actions).most_common(2)}
+        if a.think_tokens:
+            row["distinct_thoughts"] = len(thoughts)
+            row["top_thoughts"] = thoughts.most_common(8)
         print(json.dumps(row), flush=True)
         with open(a.out, "a") as fh:
             fh.write(json.dumps(row) + "\n")
