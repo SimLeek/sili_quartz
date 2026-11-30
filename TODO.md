@@ -594,6 +594,26 @@ on the trained checkpoint and the base (control):
 5. Perturbation decay: timescale of a one-off state nudge (a log needs ~8).
 1-3 gate the recurrence checks; 4-5 are diagnostics.
 
+## Interoceptive cortex (after this PR merges and the recurrent-state carriers)
+
+The actor cannot see its own energy state, so it cannot act to fix it. Feed
+it in like the game: a small image (or a few tokens) in the context each
+decision, built from the energy accumulators of every layer energy touches,
+downscaled (per layer: per-block mean / max of the drive, fire share, the
+amortized health metrics), plus the scalar level when the dose varies.
+Name: interoceptive cortex (closest to the chemical-sensing thalamus ->
+insula -> prefrontal path). The name suggests other inputs for the same
+channel: GPU temperature and power, surprise / learning rate, sleep pressure,
+trainer loss, frame age.
+- It is effectively a critic input: higher resolution helps, with diminishing
+  returns; measure how coarse it can be (1 value per layer, per 8x8 block,
+  ...) against cost in tokens and latency before picking a size.
+- Energy's effect can be switched off while its accumulation keeps running
+  for this input; likely better for performance, since the actor would be
+  trained with the interoceptive input on.
+- Pairs with the homeostasis backlog item (varying dose): the dose controller
+  and the actor then both see the same internal state.
+
 ## Latency (last: after everything above)
 
 Measure the end-to-end loop with no model compute: GStreamer capture ->
@@ -620,3 +640,14 @@ model first.
 - **Sound output:** speakers on most robots and the computer; TTS or straight
   from the transformer's output. Worth doing once something outside the AI
   actually reacts to sound.
+
+## Post-MVP
+
+- **Random / zero init that actually learns to act:** only energy pushes a
+  training signal into layers that start at zero or random, and the action
+  tokens get no matching signal. Add energy on every output token we want
+  the agent able to use (forced firing at the vocab head), so backprop sees
+  a signal that exactly matches the emitted token. The other route is
+  pretraining on a dataset. Online, this shows up as "twitching" (random
+  forced actions) until the policy takes over. Not needed now: we start
+  from the behaviour-cloned model.
