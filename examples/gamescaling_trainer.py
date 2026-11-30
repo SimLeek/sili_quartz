@@ -80,8 +80,10 @@ from sili_quartz.continual import (
 from sili_quartz.empowerment import state_empowerment
 from sili_quartz.gamescaling import (
     ACTION_END, MINECRAFT_KEYS, MINECRAFT_RULES, NOOP_TEXT, USER_TEXT, ActionGrammar, action_prefix_state,
-    action_vocab, masked_log_probs, build_system_prompt, reasoning_probe,
+    action_vocab, masked_log_probs, build_system_prompt, reasoning_probe, thought_vocab,
 )
+
+THINK_ID, NEWLINE_ID = 248068, 198  # "<think>", "\n" (GameScaling / Qwen3.5 tokenizer)
 
 CENTRE, REGION_A, REGION_B = 13, 7, 19  # hidden_states index = layer index + 1
 
@@ -95,8 +97,25 @@ def write_atomic(path: Path, text: str) -> None:
 def assistant_content(row: dict) -> str:
     raw = row.get("raw") or ""
     if row.get("parsed") and raw.rstrip().endswith(ACTION_END):
+        if row.get("think_text"):  # a short thought (ends with the action tag); the template keeps it verbatim
+            return "<think>\n" + row["think_text"] + raw
         return "<|action_start|" + raw
     return NOOP_TEXT
+
+
+def thought_positions(ids: list[int], turn: dict, thought: list[int]) -> list[int] | None:
+    """Positions of a turn's thought tokens in the re-rendered window: right
+    after the last "<think>" "\n" before the turn's action. None if the
+    re-tokenized thought differs from what the actor sampled."""
+    if not thought:
+        return None
+    a0 = turn["action"][0]
+    starts = [j for j in range(turn["state"], a0) if ids[j] == THINK_ID and ids[j + 1] == NEWLINE_ID]
+    if not starts:
+        return None
+    first = starts[-1] + 2
+    pos = list(range(first, first + len(thought)))
+    return pos if pos[-1] < a0 and [ids[q] for q in pos] == list(thought) else None
 
 
 def turn_mask(grammar, tgt: list[int]):
@@ -233,6 +252,9 @@ def main() -> None:
     vocab = torch.tensor(action_vocab(tok), device=a.device)
     vocab_index = torch.full((len(tok),), -1, dtype=torch.long, device=a.device)
     vocab_index[vocab] = torch.arange(len(vocab), device=a.device)
+    think_vocab = torch.tensor(thought_vocab(tok), device=a.device)  # what a short thought may sample from
+    think_index = torch.full((len(tok),), -1, dtype=torch.long, device=a.device)
+    think_index[think_vocab] = torch.arange(len(think_vocab), device=a.device)
     grammar = ActionGrammar(tok, vocab.tolist()) if a.grammar else None
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
 
@@ -392,7 +414,14 @@ def main() -> None:
         energy.begin_step(seed=a.seed * 1_000_003 + step, at_rest=snap is None)
         warm = not pi.ready()  # fill the pair bank first, forward only
         # logits only where an action token is predicted (the head is 248k wide)
-        keep = torch.tensor([p - 1 for t in turns for p in t["action"]], device=a.device)
+        keep_act = [p - 1 for t in turns for p in t["action"]]
+        # short thoughts: their positions too, so the thought tokens are trained with the action
+        th_pos = {k: thought_positions(ids.tolist(), t, win[k].get("thought") or [])
+                  for k, t in enumerate(turns) if win[k].get("thought")}
+        think_missed = sum(v is None for v in th_pos.values())
+        th_pos = {k: v for k, v in th_pos.items() if v is not None}
+        keep_th = [p - 1 for v in th_pos.values() for p in v]
+        keep = torch.tensor(keep_act + keep_th, device=a.device)
         row_of = {int(p): i for i, p in enumerate(keep.tolist())}
         with torch.set_grad_enabled(not warm):
             out = model(**inp, output_hidden_states=True, logits_to_keep=keep)
@@ -420,7 +449,14 @@ def main() -> None:
         del out
         lps, tok_lp, ents = [], [], []
         # one sequence over all action positions, so the output energy steps through them in order
-        act_logits = output_energy(energy, logits[:, vocab].float(), cols_t) if cols else logits[:, vocab].float()
+        n_act = len(keep_act)  # action rows first; the thought rows after them see no output energy
+        act_logits = (output_energy(energy, logits[:n_act, vocab].float(), cols_t) if cols
+                      else logits[:n_act, vocab].float())
+        th_lp = {}  # turn -> log pi of each sampled thought token, over the thought vocabulary (T = 1)
+        for k, v in th_pos.items():
+            r_ = torch.tensor([row_of[q - 1] for q in v], device=a.device)
+            lp_th = logits[r_][:, think_vocab].float().log_softmax(-1)
+            th_lp[k] = lp_th.gather(1, think_index[ids[torch.tensor(v, device=a.device)]][:, None])[:, 0]
         for t in turns:
             pos = torch.tensor(t["action"], device=a.device)
             tgt = vocab_index[ids[pos]]
@@ -472,7 +508,7 @@ def main() -> None:
         if per_drive:
             rewards = mix(per_drive) if all(per_drive.values()) else {}
         r_mean = sum(rewards.values()) / len(rewards) if rewards else 0.0
-        matched = 0
+        matched = think_matched = 0
         loss_rep = -res["mi"] if res["mi"] is not None else torch.zeros((), device=a.device)
         loss_pg = torch.zeros((), device=a.device)
         if rewards:
@@ -491,6 +527,10 @@ def main() -> None:
                 matched += 1
                 new_lp = tok_lp[k][:len(sampled)]
                 old_lp = torch.tensor(old, device=a.device)
+                if k in th_lp and len(win[k].get("thought_logp") or []) == len(th_lp[k]):
+                    think_matched += 1
+                    new_lp = torch.cat([th_lp[k], new_lp])
+                    old_lp = torch.cat([torch.tensor(win[k]["thought_logp"], device=a.device), old_lp])
                 ratio = torch.exp(new_lp - old_lp)
                 pg = -torch.min(ratio * adv[k], ratio.clamp(1 - a.ppo_eps, 1 + a.ppo_eps) * adv[k])
                 per_turn.append((pg, new_lp, old_lp, torch.full_like(new_lp, adv[k])))
@@ -563,7 +603,7 @@ def main() -> None:
         row = {"t": round(time.time(), 3), "step": step, "warm": warm, "decision_end": win[-1]["n"],
                "newest_decision": rows[-1]["n"], "mi": None if res["mi"] is None else round(float(res["mi"]), 4),
                "reward_mean": round(r_mean, 4), "logp_mean": round(float(lps.mean()), 3),
-               "loss_pg": round(float(loss_pg), 4), "ppo_turns": matched, "pr": round(float(pr), 3), "floor": dual.floor,
+               "loss_pg": round(float(loss_pg), 4), "ppo_turns": matched, "think_turns": think_matched, "think_missed": think_missed, "pr": round(float(pr), 3), "floor": dual.floor,
                "lam": round(lam, 4), "ent": round(float(ent), 4), "floor_act": dual_act.floor,
                "energy_snapshot": None if snap is None else int(snap.stem.split("_")[1]),
                "lam_act": round(dual_act.lam, 4), "ceil_act": dual_act.ceiling, "lam_act_hi": round(dual_act.lam_hi, 4), "dose": round(d, 4), "energy_changed": energy.changed_count() if d > 0 else 0,

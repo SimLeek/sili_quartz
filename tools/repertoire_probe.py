@@ -10,6 +10,7 @@ weights' own repertoire, not energy's noise. Per model:
 - distinct keys used (of the 74), key entropy (bits), LB share;
 - distinct actions / actions, median mouse move;
 - mean log-prob per sampled token (higher = more certain);
+- action kinds: no-op share (no mouse, no keys), unparsed, mouse-moving, key-pressing;
 - input coherence: mean key-set Jaccard similarity between the K actions of
   the *same* state minus that between actions of *different* states. High =
   the keys depend consistently on the screen; ~0 = noise, or one action
@@ -93,6 +94,7 @@ def main() -> None:
         pol.grammar = ActionGrammar(pol.tok, pol.vocab, pol.max_new_tokens)
         pol.generator = torch.Generator(device=a.device).manual_seed(a.seed if a.sample_seed is None else a.sample_seed)
         keys, actions, mice, lps = collections.Counter(), [], [], []
+        kinds = collections.Counter()
         per_state: list[list[frozenset]] = []
         for run, rows, i in states:
             hist = [(frame(run, r), assistant_content(r)) for r in rows[i - 5:i]]
@@ -104,6 +106,10 @@ def main() -> None:
                 action, completion = pol.act(cur)
                 m, ks = parse(action.text)
                 keys.update(ks)
+                kinds["unparsed"] += m is None
+                kinds["noop"] += m == 0 and not ks
+                kinds["mouse"] += bool(m)
+                kinds["keys"] += bool(ks)
                 per_state[-1].append(frozenset(ks))
                 actions.append(action.text)
                 if m is not None:
@@ -124,6 +130,7 @@ def main() -> None:
                "mouse_median": mice[len(mice) // 2] if mice else None,
                "token_logp": round(sum(lps) / len(lps), 3) if lps else None,
                "coherence": round(coherence, 4),
+               **{f"{k}_share": round(kinds[k] / len(actions), 3) for k in ("noop", "unparsed", "mouse", "keys")},
                "top_keys": keys.most_common(6),
                "top_actions": collections.Counter(actions).most_common(2)}
         print(json.dumps(row), flush=True)

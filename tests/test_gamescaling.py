@@ -236,3 +236,46 @@ def test_masked_log_probs_entropy_and_target_have_finite_gradients():
     assert torch.all(plp[~allowed] == 0)
     ref = torch.log_softmax(logits.detach().masked_fill(~allowed, float("-inf")), -1)
     assert torch.allclose(lp.detach()[allowed], ref[allowed], atol=1e-6)
+
+
+def test_trainer_finds_the_sampled_thought_tokens_in_the_rerendered_window():
+    """A turn logged with a short thought renders as <think>\\n thought close action
+    through the chat template, and the trainer recovers exactly the sampled
+    thought ids (both endings: the close fed by the actor, or the model's own
+    </think>), with the action positions unchanged."""
+    if not (MODEL_DIR / "tokenizer.json").exists():
+        pytest.skip(f"no tokenizer at {MODEL_DIR}")
+    import sys
+
+    from transformers import AutoTokenizer
+
+    from sili_quartz.actor_objective import turn_positions
+    from sili_quartz.gamescaling import THINK_AFTER_END, THINK_CLOSE, thought_vocab
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+    from gamescaling_trainer import assistant_content, thought_positions
+
+    tok = AutoTokenizer.from_pretrained(MODEL_DIR)
+    allowed = set(thought_vocab(tok))
+    end = tok.convert_tokens_to_ids("</think>")
+    raw = ">0 0 0 ; LB ; LB ; LB ; LB ; LB ; LB <|action_end|>"
+    thoughts = [tok.encode(w, add_special_tokens=False) for w in ("chop", " the tree then go left", "mine stone")]
+    thoughts[1] = thoughts[1] + [end]  # the model closed this one itself
+    assert all(t in allowed for th in thoughts for t in th)
+    rows = [{"parsed": True, "raw": raw, "thought": th,
+             "think_text": tok.decode(th, skip_special_tokens=False) + (THINK_AFTER_END if th[-1] == end else THINK_CLOSE)}
+            for th in thoughts]
+    rows.insert(1, {"parsed": True, "raw": raw})  # a turn without a thought in between
+    msgs = [{"role": "system", "content": "sys"}]
+    for r in rows:
+        msgs += [{"role": "user", "content": "frame"}, {"role": "assistant", "content": assistant_content(r)}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize=False), add_special_tokens=False)["input_ids"]
+    turns = turn_positions(ids, tok, prefill="<|action_start|")
+    assert len(turns) == len(rows)
+    for t, r in zip(turns, rows):
+        assert tok.decode([ids[q] for q in t["action"]]).startswith(">0 0 0 ; LB")
+        pos = thought_positions(ids, t, r.get("thought") or [])
+        if r.get("thought"):
+            assert pos is not None and [ids[q] for q in pos] == r["thought"], tok.decode(ids[t["state"]:t["action"][0]])
+        else:
+            assert pos is None
