@@ -183,3 +183,97 @@ def trim_mask(past: int, sink: int, window: int, starts: list[int], n: int, devi
     lo = past + turn_start - window  # first visible non-sink key
     vis = (k[None] < sink) | ((k[None] >= lo[:, None]) & (k[None] <= past + q[:, None]))
     return vis[None, None]
+
+
+def first_text(processor, system: str, user_text: str, prefill: str) -> str:
+    """The streaming actor's first turn: system prompt, user turn with the image, prefill."""
+    from PIL import Image
+
+    msgs = [{"role": "system", "content": [{"type": "text", "text": system}]},
+            {"role": "user", "content": [{"type": "text", "text": user_text},
+                                         {"type": "image", "image": Image.new("RGB", (64, 64))}]},
+            {"role": "assistant", "content": [{"type": "text", "text": prefill}]}]
+    return processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, continue_final_message=True)
+
+
+class Replayer:
+    """Feeds logged decisions (frame + the actor's sampled tokens, teacher
+    forced) through the model one turn at a time, exactly as the streaming
+    actor fed them (KV trimmed to sink + window after each turn). For probes
+    of the carried state: `step` returns the log-probs of the logged action's
+    tokens over `vocab`; `linear_state` / `set_linear_state` read and replace
+    the Gated DeltaNet layers' state."""
+
+    def __init__(self, model, processor, system: str, user_text: str, prefill: str, vocab,
+                 kv_turns: int = 5, think_ids: dict | None = None):
+        from sili_quartz.gamescaling import torch_cat_keep  # noqa: F401  (same trim as the actor)
+
+        self.model, self.proc, self.tok = model, processor, processor.tokenizer
+        self.first = first_text(processor, system, user_text, prefill)
+        self.turn = turn_text(processor, system, user_text, prefill)
+        self.sink = len(self.tok(self.first.split("<|im_start|>user", 1)[0], add_special_tokens=False).input_ids)
+        self.vocab = torch.as_tensor(vocab, device=model.device)
+        self.vocab_index = {int(t): i for i, t in enumerate(self.vocab.tolist())}
+        self.kv_turns, self.think_ids = kv_turns, think_ids
+        self.types = model.config.get_text_config().layer_types
+        self.reset()
+
+    def reset(self) -> None:
+        self.cache, self.next_pos, self.kv_len, self.owed, self.per_turn, self.turns = None, 0, 0, None, None, 0
+
+    @torch.no_grad()
+    def step(self, row: dict, frame) -> "torch.Tensor":
+        from sili_quartz.gamescaling import torch_cat_keep
+
+        dev = self.model.device
+        text = self.first if self.cache is None else self.owed + self.turn
+        enc = self.proc(text=[text], images=[frame], return_tensors="pt").to(dev)
+        prompt = enc["input_ids"][0].tolist()
+        fed = []
+        if row.get("thought") and self.think_ids:
+            th = list(row["thought"])
+            fed += self.think_ids["open"] + th + (self.think_ids["after_end"] if th[-1] == self.think_ids["end"]
+                                                  else self.think_ids["close"])
+        sampled = list(row.get("sampled") or [])
+        a_start = len(prompt) + len(fed)
+        fed += sampled[:-1]
+        ids = torch.tensor([prompt + fed], device=dev)
+        mt = torch.cat([enc["mm_token_type_ids"], torch.zeros((1, len(fed)), dtype=enc["mm_token_type_ids"].dtype,
+                                                              device=dev)], 1)
+        rel, _ = self.model.model.get_rope_index(ids, mm_token_type_ids=mt, image_grid_thw=enc["image_grid_thw"])
+        keep = torch.arange(a_start - 1, a_start - 1 + len(sampled), device=dev)
+        out = self.model(input_ids=ids, pixel_values=enc["pixel_values"], image_grid_thw=enc["image_grid_thw"],
+                         mm_token_type_ids=mt, position_ids=rel + self.next_pos, past_key_values=self.cache,
+                         use_cache=True, logits_to_keep=keep)
+        self.cache = out.past_key_values
+        n = ids.shape[1]
+        self.kv_len += n
+        self.next_pos = int((rel + self.next_pos).max()) + 1
+        self.turns += 1
+        if self.turns == 2:
+            self.per_turn = n
+        window = self.kv_turns * (self.per_turn or 300)
+        if self.kv_len > self.sink + window:
+            for i, kind in enumerate(self.types):
+                if kind != "linear_attention":
+                    layer = self.cache.layers[i]
+                    layer.keys = torch_cat_keep(layer.keys, self.sink, window)
+                    layer.values = torch_cat_keep(layer.values, self.sink, window)
+            self.kv_len = self.sink + window
+        self.owed = owed_after(row, self.tok)
+        return out.logits[0][:, self.vocab].float().log_softmax(-1)  # (len(sampled), |vocab|)
+
+    def target_index(self, row: dict) -> "torch.Tensor":
+        return torch.tensor([self.vocab_index.get(int(t), 0) for t in row.get("sampled") or []], device=self.model.device)
+
+    def linear_state(self) -> list[tuple]:
+        return [(self.cache.layers[i].conv_states[0].clone(), self.cache.layers[i].recurrent_states[0].clone())
+                for i, k in enumerate(self.types) if k == "linear_attention"]
+
+    def set_linear_state(self, state: list[tuple]) -> None:
+        it = iter(state)
+        for i, k in enumerate(self.types):
+            if k == "linear_attention":
+                conv, rec = next(it)
+                self.cache.layers[i].conv_states[0].copy_(conv)
+                self.cache.layers[i].recurrent_states[0].copy_(rec)
