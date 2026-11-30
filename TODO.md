@@ -571,6 +571,21 @@ and in combination where they are not mutually exclusive:
    added into a block's output of the fast model: the hippocampus idea at a
    smaller scale and rate.
 
+Status 2026-11-30: 1 built (actor + trainer); 2 built (`--stream-snapshot-every`,
+`--stream-state`; the window replays the actor's exact stream, logp match 1e-4,
+including its per-decision KV trimming); 3 built (`--kv-turns`, meaningful
+only with 2); 4 not built (a new trained module: after this branch).
+
+Queue 26 (about 24 h): passing set {curio+episodic (overall winner, PC1),
+rnd_int (PC3 outlier), curio (runner-up)} x {thoughts, state, state + long KV,
+thoughts + state + long KV}; Root_g is the probe's control (`svd_select.py
+--min-healthy 0.8`). Before it, in order:
+- [ ] recurrence probe, minimal working (below: 1-3)
+- [ ] repertoire probe with thought support (thinking nodes evaluated as they play)
+- [ ] 10-min live smoke: actor thoughts + snapshots + long KV, trainer
+      `--stream-state` (latency added, snapshot copy cost, disk ring)
+- [ ] queue 26 script, smoke-gated, auto-start
+
 ### Grading recurrence (`tools/recurrence_probe.py`, to build)
 
 Offline replay of a run's frames through a checkpoint on the streaming policy,
