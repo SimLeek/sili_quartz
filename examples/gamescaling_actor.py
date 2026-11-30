@@ -41,6 +41,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sili_quartz.stream_state import snapshot as stream_snapshot
 from sili_quartz.gamescaling import (
     MINECRAFT_KEYS, MINECRAFT_RULES, GameScalingPolicy, PipelinedExecutor, RobonetExecutor, StreamingPolicy,
     build_system_prompt, parse_action,
@@ -64,6 +65,15 @@ class ReplayRandomPolicy:
         time.sleep(max(0.0, self.seconds[self.rng.integers(len(self.seconds))] - (time.perf_counter() - t0)))
         self.last_seconds = time.perf_counter() - t0
         return parse_action(text), text
+
+
+def save_stream(snap: dict, path: Path, old: Path) -> None:
+    """Write a stream snapshot (moved to the CPU here, off the decision loop) and drop the oldest."""
+    snap["layers"] = [{k: v.cpu() for k, v in layer.items()} for layer in snap["layers"]]
+    tmp = path.with_suffix(".tmp")
+    torch.save(snap, tmp)
+    os.replace(tmp, path)
+    old.unlink(missing_ok=True)
 
 
 def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, temperature: float,
@@ -156,6 +166,12 @@ def main():
     ap.add_argument("--energy-snapshot-every", type=int, default=30,
                     help="with --energy and --replay-dir: save the energy state every N decisions "
                          "(replay/energy_<n>.pt), so the trainer replays from the actor's state, not from rest")
+    ap.add_argument("--stream-snapshot-every", type=int, default=0,
+                    help="with --replay-dir and the streaming policy: save the model's carried state (Gated "
+                         "DeltaNet recurrent/conv states, the attention KV window) after every Nth decision "
+                         "(replay/stream_<n>.pt), so the trainer can start a window from it (--stream-state); "
+                         "a ring of the last --stream-keep is kept (each is tens of MB)")
+    ap.add_argument("--stream-keep", type=int, default=25)
     ap.add_argument("--energy-io", action="store_true",
                     help="with --energy: also the input neurons (token embeddings, vision merger) and the "
                          "output neurons (action-choice probabilities)")
@@ -252,6 +268,12 @@ def main():
                 saver.submit(frame.save, a.replay_dir / f"{n:06d}.jpg", quality=90)
                 if energy is not None and a.energy_snapshot_every and n % a.energy_snapshot_every == 0:
                     saver.submit(torch.save, energy.snapshot_states(), a.replay_dir / f"energy_{n:06d}.pt")
+                if a.stream_snapshot_every and n % a.stream_snapshot_every == 0:
+                    # copied now (the next decision updates the cache in place), moved and written in the saver
+                    snap = {"layers": stream_snapshot(policy.cache, policy.decoder.types), "n": n,
+                            "next_pos": policy.next_pos, "kv_len": policy.kv_len, "owed": policy.owed}
+                    old = a.replay_dir / f"stream_{n - a.stream_keep * a.stream_snapshot_every:06d}.pt"
+                    saver.submit(save_stream, snap, a.replay_dir / f"stream_{n:06d}.pt", old)
             row = {"t": round(time.time(), 3), "n": n, "parsed": action.parsed, "truncated": action.truncated,
                    "text": action.text, "raw": completion, "dropped": action.dropped,
                    "seconds": round(policy.last_seconds, 3), "prompt_tokens": policy.last_prompt_tokens,

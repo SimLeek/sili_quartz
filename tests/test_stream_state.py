@@ -50,3 +50,62 @@ def test_window_from_a_snapshot_matches_the_stream_and_trains_under_checkpointin
     g = [p.grad for n, p in model.named_parameters() if "linear_attn" in n and p.grad is not None]
     assert g and all(torch.isfinite(x).all() for x in g) and any(x.abs().sum() > 0 for x in g)
     assert all(not s.get("rec", torch.zeros(1)).requires_grad for s in snap)
+
+
+def test_stream_window_reproduces_the_actors_sampled_log_probs_on_the_real_model():
+    """The streaming actor plays 5 frames; from a snapshot after the 1st, the
+    trainer's stream window (one forward) gives the log-probs the actor sampled
+    turns 2-5 with. Thoughts on, so their reconstruction is checked too."""
+    import os
+    from pathlib import Path
+
+    model_dir = Path(os.environ.get("GS_MODEL_DIR", os.path.expanduser("~/models/GameScaling-0.8B-work")))
+    if not (model_dir / "config.json").exists():
+        pytest.skip(f"no model at {model_dir}")
+    from PIL import Image
+    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+
+    from sili_quartz.gamescaling import (
+        MINECRAFT_KEYS, MINECRAFT_RULES, PREFILL_REASONING, THINK_AFTER_END, THINK_CLOSE, THINK_OPEN, USER_TEXT,
+        StreamingPolicy, action_vocab, build_system_prompt, thought_vocab,
+    )
+    from sili_quartz.stream_state import snapshot, stream_window, turn_text
+
+    proc = AutoProcessor.from_pretrained(model_dir)
+    tok = proc.tokenizer
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(model_dir, dtype=torch.float32).to(DEV).eval()
+    system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
+    pol = StreamingPolicy(model, proc, system, temperature=1.0, think_tokens=4,
+                          generator=torch.Generator(device=DEV).manual_seed(0))
+    g = torch.Generator().manual_seed(0)
+    frames = [Image.fromarray((torch.rand(360, 640, 3, generator=g) * 255).byte().numpy()) for _ in range(5)]
+    rows, snap = [], None
+    for i, f in enumerate(frames):
+        action, completion = pol.act(f)
+        rows.append({"sampled": list(pol.sampled_tokens), "sampled_logp": list(pol.sampled_logp), "raw": completion,
+                     "thought": list(pol.thought_tokens), "thought_logp": list(pol.thought_logp)})
+        if i == 0:
+            snap = {"layers": snapshot(pol.cache, pol.decoder.types), "next_pos": pol.next_pos, "owed": pol.owed}
+    enc = lambda s: tok.encode(s, add_special_tokens=False)  # noqa: E731
+    think_ids = {"open": enc(THINK_OPEN), "close": enc(THINK_CLOSE), "after_end": enc(THINK_AFTER_END),
+                 "end": tok.convert_tokens_to_ids("</think>")}
+    inp, turns, targets = stream_window(model, proc, snap, rows[1:], frames[1:],
+                                        turn_text(proc, system, USER_TEXT, PREFILL_REASONING), think_ids)
+    with torch.no_grad():
+        logits = model(**inp).logits[0].float()
+    vocab = torch.tensor(action_vocab(tok), device=DEV)
+    tvocab = torch.tensor(thought_vocab(tok), device=DEV)
+    diffs = []
+    for t, r in zip(turns, rows[1:]):
+        assert [int(targets[p]) for p in t["action"]] == r["sampled"]
+        assert [int(targets[p]) for p in t["think"]] == r["thought"]
+        for pos, key, voc in ((t["action"], "sampled_logp", vocab), (t["think"], "thought_logp", tvocab)):
+            if not pos:
+                continue
+            lp = logits[torch.tensor(pos, device=DEV) - 1][:, voc].log_softmax(-1)
+            idx = torch.tensor([int((voc == targets[p]).nonzero()) for p in pos], device=DEV)
+            got = lp.gather(1, idx[:, None])[:, 0]
+            diffs.append((got - torch.tensor(r[key], device=DEV)).abs())
+    d = torch.cat(diffs)
+    print(f"stream window vs actor log-probs: {len(d)} tokens, mean |diff| {d.mean():.4f}, max {d.max():.4f}")
+    assert d.mean() < 0.02 and d.max() < 0.2

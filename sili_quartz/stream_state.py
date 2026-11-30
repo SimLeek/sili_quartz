@@ -79,3 +79,88 @@ def allow_checkpointed_cache(model, on: bool = True) -> None:
     for m in model.modules():
         if hasattr(type(m), "_can_checkpoint_with_cache"):
             m._can_checkpoint_with_cache = on
+
+
+MARKER = "\x00CONTENT\x00"
+
+
+def turn_text(processor, system: str, user_text: str, prefill: str) -> str:
+    """The text the streaming actor feeds per turn after the previous action's
+    owed tail: end of turn, the user turn with its image, the assistant prefill."""
+    from PIL import Image
+
+    dummy = Image.new("RGB", (64, 64))
+    user = {"role": "user", "content": [{"type": "text", "text": user_text}, {"type": "image", "image": dummy}]}
+    msgs = [{"role": "system", "content": [{"type": "text", "text": system}]}, user,
+            {"role": "assistant", "content": [{"type": "text", "text": MARKER}]}, user,
+            {"role": "assistant", "content": [{"type": "text", "text": prefill}]}]
+    two = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, continue_final_message=True)
+    return two.split(MARKER, 1)[1]
+
+
+def owed_after(row: dict, tok, action_end: str = "<|action_end|>") -> str:
+    """What the actor fed of a decision's action at the start of the next turn
+    (its last sampled token and the end tag), as StreamingPolicy computes it."""
+    sampled, raw = row.get("sampled") or [], row.get("raw") or ""
+    held = tok.decode(sampled[:-1], skip_special_tokens=False)
+    return raw[len(held):] if raw.startswith(held) else action_end
+
+
+def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, ttext: str,
+                  think_ids: dict | None = None) -> tuple[dict, list[dict], "torch.Tensor"]:
+    """The token stream the actor fed for `rows` (the decisions right after the
+    snapshot), as one forward's inputs continuing from the snapshot.
+
+    Returns (inputs incl. position_ids and the frozen cache, turns, targets):
+    turn k has 'state' (its user turn's last token), 'action' (positions whose
+    previous position predicts each sampled action token; the last one is the
+    next turn's first position, as the actor never feeds its last sampled
+    token) and 'think' (positions of the thought tokens). targets = input ids
+    with each turn's last sampled token at its 'action' end, so log-probs are
+    of what was sampled. think_ids: {"open": [...], "close": [...], "after_end":
+    [...], "end": id} to rebuild thoughts."""
+    tok = processor.tokenizer
+    dev = model.device
+    im_end = tok.convert_tokens_to_ids("<|im_end|>")
+    owed, pos0 = snap["owed"], snap["next_pos"]
+    ids, pv, grids, mm, positions, turns, overrides = [], [], [], [], [], [], []
+    for k, (r, frame) in enumerate(zip(rows, frames)):
+        enc = processor(text=[owed + ttext], images=[frame], return_tensors="pt")
+        prompt = enc["input_ids"][0].tolist()
+        fed, think = [], []
+        if r.get("thought") and think_ids:
+            th = list(r["thought"])
+            start = len(prompt) + len(think_ids["open"])
+            think = list(range(start, start + len(th)))
+            fed += think_ids["open"] + th + (think_ids["after_end"] if th[-1] == think_ids["end"] else think_ids["close"])
+        sampled = list(r.get("sampled") or [])
+        last = k == len(rows) - 1
+        fed += sampled if last else sampled[:-1]  # the window's last turn: feed all, so every target is in range
+        chunk = prompt + fed
+        mt = torch.cat([enc["mm_token_type_ids"][0], torch.zeros(len(fed), dtype=enc["mm_token_type_ids"].dtype)])
+        rel, _ = model.model.get_rope_index(torch.tensor([chunk], device=dev), mm_token_type_ids=mt[None].to(dev),
+                                            image_grid_thw=enc["image_grid_thw"].to(dev))
+        base = len(ids)
+        a0 = base + len(prompt) + (len(fed) - (len(sampled) if last else max(len(sampled) - 1, 0)))
+        state = base + max(j for j, t in enumerate(prompt) if t == im_end)
+        turns.append({"state": state, "action": list(range(a0, a0 + len(sampled))),
+                      "think": [base + q for q in think]})
+        if sampled and not last:
+            overrides.append((a0 + len(sampled) - 1, sampled[-1]))
+        ids += chunk
+        pv.append(enc["pixel_values"])
+        grids.append(enc["image_grid_thw"])
+        mm.append(mt)
+        positions.append(rel + pos0)
+        pos0 = int((rel + pos0).max()) + 1
+        owed = owed_after(r, tok)
+    input_ids = torch.tensor([ids], device=dev)
+    targets = input_ids[0].clone()
+    for p, t in overrides:
+        targets[p] = t
+    inputs = {"input_ids": input_ids, "pixel_values": torch.cat(pv).to(dev), "image_grid_thw": torch.cat(grids).to(dev),
+              "mm_token_type_ids": torch.cat(mm)[None].to(dev), "position_ids": torch.cat(positions, -1).to(dev),
+              "past_key_values": frozen_cache(snap["layers"], model.config.get_text_config(), device=dev,
+                                              dtype=next(model.parameters()).dtype),
+              "use_cache": True}
+    return inputs, turns, targets
