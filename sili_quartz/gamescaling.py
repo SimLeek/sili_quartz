@@ -586,7 +586,8 @@ class StreamingPolicy(GameScalingPolicy):
 
     def __init__(self, model, processor, system_prompt: str, kv_window: int | None = None,
                  history_len: int = 5, temperature: float = 1.0, generator=None, max_len: int = 8192,
-                 max_new_tokens: int | None = None, keep_transcript: bool = False, think_tokens: int = 0):
+                 max_new_tokens: int | None = None, keep_transcript: bool = False, think_tokens: int = 0,
+                 kv_turns: int | None = None):
         super().__init__(model, processor, system_prompt, history_len=history_len, temperature=temperature,
                          max_new_tokens=max_new_tokens, session_turns=0, generator=generator,
                          fast_decode=True, max_len=max_len, think_tokens=think_tokens)
@@ -599,6 +600,7 @@ class StreamingPolicy(GameScalingPolicy):
         system_part = self.first_text.split("<|im_start|>user", 1)[0]
         self.sink = len(self.tok(system_part, add_special_tokens=False).input_ids)
         self.kv_window = kv_window
+        self.kv_turns = kv_turns  # attention window in turns (default history_len), if kv_window is not given
         self.per_turn: int | None = None  # tokens one turn adds (measured on the first)
         self.keep_transcript = keep_transcript  # for checks: every text fed, and the frames
         self.reset()
@@ -615,8 +617,12 @@ class StreamingPolicy(GameScalingPolicy):
     def _attention_layers(self):
         return [i for i, t in enumerate(self.decoder.types) if t != "linear_attention"]
 
+    def window_tokens(self) -> int:
+        """The attention KV kept after each decision, besides the sink (tokens)."""
+        return self.kv_window or ((self.kv_turns or self.history_len) * (self.per_turn or 300))
+
     def _trim(self) -> None:
-        window = self.kv_window or (self.history_len * (self.per_turn or 300))
+        window = self.window_tokens()
         if self.kv_len <= self.sink + window:
             return
         for i in self._attention_layers():

@@ -77,7 +77,8 @@ def save_stream(snap: dict, path: Path, old: Path) -> None:
 
 
 def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, temperature: float,
-                fast: bool = True, session_turns: int = 30, init: Path | None = None, think_tokens: int = 0):
+                fast: bool = True, session_turns: int = 30, init: Path | None = None, think_tokens: int = 0,
+                kv_turns: int | None = None):
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     processor = AutoProcessor.from_pretrained(model_dir)
@@ -89,8 +90,8 @@ def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, t
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
     if fast:
         return StreamingPolicy(model, processor, system, history_len=history, temperature=temperature,
-                               think_tokens=think_tokens)
-    assert not think_tokens, "--think-tokens needs the streaming policy"
+                               think_tokens=think_tokens, kv_turns=kv_turns)
+    assert not think_tokens and not kv_turns, "--think-tokens needs the streaming policy"
     return GameScalingPolicy(model, processor, system, history_len=history, temperature=temperature)
 
 
@@ -140,6 +141,10 @@ def main():
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
     ap.add_argument("--history", type=int, default=5)
     ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--kv-turns", type=int, default=None,
+                    help="the 6 full-attention layers keep the system prompt plus about this many recent turns "
+                         "of KV (default --history, 5); longer = more carried context, more attention cost per "
+                         "decision. The trainer sees it only with --stream-state")
     ap.add_argument("--think-tokens", type=int, default=0,
                     help="short thoughts: up to this many words before each action, kept in the stream (and so in "
                          "the history) and trained with the action (0 = no thought, the model card's direct mode)")
@@ -185,7 +190,7 @@ def main():
     else:
         policy = load_policy(a.model, a.device, getattr(torch, a.dtype), a.history, a.temperature,
                              fast=not a.slow, session_turns=0 if a.slow else 30, init=a.init,
-                             think_tokens=a.think_tokens)
+                             think_tokens=a.think_tokens, kv_turns=a.kv_turns)
     if a.grammar and not a.random_from:
         from sili_quartz.gamescaling import ActionGrammar
 
@@ -271,7 +276,8 @@ def main():
                 if a.stream_snapshot_every and n % a.stream_snapshot_every == 0:
                     # copied now (the next decision updates the cache in place), moved and written in the saver
                     snap = {"layers": stream_snapshot(policy.cache, policy.decoder.types), "n": n,
-                            "next_pos": policy.next_pos, "kv_len": policy.kv_len, "owed": policy.owed}
+                            "next_pos": policy.next_pos, "kv_len": policy.kv_len, "owed": policy.owed,
+                            "sink": policy.sink, "window": policy.window_tokens()}
                     old = a.replay_dir / f"stream_{n - a.stream_keep * a.stream_snapshot_every:06d}.pt"
                     saver.submit(save_stream, snap, a.replay_dir / f"stream_{n:06d}.pt", old)
             row = {"t": round(time.time(), 3), "n": n, "parsed": action.parsed, "truncated": action.truncated,

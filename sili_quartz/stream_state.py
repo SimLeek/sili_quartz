@@ -123,7 +123,7 @@ def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, 
     dev = model.device
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
     owed, pos0 = snap["owed"], snap["next_pos"]
-    ids, pv, grids, mm, positions, turns, overrides = [], [], [], [], [], [], []
+    ids, pv, grids, mm, positions, turns, overrides, starts = [], [], [], [], [], [], [], []
     for k, (r, frame) in enumerate(zip(rows, frames)):
         enc = processor(text=[owed + ttext], images=[frame], return_tensors="pt")
         prompt = enc["input_ids"][0].tolist()
@@ -141,6 +141,7 @@ def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, 
         rel, _ = model.model.get_rope_index(torch.tensor([chunk], device=dev), mm_token_type_ids=mt[None].to(dev),
                                             image_grid_thw=enc["image_grid_thw"].to(dev))
         base = len(ids)
+        starts.append(base)
         a0 = base + len(prompt) + (len(fed) - (len(sampled) if last else max(len(sampled) - 1, 0)))
         state = base + max(j for j, t in enumerate(prompt) if t == im_end)
         turns.append({"state": state, "action": list(range(a0, a0 + len(sampled))),
@@ -158,9 +159,27 @@ def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, 
     targets = input_ids[0].clone()
     for p, t in overrides:
         targets[p] = t
+    if "window" in snap:
+        attn = trim_mask(snap["kv_len"], snap["sink"], snap["window"], starts, len(ids), dev)
     inputs = {"input_ids": input_ids, "pixel_values": torch.cat(pv).to(dev), "image_grid_thw": torch.cat(grids).to(dev),
               "mm_token_type_ids": torch.cat(mm)[None].to(dev), "position_ids": torch.cat(positions, -1).to(dev),
               "past_key_values": frozen_cache(snap["layers"], model.config.get_text_config(), device=dev,
                                               dtype=next(model.parameters()).dtype),
               "use_cache": True}
+    if "window" in snap:
+        inputs["attention_mask"] = {"full_attention": attn, "linear_attention": None}
     return inputs, turns, targets
+
+
+def trim_mask(past: int, sink: int, window: int, starts: list[int], n: int, device) -> "torch.Tensor":
+    """The full-attention layers' visibility as the streaming actor had it: it
+    trims its KV to the sink plus the last `window` tokens after every
+    decision, so a token of turn k sees the sink, the `window` tokens before
+    the turn started, and the turn so far. (1, 1, n, past + n), True = visible;
+    starts: each turn's first index in the window."""
+    q = torch.arange(n, device=device)
+    k = torch.arange(past + n, device=device)
+    turn_start = torch.tensor(starts, device=device)[torch.bucketize(q, torch.tensor(starts, device=device), right=True) - 1]
+    lo = past + turn_start - window  # first visible non-sink key
+    vis = (k[None] < sink) | ((k[None] >= lo[:, None]) & (k[None] <= past + q[:, None]))
+    return vis[None, None]

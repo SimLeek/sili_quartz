@@ -53,9 +53,9 @@ def test_window_from_a_snapshot_matches_the_stream_and_trains_under_checkpointin
 
 
 def test_stream_window_reproduces_the_actors_sampled_log_probs_on_the_real_model():
-    """The streaming actor plays 5 frames; from a snapshot after the 1st, the
-    trainer's stream window (one forward) gives the log-probs the actor sampled
-    turns 2-5 with. Thoughts on, so their reconstruction is checked too."""
+    """The streaming actor plays 6 frames with a 1-turn KV window; from a snapshot
+    after the 2nd, the trainer's stream window (one forward) gives the log-probs
+    the actor sampled turns 3-6 with. Thoughts on, so their reconstruction is checked too."""
     import os
     from pathlib import Path
 
@@ -75,28 +75,34 @@ def test_stream_window_reproduces_the_actors_sampled_log_probs_on_the_real_model
     tok = proc.tokenizer
     model = Qwen3_5ForConditionalGeneration.from_pretrained(model_dir, dtype=torch.float32).to(DEV).eval()
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
-    pol = StreamingPolicy(model, proc, system, temperature=1.0, think_tokens=4,
+    # a 1-turn attention window: the actor trims its KV after every decision, the window must replay that
+    pol = StreamingPolicy(model, proc, system, temperature=1.0, think_tokens=4, kv_turns=1,
                           generator=torch.Generator(device=DEV).manual_seed(0))
     g = torch.Generator().manual_seed(0)
-    frames = [Image.fromarray((torch.rand(360, 640, 3, generator=g) * 255).byte().numpy()) for _ in range(5)]
+    frames = [Image.fromarray((torch.rand(360, 640, 3, generator=g) * 255).byte().numpy()) for _ in range(6)]
     rows, snap = [], None
     for i, f in enumerate(frames):
         action, completion = pol.act(f)
         rows.append({"sampled": list(pol.sampled_tokens), "sampled_logp": list(pol.sampled_logp), "raw": completion,
                      "thought": list(pol.thought_tokens), "thought_logp": list(pol.thought_logp)})
-        if i == 0:
-            snap = {"layers": snapshot(pol.cache, pol.decoder.types), "next_pos": pol.next_pos, "owed": pol.owed}
+        if i == 1:  # after the 2nd turn: the per-turn size (and so the window) is measured
+            snap = {"layers": snapshot(pol.cache, pol.decoder.types), "next_pos": pol.next_pos, "owed": pol.owed,
+                    "kv_len": pol.kv_len, "sink": pol.sink, "window": pol.window_tokens()}
     enc = lambda s: tok.encode(s, add_special_tokens=False)  # noqa: E731
     think_ids = {"open": enc(THINK_OPEN), "close": enc(THINK_CLOSE), "after_end": enc(THINK_AFTER_END),
                  "end": tok.convert_tokens_to_ids("</think>")}
-    inp, turns, targets = stream_window(model, proc, snap, rows[1:], frames[1:],
+    inp, turns, targets = stream_window(model, proc, snap, rows[2:], frames[2:],
                                         turn_text(proc, system, USER_TEXT, PREFILL_REASONING), think_ids)
     with torch.no_grad():
         logits = model(**inp).logits[0].float()
+        unmasked = {k: v for k, v in inp.items() if k != "attention_mask"}
+        unmasked["past_key_values"] = __import__("sili_quartz.stream_state", fromlist=["x"]).frozen_cache(
+            snap["layers"], model.config.get_text_config(), device=DEV)
+        logits_unmasked = model(**unmasked).logits[0].float()
     vocab = torch.tensor(action_vocab(tok), device=DEV)
     tvocab = torch.tensor(thought_vocab(tok), device=DEV)
     diffs = []
-    for t, r in zip(turns, rows[1:]):
+    for t, r in zip(turns, rows[2:]):
         assert [int(targets[p]) for p in t["action"]] == r["sampled"]
         assert [int(targets[p]) for p in t["think"]] == r["thought"]
         for pos, key, voc in ((t["action"], "sampled_logp", vocab), (t["think"], "thought_logp", tvocab)):
@@ -107,5 +113,6 @@ def test_stream_window_reproduces_the_actors_sampled_log_probs_on_the_real_model
             got = lp.gather(1, idx[:, None])[:, 0]
             diffs.append((got - torch.tensor(r[key], device=DEV)).abs())
     d = torch.cat(diffs)
-    print(f"stream window vs actor log-probs: {len(d)} tokens, mean |diff| {d.mean():.4f}, max {d.max():.4f}")
+    print(f"stream window vs actor log-probs: {len(d)} tokens, mean |diff| {d.mean():.4f}, max {d.max():.4f}; "
+          f"without the trim mask the logits differ by up to {(logits - logits_unmasked).abs().max():.3f}")
     assert d.mean() < 0.02 and d.max() < 0.2
