@@ -576,6 +576,15 @@ Status 2026-11-30: 1 built (actor + trainer); 2 built (`--stream-snapshot-every`
 including its per-decision KV trimming); 3 built (`--kv-turns`, meaningful
 only with 2); 4 not built (a new trained module: after this branch).
 
+Right after this branch, with 4: **neuralese thoughts.** A thought like "I am
+still underwater" costs 4-5 vocabulary tokens; a continuous "token" (feed
+the last hidden state back as the next input embedding, as in Coconut-style
+latent reasoning, instead of sampling a word) could carry it in one step and
+hold more than the vocabulary can say. Costs: no sampled token, so no PPO
+ratio on it (train through the window by backprop instead, which
+`--stream-state` windows already allow), and not human-readable (keep a
+probe that decodes it to the nearest words for inspection).
+
 Queue 26 (about 24 h): passing set {curio+episodic (overall winner, PC1),
 rnd_int (PC3 outlier), curio (runner-up)} x {thoughts, state, state + long KV,
 thoughts + state + long KV}; Root_g is the probe's control (`svd_select.py
