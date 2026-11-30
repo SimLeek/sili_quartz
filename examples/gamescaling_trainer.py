@@ -81,7 +81,9 @@ from sili_quartz.empowerment import state_empowerment
 from sili_quartz.gamescaling import (
     ACTION_END, MINECRAFT_KEYS, MINECRAFT_RULES, NOOP_TEXT, USER_TEXT, ActionGrammar, action_prefix_state,
     action_vocab, masked_log_probs, build_system_prompt, reasoning_probe, thought_vocab,
+    PREFILL_DIRECT, PREFILL_REASONING, THINK_AFTER_END, THINK_CLOSE, THINK_OPEN,
 )
+from sili_quartz.stream_state import allow_checkpointed_cache, stream_window, turn_text
 
 THINK_ID, NEWLINE_ID = 248068, 198  # "<think>", "\n" (GameScaling / Qwen3.5 tokenizer)
 
@@ -183,6 +185,11 @@ def main() -> None:
                     help="pr+act: also hold the action entropy between 0.8x and 1/0.8x its early value "
                          "(second dual, two-sided; a direct loss on output randomness, superseded); "
                          "+in: the input-share band")
+    ap.add_argument("--stream-state", action="store_true",
+                    help="start each window from the actor's saved carried state (needs the actor's "
+                         "--stream-snapshot-every): the window is the exact token stream the actor fed after the "
+                         "snapshot, so the Gated DeltaNet state and the attention KV window are trained as read, "
+                         "not from zero (no credit across windows: the saved state is a constant)")
     ap.add_argument("--grammar", action="store_true",
                     help="the actor sampled under the action-format mask: apply the same mask to log pi and "
                          "the entropy")
@@ -256,6 +263,12 @@ def main() -> None:
     think_index = torch.full((len(tok),), -1, dtype=torch.long, device=a.device)
     think_index[think_vocab] = torch.arange(len(think_vocab), device=a.device)
     grammar = ActionGrammar(tok, vocab.tolist()) if a.grammar else None
+    stream_text = None  # the per-turn stream text; set from the first rows (it depends on thoughts)
+    if a.stream_state:
+        allow_checkpointed_cache(model)
+        enc_ = lambda x: tok.encode(x, add_special_tokens=False)  # noqa: E731
+        think_ids = {"open": enc_(THINK_OPEN), "close": enc_(THINK_CLOSE), "after_end": enc_(THINK_AFTER_END),
+                     "end": tok.convert_tokens_to_ids("</think>")}
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
 
     linears = target_linears(model)
@@ -375,11 +388,37 @@ def main() -> None:
         t0 = time.time()
         rows = read_rows(run / "actor.jsonl", replay)
         recent = rows[-a.recent:]
-        end = random.randrange(a.window, len(recent) + 1)
-        win = recent[end - a.window:end]
-        inp = window_inputs(win)
-        ids = inp["input_ids"][0]
-        turns = turn_positions(ids.tolist(), tok, prefill="<|action_start|")
+        if a.stream_state:
+            # a window right after a saved state, all of its decisions logged, in order
+            at = {r["n"]: i for i, r in enumerate(recent)}
+            snaps = [q for q in replay.glob("stream_*.pt")
+                     if all(int(q.stem.split("_")[1]) + j in at for j in range(1, a.window + 1))]
+            if not snaps:
+                time.sleep(2)
+                continue
+            snap_path = random.choice(snaps)
+            try:
+                snap = torch.load(snap_path, map_location="cpu", weights_only=True)
+            except (OSError, RuntimeError, EOFError):
+                continue  # dropped from the ring meanwhile
+            i0 = at[snap["n"] + 1]
+            win = recent[i0:i0 + a.window]
+            if any(not r.get("sampled") for r in win):
+                continue
+            if stream_text is None:
+                stream_text = turn_text(proc, system, USER_TEXT,
+                                        PREFILL_REASONING if win[0].get("think_text") else PREFILL_DIRECT)
+            frames_ = [Image.open(replay / f"{r['n']:06d}.jpg").convert("RGB") for r in win]
+            inp, turns, tids = stream_window(model, proc, snap, win, frames_, stream_text, think_ids)
+            del snap
+            ids = inp["input_ids"][0]
+        else:
+            end = random.randrange(a.window, len(recent) + 1)
+            win = recent[end - a.window:end]
+            inp = window_inputs(win)
+            ids = inp["input_ids"][0]
+            tids = ids  # the targets: the tokens at each position (the stream window overrides the held-back ones)
+            turns = turn_positions(ids.tolist(), tok, prefill="<|action_start|")
         if len(turns) < 3:
             continue
         emp, emp_st = None, None
@@ -416,7 +455,7 @@ def main() -> None:
         # logits only where an action token is predicted (the head is 248k wide)
         keep_act = [p - 1 for t in turns for p in t["action"]]
         # short thoughts: their positions too, so the thought tokens are trained with the action
-        th_pos = {k: thought_positions(ids.tolist(), t, win[k].get("thought") or [])
+        th_pos = {k: (t["think"] or None) if "think" in t else thought_positions(ids.tolist(), t, win[k].get("thought") or [])
                   for k, t in enumerate(turns) if win[k].get("thought")}
         think_missed = sum(v is None for v in th_pos.values())
         th_pos = {k: v for k, v in th_pos.items() if v is not None}
@@ -442,7 +481,7 @@ def main() -> None:
             ores = None
             if tether_out is not None:
                 qs = [q for t in turns for q in t["action"]]
-                emitted = model.get_input_embeddings().weight[ids[qs]]
+                emitted = model.get_input_embeddings().weight[tids[qs]]
                 ores = tether_out(hs, qs, emitted)
         # log pi of each turn's sampled action tokens, over the restricted vocabulary
         logits = out.logits[0]
@@ -456,10 +495,10 @@ def main() -> None:
         for k, v in th_pos.items():
             r_ = torch.tensor([row_of[q - 1] for q in v], device=a.device)
             lp_th = logits[r_][:, think_vocab].float().log_softmax(-1)
-            th_lp[k] = lp_th.gather(1, think_index[ids[torch.tensor(v, device=a.device)]][:, None])[:, 0]
+            th_lp[k] = lp_th.gather(1, think_index[tids[torch.tensor(v, device=a.device)]][:, None])[:, 0]
         for t in turns:
             pos = torch.tensor(t["action"], device=a.device)
-            tgt = vocab_index[ids[pos]]
+            tgt = vocab_index[tids[pos]]
             ok = tgt >= 0
             rows_ = torch.tensor([row_of[int(p) - 1] for p in t["action"]], device=a.device)
             allowed = turn_mask(grammar, tgt.tolist()).to(a.device) if grammar is not None else None
@@ -522,7 +561,7 @@ def main() -> None:
                 if k not in adv:
                     continue
                 sampled, old = win[k].get("sampled"), win[k].get("sampled_logp")
-                if not sampled or ids[t["action"][:len(sampled)]].tolist() != sampled:
+                if not sampled or tids[t["action"][:len(sampled)]].tolist() != sampled:
                     continue
                 matched += 1
                 new_lp = tok_lp[k][:len(sampled)]
