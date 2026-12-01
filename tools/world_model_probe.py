@@ -266,7 +266,8 @@ def token_scores(hs, runs, chunk: int, top: float = 0.1):
         ref = float(ce.mean()) + 1e-12
         k = max(1, int(top * ce.numel()))
         idx = ce.topk(k).indices
-        out.append((float(se.mean()) / ref, float(se[idx].mean()) / ref, float(ce[idx].mean()) / ref))
+        out.append((float(se.mean()) / ref, float(se[idx].mean()) / ref, float(ce[idx].mean()) / ref, ref,
+                    float(y.pow(2).mean())))
     return out
 
 
@@ -282,7 +283,11 @@ def token_summary(ck, events, xs) -> dict:
         n_ch = len(sel[0])
         med = lambda i, c: round(st.median(x[c][i] for x in sel), 3)  # noqa: E731
         return {"n": len(sel), "col": [med(0, c) for c in range(n_ch)],
-                "top_col": [med(1, c) for c in range(n_ch)], "top_copy": [med(2, c) for c in range(n_ch)]}
+                "top_col": [med(1, c) for c in range(n_ch)], "top_copy": [med(2, c) for c in range(n_ch)],
+                # raw copy error (frame-to-frame change of the chunk input) and the input's mean square:
+                # their ratio shows whether the chunk's input still changes with the frame
+                "raw_copy": [float(f"{st.median(x[c][3] for x in sel):.4g}") for c in range(n_ch)],
+                "raw_power": [float(f"{st.median(x[c][4] for x in sel):.4g}") for c in range(n_ch)]}
 
     return {"checkpoint": ck, "tokens": True, "all": summ(xs),
             "by_bin": {b: summ([x for ev, x in zip(events, xs) if ev[3] == b]) for b in ("jump", "middle", "similar")}}
