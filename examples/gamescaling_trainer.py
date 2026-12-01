@@ -204,7 +204,8 @@ def main() -> None:
     ap.add_argument("--energy-reactivity", type=float, default=0.0,
                     help="energy's setpoint error (as energy.NeuronEnergy, default there 0.01): each energy "
                          "neuron's |activation| gets gradient toward keeping its energy at the setpoint (1.0): "
-                         "up when it is too quiet, down when too busy. 0 = the forward perturbation only")
+                         "up when it is too quiet, down when too busy. 0 = the forward perturbation only. With "
+                         "--lr-tether it is stepped with the tether (a representation term), not the policy")
     ap.add_argument("--lr-tether", type=float, default=None,
                     help="give the tether its own AdamW over the same adapters at this lr (direct params at "
                          "lr/5), stepped from the tether's own gradient; the policy's optimizer keeps --lr. "
@@ -647,14 +648,16 @@ def main() -> None:
         if "self_loss" in res:
             loss = loss + res["self_loss"]
         energy_aux = energy.aux_loss() if not warm else None
-        if energy_aux is not None:
-            loss = loss + energy_aux
+        if energy_aux is not None and a.lr_tether is None:
+            loss = loss + energy_aux  # with --lr-tether it rides the tether's update instead (below)
         loss_t = None
         if tres is not None and not warm:
             if a.lr_tether is None:
                 loss = loss + a.w_tether * tres["tether_loss"]
             else:
                 loss_t = a.w_tether * tres["tether_loss"]
+        if energy_aux is not None and a.lr_tether is not None:
+            loss_t = energy_aux if loss_t is None else loss_t + energy_aux
         if loss_nov is not None and not warm:
             loss = loss + loss_nov  # trains the RND predictor only (its input is detached)
         if ores is not None and not warm:
