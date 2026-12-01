@@ -288,6 +288,13 @@ smallest controller that sets the dose, working before 3 and 4.
     reference replay, against copy and current-frame baselines.
 
 ## 3. Stochastic annealing + health pass: "sleep"
+- **Sleep re-normalizes the optimizer state, so it should let the policy,
+  prediction and energy terms share one optimizer again (user 2026-12-01).**
+  For now the predictor and energy's setpoint error get their own update
+  (`--lr-tether`: a second AdamW, or the policy Adam's second moment), because
+  with one Adam a well-trained term leaves the shared state unable to train the
+  others. A sleep pass that renormalizes that state removes the reason; test
+  folding the three back into one optimizer once sleep exists.
 - **Sleep window (≤ 8 h/day, once a day) = annealing + health passes that
   improve the optimizer state.** Sparse backprop runs during BOTH wake and
   sleep. fp4-fix is a separate, later thing (only once we are at fp4). So the

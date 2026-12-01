@@ -38,6 +38,16 @@ Status: **fails**, **testing**, **in use**, **built** (not yet run), **planned**
 | Tether only chunk 1 (the frozen real input) | ours | testing (A7) |
 | Energy's setpoint error back in the scan energy (`--energy-reactivity 0.01`): a required part of energy the fast version had dropped; may also resist the deep inputs going static | ours (user) | built; A8 = A6 + reactivity, queued |
 | Change-driven energy (cost on |x(t) - x(t-1)| at the same patch) | ours | idea, if A8 is not enough |
+| Curiosity reward from the predictor's surprise: per-patch column error beyond copy on the next frame | ICM (Pathak et al. 2017), on our columns | planned for stage B, beside energy + episodic |
+| Curiosity reward from learning progress: how much that error fell on similar scenes | Schmidhuber 1991; Oudeyer et al. 2007 (robust to "noisy TV" frames) | planned for stage B |
+
+The winner's reward (energy drive reduction + episodic novelty) does not use
+the predictor: episodic novelty is "unlike what I have seen" on one layer, and
+energy adds the same on internal neurons (static or chaotic activity is what it
+must correct). The two predictor rewards tie curiosity to how well the
+prediction works. Later, sleep (TODO section 3) should renormalize the
+optimizer state so the policy, prediction and energy terms can share one
+optimizer again.
 | Variance term | VICReg (Bardes et al. 2022) | not planned (user: little help) |
 | Error-weighted training: weight patches by how much they changed (`--tether-weight change`) | prioritized replay (Schaul et al. 2016) | in use |
 | Separate learning rate for the predictor: a second AdamW over the same adapters (`--lr-tether`); Adam caps each parameter's step near its lr, so loss weighting cannot do this | ours | built (6246cc3), offline smoke queued (B0) |
