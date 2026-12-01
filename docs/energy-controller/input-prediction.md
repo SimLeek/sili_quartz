@@ -93,6 +93,8 @@ fifth of the run (chunks 1-3), against copy:
 | 8 | 7 with 8-wide residual groups | 1.46, 1.42, 1.63 | 0.14, 0.15, 0.14 | fails, worse |
 | 9 | per-token raw (the design), frozen senses, energy off (213 steps; shared the P40 with another trainer for ~3 min) | 5.25, 5.98, 3.70 | 1.0 (raw, relative to copy) | learning: falls 4x over the run (19.4 -> 5.3 in chunk 1 after an early spike), still 4-6x copy; top-10 % patches 9.8-11.0 vs copy 6.9-7.9 |
 
+| A2 | per-token raw, energy on the input neurons (dose 33), vision trainable (135 steps) | 4.70, 0.90, 0.90 | 1.0 (raw, relative to copy) | chunks 2-3 below copy (top-10 %: 1.11 vs 1.42, 1.20 vs 1.44), against 6.0 / 3.7 for #9 with energy off; chunk 1 unstable (spike 10.8: its target, the vision output, moves). Copy-relative units hide copy drift: log raw copy too |
+
 Per-node probe of the existing checkpoints (global columns, 126 test events):
 no checkpoint's columns predicted the next input (column R^2 at or below -1
 in every chunk, gain -1.3 to -2.0 against copy); Root_g's checkpoint equals

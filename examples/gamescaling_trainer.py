@@ -682,6 +682,8 @@ def main() -> None:
                 row["tether_chunk_copy_mse"] = tres["tether_chunk_copy_mse"]
             if "tether_top_mse" in tres:
                 row["tether_top_mse"], row["tether_top_copy_mse"] = tres["tether_top_mse"], tres["tether_top_copy_mse"]
+            if "tether_raw_copy_mse" in tres:
+                row["tether_raw_copy_mse"] = tres["tether_raw_copy_mse"]
         if ores is not None:
             row["tether_out_mse"] = round(ores["tether_out_mse"], 4)
         if drives is not None:

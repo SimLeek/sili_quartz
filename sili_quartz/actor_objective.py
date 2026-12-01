@@ -461,7 +461,7 @@ class PerTokenTether(nn.Module):
             return None
         cur_idx = torch.cat([torch.arange(a, b) for (a, b), _ in pairs]).to(hs[0].device)
         nxt_idx = torch.cat([torch.arange(a, b) for _, (a, b) in pairs]).to(hs[0].device)
-        losses, mses, copies, top_mses, top_copies = [], [], [], [], []
+        losses, mses, copies, top_mses, top_copies, raw_copy = [], [], [], [], [], []
         for c in range(self.n_chunks):
             lo = c * self.chunk
             if self.units is not None:  # MLP hidden units of the chunk's layers (hooked in the forward)
@@ -479,6 +479,7 @@ class PerTokenTether(nn.Module):
                 se = (x - y).pow(2).mean(1)
                 ce = (cur - y).pow(2).mean(1)
                 scale = ce.mean().detach() + 1e-9  # so 1.0 = as good as copy, per chunk
+                raw_copy.append(round(float(scale), 4))  # copy's own error in raw units: shows input drift
                 se, ce = se / scale, ce / scale
             else:
                 yz, cz = self._z(y, ref_y), self._z(cur, ref_y)
@@ -501,7 +502,8 @@ class PerTokenTether(nn.Module):
         total = torch.stack(losses).mean()
         return {"tether_loss": total, "tether_mse": float(np.mean(mses)), "tether_copy_mse": float(np.mean(copies)),
                 "tether_chunk_mse": mses, "tether_chunk_copy_mse": copies,
-                "tether_top_mse": top_mses, "tether_top_copy_mse": top_copies, "tether_tokens": int(cur_idx.numel())}
+                "tether_top_mse": top_mses, "tether_top_copy_mse": top_copies, "tether_tokens": int(cur_idx.numel()),
+                **({"tether_raw_copy_mse": raw_copy} if raw_copy else {})}
 
 
 class OutputTether(nn.Module):
