@@ -71,7 +71,7 @@ import torch
 from PIL import Image
 
 from sili_quartz.actor_objective import (
-    Boredom, ChunkTether, CovControl, Dual, EpisodicNovelty, RNDNovelty, RewardMix, InputTether, OutputTether, energy_drive, PredictiveInfo, choice_columns, image_means, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
+    Boredom, ChunkTether, CovControl, Dual, EpisodicNovelty, RNDNovelty, RewardMix, InputTether, OutputTether, PerTokenTether, energy_drive, PredictiveInfo, choice_columns, image_means, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
 from sili_quartz.continual import (
@@ -166,6 +166,10 @@ def main() -> None:
     ap.add_argument("--ppo-eps", type=float, default=0.2, help="PPO ratio clip")
     ap.add_argument("--checkpoint-every", type=float, default=1800.0, help="seconds between full checkpoints")
     ap.add_argument("--lr-direct", type=float, default=1e-5, help="norms, gates, biases, ...")
+    ap.add_argument("--freeze-visual", action="store_true",
+                    help="no adapters or direct updates in the vision tower: the image embeddings (chunk 1's "
+                         "next-input target) stay fixed, so the tether cannot make frames predictable by making "
+                         "them all look alike (it did at lr 1e-3, energy off)")
     ap.add_argument("--w-rep", type=float, default=1.0)
     ap.add_argument("--w-pg", type=float, default=1.0)
     ap.add_argument("--w-health", type=float, default=1.0)
@@ -193,10 +197,13 @@ def main() -> None:
     ap.add_argument("--grammar", action="store_true",
                     help="the actor sampled under the action-format mask: apply the same mask to log pi and "
                          "the entropy")
-    ap.add_argument("--tether", choices=("none", "head", "col", "chunks"), default="none",
+    ap.add_argument("--tether", choices=("none", "head", "col", "chunks", "tokens"), default="none",
                     help="input tether: the centre state after acting predicts the next frame's input "
                          "(head: linear readout; col: neural columns, each column's average matches one value)")
     ap.add_argument("--w-tether", type=float, default=1.0)
+    ap.add_argument("--tether-weight", choices=("change", "uniform"), default="change",
+                    help="--tether tokens: weight each token's error by how much it changed between frames "
+                         "(plus a floor), or uniformly")
     ap.add_argument("--tether-col-size", type=int, default=8, help="neurons per column for --tether col")
     ap.add_argument("--tether-chunk", type=int, default=4,
                     help="layers per chunk for --tether chunks and the input-share guard")
@@ -272,14 +279,21 @@ def main() -> None:
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
 
     linears = target_linears(model)
+    if a.freeze_visual:
+        linears = {n: m for n, m in linears.items() if not n.startswith("model.visual.")}
     lora = ContinualLoRA(linears, rank=a.rank, seed=a.seed)
     direct = direct_params(model, linears)
+    if a.freeze_visual:
+        direct = {n: p for n, p in direct.items() if not n.startswith("model.visual.")}
     for p in direct.values():
         p.requires_grad_(True)
     pi = PredictiveInfo(a.arm).to(a.device)
     n_layers = len(model.model.language_model.layers)
     if a.tether == "chunks":
         tether = ChunkTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks).to(a.device)
+    elif a.tether == "tokens":
+        tether = PerTokenTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks,
+                                weight=a.tether_weight).to(a.device)
     elif a.tether != "none":
         tether = InputTether(a.tether, col_size=a.tether_col_size, seed=a.seed).to(a.device)
     else:
@@ -472,7 +486,9 @@ def main() -> None:
         with torch.set_grad_enabled(not warm):
             res = pi(feats)
             tres = None
-            if isinstance(tether, ChunkTether):
+            if isinstance(tether, PerTokenTether):
+                tres = tether(hs, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]))
+            elif isinstance(tether, ChunkTether):
                 tres = tether(hs, [t["action"][-1] for t in turns],
                               image_runs(ids.tolist(), image_token, [t["state"] for t in turns]))
             elif tether is not None:
@@ -655,6 +671,8 @@ def main() -> None:
             if "tether_chunk_mse" in tres:
                 row["tether_chunk_mse"] = tres["tether_chunk_mse"]
                 row["tether_chunk_copy_mse"] = tres["tether_chunk_copy_mse"]
+            if "tether_top_mse" in tres:
+                row["tether_top_mse"], row["tether_top_copy_mse"] = tres["tether_top_mse"], tres["tether_top_copy_mse"]
         if ores is not None:
             row["tether_out_mse"] = round(ores["tether_out_mse"], 4)
         if drives is not None:

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 
@@ -393,6 +394,69 @@ class ChunkTether(nn.Module):
         total = torch.stack(losses).mean()
         return {"tether_loss": total, "tether_mse": float(total), "tether_copy_mse": sum(copies) / len(copies),
                 "tether_chunk_mse": mses, "tether_chunk_copy_mse": copies}
+
+
+class PerTokenTether(nn.Module):
+    """1x1 x depth columns. For each image token p (one merged 28x28 patch) and each
+    chunk of `chunk` layers: the average of the chunk's layer outputs at p on frame t
+    must match the chunk's input at the same p on frame t+1 (detached). Copy (the
+    chunk's input at p on frame t) is the baseline: on mostly still frames it is
+    nearly right, and what the columns learn on top of it is local change.
+    Standardized per dimension by banks of recent token rows, as ChunkTether.
+    weight "change": each token's squared error is weighted by how much that token
+    changed between the frames (standardized copy error), plus a floor, so regions
+    that did not change barely train. A representation loss only, never a reward."""
+
+    def __init__(self, n_layers: int, chunk: int = 4, bank: int = 8192, n_tethered: int | None = None,
+                 weight: str = "change", floor: float = 0.1, top: float = 0.1):
+        super().__init__()
+        assert n_layers % chunk == 0 and weight in ("uniform", "change")
+        self.chunk, self.bank_size, self.weight, self.floor, self.top = chunk, bank, weight, floor, top
+        self.n_chunks = n_layers // chunk if n_tethered is None else min(n_tethered, n_layers // chunk)
+        self.bx: list[Tensor | None] = [None] * self.n_chunks
+        self.by: list[Tensor | None] = [None] * self.n_chunks
+
+    @staticmethod
+    def _z(x: Tensor, ref: Tensor) -> Tensor:
+        return (x - ref.mean(0)) / (ref.std(0) + 1e-5)
+
+    def forward(self, hs, runs: list[tuple[int, int]]) -> dict | None:
+        """runs: (start, end) of each turn's image tokens, in turn order."""
+        pairs = [(runs[i], runs[i + 1]) for i in range(len(runs) - 1)
+                 if runs[i][1] - runs[i][0] == runs[i + 1][1] - runs[i + 1][0]]
+        if not pairs:
+            return None
+        cur_idx = torch.cat([torch.arange(a, b) for (a, b), _ in pairs]).to(hs[0].device)
+        nxt_idx = torch.cat([torch.arange(a, b) for _, (a, b) in pairs]).to(hs[0].device)
+        losses, mses, copies, top_mses, top_copies = [], [], [], [], []
+        for c in range(self.n_chunks):
+            lo = c * self.chunk
+            x = torch.stack([hs[lo + k + 1][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
+            y = hs[lo][0, nxt_idx].detach().float()
+            cur = hs[lo][0, cur_idx].detach().float()
+            ref_x = x.detach() if self.bx[c] is None else torch.cat([self.bx[c], x.detach()], 0)
+            ref_y = y if self.by[c] is None else torch.cat([self.by[c], y], 0)
+            yz, cz = self._z(y, ref_y), self._z(cur, ref_y)
+            se = (self._z(x, ref_x) - yz).pow(2).mean(1)  # per token
+            ce = (cz - yz).pow(2).mean(1)
+            if self.weight == "change":
+                w = ce / (ce.mean() + 1e-9) + self.floor
+                loss = (w * se).sum() / w.sum()
+            else:
+                loss = se.mean()
+            k = max(1, int(self.top * ce.numel()))
+            top = ce.topk(k).indices
+            losses.append(loss)
+            mses.append(round(float(se.mean()), 4))
+            copies.append(round(float(ce.mean()), 4))
+            top_mses.append(round(float(se[top].mean()), 4))
+            top_copies.append(round(float(ce[top].mean()), 4))
+            self.bx[c] = ref_x[-self.bank_size:]
+            self.by[c] = ref_y[-self.bank_size:].detach()
+        total = torch.stack(losses).mean()
+        return {"tether_loss": total, "tether_mse": float(np.mean(mses)), "tether_copy_mse": float(np.mean(copies)),
+                "tether_chunk_mse": mses, "tether_chunk_copy_mse": copies,
+                "tether_top_mse": top_mses, "tether_top_copy_mse": top_copies, "tether_tokens": int(cur_idx.numel())}
 
 
 class OutputTether(nn.Module):

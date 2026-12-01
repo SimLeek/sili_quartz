@@ -495,3 +495,31 @@ def test_reward_mix_puts_drives_on_one_scale_and_passes_a_single_drive_through()
     zb = abs((b[0] - sb[1]) / (sb[2] / sb[0]) ** 0.5)
     assert abs(out[0] - (((a[0] - sa[1]) / (sa[2] / sa[0]) ** 0.5) + ((b[0] - sb[1]) / (sb[2] / sb[0]) ** 0.5))) < 1e-9
     assert za < 5 and zb < 5  # both standardized: neither swamps the other
+
+
+def test_per_token_tether_scores_columns_per_patch_against_copy():
+    """Columns that equal the next frame's chunk input at each patch score ~0; the
+    copy baseline is the change between frames; gradient reaches only the columns."""
+    from sili_quartz.actor_objective import PerTokenTether
+
+    torch.manual_seed(0)
+    n_layers, chunk, d, P = 4, 2, 6, 5
+    runs = [(0, P), (P + 3, 2 * P + 3), (2 * P + 6, 3 * P + 6)]  # three frames of P image tokens
+    L = 3 * P + 8
+    base = torch.randn(1, L, d)
+    hs = [base.clone() for _ in range(n_layers + 1)]
+    for lo in range(0, n_layers, chunk):
+        for (a, b), (a2, b2) in zip(runs[:-1], runs[1:]):
+            for k in range(chunk):  # each layer of the chunk outputs the next frame's chunk input at p
+                hs[lo + k + 1][0, a:b] = hs[lo][0, a2:b2]
+    hs = [h.requires_grad_(True) for h in hs]
+    tether = PerTokenTether(n_layers, chunk=chunk)
+    out = tether(hs, runs)
+    assert out["tether_tokens"] == 2 * P
+    assert max(out["tether_chunk_mse"]) < 1e-6
+    assert min(out["tether_chunk_copy_mse"]) > 0.1  # frames differ, so copy is wrong
+    out["tether_loss"].backward()
+    assert hs[0].grad is None or float(hs[0].grad[0, runs[1][0]:runs[1][1]].abs().sum()) == 0.0  # targets detached
+
+    # unequal image runs (a resolution change) are skipped, not misaligned
+    assert tether(hs, [(0, P), (P + 3, P + 5)]) is None
