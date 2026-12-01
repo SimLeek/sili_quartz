@@ -333,6 +333,14 @@ small MQAR recurrent transformer models.
   Jacobian.
 
 ## 4. HDD hippocampus
+0. **Disk setup (user, 2026-12-01): no head parking.** The hippocampus
+   writes small bursts all day, which on a laptop drive's default APM 128
+   means a head unload/load per burst. Bee's ST2000LM007 hit 617,787 load
+   cycles (rated ~600k) and threw a device fault on a cache flush (root fs
+   went read-only, queue 26 lost a run). `sudo bash tools/disk_no_park.sh`
+   sets APM 254 now and at every boot (udev rule); applied on Bee
+   2026-12-01 (load cycles 617,787 at 02:32 UTC: check it stays flat).
+   An SSD for `~/runs` is still the better fix when there is one.
 1. Port sili cpu so that forward can add contribution to one subset of input
    rows while backward adds gradient + optimizer updates to another subset.
 2. fp4 hadamard working in VRAM on an MQAR example.
