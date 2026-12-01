@@ -543,3 +543,39 @@ def test_per_token_tether_width_columns_tie_only_group_averages():
         shifted[k][0, :P, 1] -= 1.0
     b = t2(shifted, runs)["tether_chunk_mse"][0]
     assert abs(a - b) < 1e-4
+
+
+def test_per_token_tether_mlp_units_hooks_feed_the_columns():
+    """--tether-units mlp: the columns are the MLP hidden units (down_proj input) captured
+    by forward hooks; the loss trains the weights that produce them."""
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from sili_quartz.actor_objective import PerTokenTether
+
+    torch.manual_seed(2)
+    d, width, n_layers, P = 8, 16, 2, 3
+
+    class MLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.up = nn.Linear(d, width)
+            self.down_proj = nn.Linear(width, d)
+
+        def forward(self, x):
+            return self.down_proj(torch.relu(self.up(x)))
+
+    mlps = nn.ModuleList([MLP() for _ in range(n_layers)])
+    model = SimpleNamespace(model=SimpleNamespace(language_model=SimpleNamespace(
+        layers=[SimpleNamespace(mlp=m) for m in mlps])))
+    tether = PerTokenTether(n_layers, chunk=2, col_size=4, d_model=d, model=model)
+    x0 = torch.randn(1, 2 * P + 2, d)
+    hs = [x0]
+    for m in mlps:
+        hs.append(hs[-1] + m(hs[-1]))
+    out = tether(hs, [(0, P), (P + 2, 2 * P + 2)])
+    assert set(tether.units) == {0, 1}
+    assert tether.reduce.shape == (d, width // 4)
+    out["tether_loss"].backward()
+    assert mlps[0].up.weight.grad is not None and float(mlps[0].up.weight.grad.abs().sum()) > 0

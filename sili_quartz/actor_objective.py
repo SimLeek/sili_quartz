@@ -409,24 +409,43 @@ class PerTokenTether(nn.Module):
 
     def __init__(self, n_layers: int, chunk: int = 4, bank: int = 8192, n_tethered: int | None = None,
                  weight: str = "change", floor: float = 0.1, top: float = 0.1, col_size: int = 1,
-                 d_model: int = 1024, seed: int = 0):
+                 d_model: int = 1024, seed: int = 0, model: nn.Module | None = None):
         """col_size > 1: neural columns across width too. Each group of col_size neurons
         (averaged over the chunk's layers) carries one value: the input reduced to
         d_model / col_size values by a fixed random orthogonal projection (not trained),
         so single neurons stay free and only each group's average is tied to the input."""
         super().__init__()
-        assert n_layers % chunk == 0 and weight in ("uniform", "change") and d_model % col_size == 0
+        assert n_layers % chunk == 0 and weight in ("uniform", "change")
+        self.chunk, self.bank_size, self.weight, self.floor, self.top = chunk, bank, weight, floor, top
+        self.n_chunks = n_layers // chunk if n_tethered is None else min(n_tethered, n_layers // chunk)
         self.col_size = col_size
-        if col_size > 1:
+        # model given: the columns are made of the MLP hidden units (the down projection's
+        # input, act(gate) * up, after energy), the same neurons energy acts on, instead of
+        # residual-stream coordinates (which have no privileged basis)
+        self.units = None
+        if model is not None:
+            layers = model.model.language_model.layers
+            width = layers[0].mlp.down_proj.in_features
+            self.units = {}
+            for i, layer in enumerate(layers):
+                layer.mlp.down_proj.register_forward_pre_hook(self._keep(i))
+        else:
+            width = d_model
+        assert width % col_size == 0
+        if col_size > 1 or model is not None:
             g = torch.Generator().manual_seed(seed)
-            q, _ = torch.linalg.qr(torch.randn(d_model, d_model // col_size, generator=g))
+            q, _ = torch.linalg.qr(torch.randn(d_model, width // col_size, generator=g))
             self.register_buffer("reduce", q)
         else:
             self.reduce = None
-        self.chunk, self.bank_size, self.weight, self.floor, self.top = chunk, bank, weight, floor, top
-        self.n_chunks = n_layers // chunk if n_tethered is None else min(n_tethered, n_layers // chunk)
         self.bx: list[Tensor | None] = [None] * self.n_chunks
         self.by: list[Tensor | None] = [None] * self.n_chunks
+
+    def _keep(self, i: int):
+        def hook(_module, args):
+            if self.units is not None and i < self.n_chunks * self.chunk:
+                self.units[i] = args[0]
+        return hook
 
     @staticmethod
     def _z(x: Tensor, ref: Tensor) -> Tensor:
@@ -443,7 +462,10 @@ class PerTokenTether(nn.Module):
         losses, mses, copies, top_mses, top_copies = [], [], [], [], []
         for c in range(self.n_chunks):
             lo = c * self.chunk
-            x = torch.stack([hs[lo + k + 1][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
+            if self.units is not None:  # MLP hidden units of the chunk's layers (hooked in the forward)
+                x = torch.stack([self.units[lo + k][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
+            else:
+                x = torch.stack([hs[lo + k + 1][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
             y = hs[lo][0, nxt_idx].detach().float()
             cur = hs[lo][0, cur_idx].detach().float()
             if self.reduce is not None:
