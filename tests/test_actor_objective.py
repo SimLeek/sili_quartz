@@ -579,3 +579,17 @@ def test_per_token_tether_mlp_units_hooks_feed_the_columns():
     assert tether.reduce.shape == (d, width // 4)
     out["tether_loss"].backward()
     assert mlps[0].up.weight.grad is not None and float(mlps[0].up.weight.grad.abs().sum()) > 0
+
+
+def test_per_token_tether_raw_norm_reads_relative_to_copy():
+    """norm none: raw token vectors; copy's error reads 1.0 and perfect columns 0."""
+    from sili_quartz.actor_objective import PerTokenTether
+
+    torch.manual_seed(3)
+    n_layers, chunk, d, P = 2, 2, 6, 4
+    runs = [(0, P), (P + 2, 2 * P + 2)]
+    hs = [torch.randn(1, 2 * P + 4, d) for _ in range(n_layers + 1)]
+    for k in (1, 2):
+        hs[k][0, :P] = hs[0][0, P + 2:2 * P + 2]
+    out = PerTokenTether(n_layers, chunk=chunk, norm="none")(hs, runs)
+    assert out["tether_chunk_mse"][0] < 1e-6 and abs(out["tether_chunk_copy_mse"][0] - 1.0) < 1e-4

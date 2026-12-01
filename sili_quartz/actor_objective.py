@@ -409,7 +409,7 @@ class PerTokenTether(nn.Module):
 
     def __init__(self, n_layers: int, chunk: int = 4, bank: int = 8192, n_tethered: int | None = None,
                  weight: str = "change", floor: float = 0.1, top: float = 0.1, col_size: int = 1,
-                 d_model: int = 1024, seed: int = 0, model: nn.Module | None = None):
+                 d_model: int = 1024, seed: int = 0, model: nn.Module | None = None, norm: str = "bank"):
         """col_size > 1: neural columns across width too. Each group of col_size neurons
         (averaged over the chunk's layers) carries one value: the input reduced to
         d_model / col_size values by a fixed random orthogonal projection (not trained),
@@ -418,6 +418,8 @@ class PerTokenTether(nn.Module):
         assert n_layers % chunk == 0 and weight in ("uniform", "change")
         self.chunk, self.bank_size, self.weight, self.floor, self.top = chunk, bank, weight, floor, top
         self.n_chunks = n_layers // chunk if n_tethered is None else min(n_tethered, n_layers // chunk)
+        assert norm in ("bank", "none")
+        self.norm = norm  # "none": raw vectors compared as they are, loss relative to copy's error
         self.col_size = col_size
         # model given: the columns are made of the MLP hidden units (the down projection's
         # input, act(gate) * up, after energy), the same neurons energy acts on, instead of
@@ -473,9 +475,15 @@ class PerTokenTether(nn.Module):
                 y, cur = y @ self.reduce, cur @ self.reduce
             ref_x = x.detach() if self.bx[c] is None else torch.cat([self.bx[c], x.detach()], 0)
             ref_y = y if self.by[c] is None else torch.cat([self.by[c], y], 0)
-            yz, cz = self._z(y, ref_y), self._z(cur, ref_y)
-            se = (self._z(x, ref_x) - yz).pow(2).mean(1)  # per token
-            ce = (cz - yz).pow(2).mean(1)
+            if self.norm == "none":  # the chunk's average token vector against the next input token vector
+                se = (x - y).pow(2).mean(1)
+                ce = (cur - y).pow(2).mean(1)
+                scale = ce.mean().detach() + 1e-9  # so 1.0 = as good as copy, per chunk
+                se, ce = se / scale, ce / scale
+            else:
+                yz, cz = self._z(y, ref_y), self._z(cur, ref_y)
+                se = (self._z(x, ref_x) - yz).pow(2).mean(1)  # per token
+                ce = (cz - yz).pow(2).mean(1)
             if self.weight == "change":
                 w = ce / (ce.mean() + 1e-9) + self.floor
                 loss = (w * se).sum() / w.sum()

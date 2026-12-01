@@ -204,6 +204,9 @@ def main() -> None:
     ap.add_argument("--tether-units", choices=("residual", "mlp"), default="residual",
                     help="--tether tokens: columns of residual-stream coordinates, or of MLP hidden units "
                          "(the neurons energy acts on)")
+    ap.add_argument("--tether-norm", choices=("bank", "none"), default="bank",
+                    help="--tether tokens: standardize columns and targets per dimension by banks of recent "
+                         "values, or compare the raw vectors (loss relative to copy's error)")
     ap.add_argument("--tether-weight", choices=("change", "uniform"), default="change",
                     help="--tether tokens: weight each token's error by how much it changed between frames "
                          "(plus a floor), or uniformly")
@@ -298,7 +301,8 @@ def main() -> None:
         tether = PerTokenTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks,
                                 weight=a.tether_weight, col_size=a.tether_col_size,
                                 d_model=model.config.text_config.hidden_size, seed=a.seed,
-                                model=model if a.tether_units == "mlp" else None).to(a.device)
+                                model=model if a.tether_units == "mlp" else None,
+                                norm=a.tether_norm).to(a.device)
     elif a.tether != "none":
         tether = InputTether(a.tether, col_size=a.tether_col_size, seed=a.seed).to(a.device)
     else:
