@@ -213,8 +213,8 @@ def main() -> None:
                          "weighting a loss only changes its share of that step. Costs a second backward")
     ap.add_argument("--tether-precond", choices=("adam", "shared"), default="adam",
                     help="with --lr-tether: adam = a second AdamW (its own m, v: one more optimizer state); "
-                         "shared = no new state, step lr * g / (sqrt(v) + eps) with v the policy optimizer's "
-                         "bias-corrected second moment (|g| where it has none yet: a sign step)")
+                         "shared = no new state, step lr * g / (max(sqrt(v), |g|) + eps) with v the policy "
+                         "optimizer's bias-corrected second moment: at most a sign step per element")
     ap.add_argument("--tether-units", choices=("residual", "mlp"), default="residual",
                     help="--tether tokens: columns of residual-stream coordinates, or of MLP hidden units "
                          "(the neurons energy acts on)")
@@ -690,10 +690,13 @@ def main() -> None:
                             continue
                         st = opt.state.get(p, {})
                         v = st.get("exp_avg_sq")
+                        # never below the tether gradient's own size: where the policy's second moment is
+                        # ~0 (no policy gradient yet, e.g. warm-up) the step would explode; this caps each
+                        # element's step at lr (a sign step), and real policy statistics set the scale
                         if v is None:
                             denom = p.grad.abs() + 1e-8
                         else:
-                            denom = (v / (1 - beta2 ** float(st["step"]))).sqrt() + 1e-8
+                            denom = torch.maximum((v / (1 - beta2 ** float(st["step"]))).sqrt(), p.grad.abs()) + 1e-8
                         p.add_(p.grad / denom, alpha=-tether_lr[id(p)])
                         p.grad = None
         elif loss.requires_grad:
