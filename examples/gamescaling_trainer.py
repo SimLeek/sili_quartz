@@ -204,7 +204,7 @@ def main() -> None:
     ap.add_argument("--tether-weight", choices=("change", "uniform"), default="change",
                     help="--tether tokens: weight each token's error by how much it changed between frames "
                          "(plus a floor), or uniformly")
-    ap.add_argument("--tether-col-size", type=int, default=8, help="neurons per column for --tether col")
+    ap.add_argument("--tether-col-size", type=int, default=8, help="neurons per column for --tether col and --tether tokens (1 = every dimension tied)")
     ap.add_argument("--tether-chunk", type=int, default=4,
                     help="layers per chunk for --tether chunks and the input-share guard")
     ap.add_argument("--tether-chunks", type=int, default=None,
@@ -293,7 +293,8 @@ def main() -> None:
         tether = ChunkTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks).to(a.device)
     elif a.tether == "tokens":
         tether = PerTokenTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks,
-                                weight=a.tether_weight).to(a.device)
+                                weight=a.tether_weight, col_size=a.tether_col_size,
+                                d_model=model.config.text_config.hidden_size, seed=a.seed).to(a.device)
     elif a.tether != "none":
         tether = InputTether(a.tether, col_size=a.tether_col_size, seed=a.seed).to(a.device)
     else:

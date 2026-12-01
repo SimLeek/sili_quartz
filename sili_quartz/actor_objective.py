@@ -408,9 +408,21 @@ class PerTokenTether(nn.Module):
     that did not change barely train. A representation loss only, never a reward."""
 
     def __init__(self, n_layers: int, chunk: int = 4, bank: int = 8192, n_tethered: int | None = None,
-                 weight: str = "change", floor: float = 0.1, top: float = 0.1):
+                 weight: str = "change", floor: float = 0.1, top: float = 0.1, col_size: int = 1,
+                 d_model: int = 1024, seed: int = 0):
+        """col_size > 1: neural columns across width too. Each group of col_size neurons
+        (averaged over the chunk's layers) carries one value: the input reduced to
+        d_model / col_size values by a fixed random orthogonal projection (not trained),
+        so single neurons stay free and only each group's average is tied to the input."""
         super().__init__()
-        assert n_layers % chunk == 0 and weight in ("uniform", "change")
+        assert n_layers % chunk == 0 and weight in ("uniform", "change") and d_model % col_size == 0
+        self.col_size = col_size
+        if col_size > 1:
+            g = torch.Generator().manual_seed(seed)
+            q, _ = torch.linalg.qr(torch.randn(d_model, d_model // col_size, generator=g))
+            self.register_buffer("reduce", q)
+        else:
+            self.reduce = None
         self.chunk, self.bank_size, self.weight, self.floor, self.top = chunk, bank, weight, floor, top
         self.n_chunks = n_layers // chunk if n_tethered is None else min(n_tethered, n_layers // chunk)
         self.bx: list[Tensor | None] = [None] * self.n_chunks
@@ -434,6 +446,9 @@ class PerTokenTether(nn.Module):
             x = torch.stack([hs[lo + k + 1][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
             y = hs[lo][0, nxt_idx].detach().float()
             cur = hs[lo][0, cur_idx].detach().float()
+            if self.reduce is not None:
+                x = x.reshape(x.shape[0], -1, self.col_size).mean(-1)  # each width column's average
+                y, cur = y @ self.reduce, cur @ self.reduce
             ref_x = x.detach() if self.bx[c] is None else torch.cat([self.bx[c], x.detach()], 0)
             ref_y = y if self.by[c] is None else torch.cat([self.by[c], y], 0)
             yz, cz = self._z(y, ref_y), self._z(cur, ref_y)

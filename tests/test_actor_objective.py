@@ -523,3 +523,23 @@ def test_per_token_tether_scores_columns_per_patch_against_copy():
 
     # unequal image runs (a resolution change) are skipped, not misaligned
     assert tether(hs, [(0, P), (P + 3, P + 5)]) is None
+
+
+def test_per_token_tether_width_columns_tie_only_group_averages():
+    """col_size 8: one value per 8-neuron group; changing neurons inside a group while
+    keeping its average leaves the error unchanged."""
+    from sili_quartz.actor_objective import PerTokenTether
+
+    torch.manual_seed(1)
+    n_layers, chunk, d, P = 2, 2, 16, 4
+    runs = [(0, P), (P + 2, 2 * P + 2)]
+    hs = [torch.randn(1, 2 * P + 4, d) for _ in range(n_layers + 1)]
+    t = PerTokenTether(n_layers, chunk=chunk, col_size=8, d_model=d)
+    a = t(hs, runs)["tether_chunk_mse"][0]
+    t2 = PerTokenTether(n_layers, chunk=chunk, col_size=8, d_model=d)
+    shifted = [h.clone() for h in hs]
+    for k in (1, 2):  # +1 on one neuron and -1 on another of the same group: averages unchanged
+        shifted[k][0, :P, 0] += 1.0
+        shifted[k][0, :P, 1] -= 1.0
+    b = t2(shifted, runs)["tether_chunk_mse"][0]
+    assert abs(a - b) < 1e-4
