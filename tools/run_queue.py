@@ -5,6 +5,7 @@
     python tools/run_queue.py --queue ~/runs/queue.json list
     python tools/run_queue.py --queue ~/runs/queue.json set NAME order=15        (or status=hold, note=...)
     python tools/run_queue.py --queue ~/runs/queue.json remove NAME
+    python tools/run_queue.py --queue ~/runs/queue.json stop NAME [--requeue]    (kills it, incl. gpu_guard workloads)
     python tools/run_queue.py --queue ~/runs/queue.json run                      (the runner; one per machine)
 
 order: lower runs sooner; any number, so a new job goes between two others by picking a value
@@ -22,6 +23,8 @@ import argparse
 import fcntl
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import time
@@ -77,11 +80,26 @@ def alive(pid: int) -> bool:
 def refresh(q: dict) -> None:
     """Mark running jobs whose process ended as done / failed (exit code from the rc file)."""
     for j in q["jobs"]:
-        if j.get("status") == "running" and not alive(j["pid"]):
+        if j.get("status") == "running" and "pid" in j and not alive(j["pid"]):
             rc_file = Path(j["rc_file"])
             rc = int(rc_file.read_text().strip()) if rc_file.exists() and rc_file.read_text().strip() else None
             j["rc"], j["ended"] = rc, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             j["status"] = "done" if rc == 0 else "failed"
+
+
+def stop_job(j: dict) -> None:
+    """Kill a running job's process group and any workload gpu_guard started in its own group
+    (gpu_guard logs "launched pid=N pgid=M")."""
+    groups = {j["pid"]}
+    try:
+        groups |= {int(m) for m in re.findall(r"launched pid=\d+ pgid=(\d+)", Path(j["log"]).read_text())}
+    except OSError:
+        pass
+    for g in groups:
+        try:
+            os.killpg(g, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def next_jobs(q: dict) -> list[dict]:
@@ -152,6 +170,9 @@ def main() -> None:
     s.add_argument("fields", nargs="+", help="key=value (order is parsed as a number)")
     r = sub.add_parser("remove")
     r.add_argument("id")
+    st = sub.add_parser("stop")
+    st.add_argument("id")
+    st.add_argument("--requeue", action="store_true", help="set it back to pending (else: hold)")
     ru = sub.add_parser("run")
     ru.add_argument("--poll", type=float, default=30.0)
     ru.add_argument("--stop-file", type=Path, default=None)
@@ -175,6 +196,12 @@ def main() -> None:
             for kv in args.fields:
                 k, v = kv.split("=", 1)
                 j[k] = float(v) if k == "order" else ([x for x in v.split(",") if x] if k in ("gpus", "after") else v)
+        elif args.op == "stop":
+            j = job(q, args.id)
+            if j.get("status") == "running":
+                stop_job(j)
+            j["status"] = "pending" if args.requeue else "hold"
+            j.pop("pid", None)
         elif args.op == "remove":
             q["jobs"] = [j for j in q["jobs"] if j["id"] != args.id]
         elif args.op == "list":

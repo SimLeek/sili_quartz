@@ -41,3 +41,27 @@ def test_queue_runs_by_order_respects_gpus_and_dependencies(tmp_path):
     assert jobs["fails"]["status"] == "failed" and jobs["fails"]["rc"] == 3
     assert all(jobs[k]["status"] == "done" for k in ("first", "late", "other_gpu", "needs_first"))
     assert jobs["held"]["status"] == "hold" and jobs["late"]["order"] == 15
+
+
+def test_stop_kills_gpu_guard_style_workloads_and_holds_the_job(tmp_path):
+    """A job whose workload runs in its own process group (as gpu_guard does) is fully stopped."""
+    path = tmp_path / "queue.json"
+    cmd = ("setsid bash -c 'sleep 60' & echo \"launched pid=$! pgid=$!\"; wait")
+    q(path, "add", "--id", "j", "--order", "1", "--cmd", cmd)
+    runner = threading.Thread(target=q, args=(path, "run", "--poll", "0.2"))
+    runner.start()
+    time.sleep(1.0)
+    jobs = json.loads(path.read_text())["jobs"]
+    inner = int(Path(jobs[0]["log"]).read_text().split("pgid=")[1].split()[0])
+    q(path, "stop", "j")
+    runner.join(timeout=10)
+    assert not runner.is_alive()
+    time.sleep(0.3)
+    try:
+        import os
+        os.kill(inner, 0)
+        alive = True
+    except OSError:
+        alive = False
+    assert not alive
+    assert json.loads(path.read_text())["jobs"][0]["status"] == "hold"
