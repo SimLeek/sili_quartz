@@ -28,7 +28,7 @@ Status: **fails**, **testing**, **in use**, **built** (not yet run), **planned**
 | method | source | status |
 |---|---|---|
 | Depth columns, one global vector (chunk tether: last action token's chunk average vs next frame's mean image input) | ours, first version | fails: never reached copy; not the intended design |
-| 1x1 x depth columns per image token, raw vectors, loss relative to copy (`--tether tokens --tether-norm none`) | ours, the intended design | testing |
+| 1x1 x depth columns per image token, raw vectors, loss relative to copy (`--tether tokens --tether-norm none`) | ours, the intended design | testing: learning steadily (#9), 2 h run queued |
 | Same, standardized per dimension by banks (`--tether-norm bank`) | ours | fails (frozen senses: 2-4x copy) |
 | Width groups of 8 residual coordinates, projected target (`--tether-col-size 8`) | ours | fails (worse: uncorrelated) |
 | Width groups of 8 MLP hidden units, projected target (`--tether-units mlp`) | ours | built; low priority (arbitrary target map, like the above) |
@@ -51,7 +51,7 @@ each on the winner's replay; through `tools/run_queue.py`):
 2. raw, energy on the input neurons instead of freezing (the energy design);
 3. raw, frozen senses + energy on the input neurons;
 4. chunk size 6 (2 chunks tethered) against 4;
-5. the best of these for 2 h, to see whether it keeps improving.
+5. the raw run for 2 h (queued at order 15), to see whether it reaches copy.
 Pass: the bar above on chunk 1, copy stable; chunks 2-3 not drifting.
 
 **B. With the policy on** (live sessions, both GPUs): the winner's drives plus
@@ -91,7 +91,7 @@ fifth of the run (chunks 1-3), against copy:
 | 6 | per-token, banks, energy on inputs, lr 1e-3 | 1.74, 1.72, 1.72 | 1.70, 1.54, 1.48 | about copy; top-10 % chunk 1: 4.62 vs 5.78; input re-encoded (copy 0.26 -> 1.70) |
 | 7 | per-token, banks, frozen senses, energy off | 0.45, 0.62, 0.38 | 0.14, 0.14, 0.08 | fails |
 | 8 | 7 with 8-wide residual groups | 1.46, 1.42, 1.63 | 0.14, 0.15, 0.14 | fails, worse |
-| 9 | per-token raw (the design), frozen senses, energy off | | | running |
+| 9 | per-token raw (the design), frozen senses, energy off (213 steps; shared the P40 with another trainer for ~3 min) | 5.25, 5.98, 3.70 | 1.0 (raw, relative to copy) | learning: falls 4x over the run (19.4 -> 5.3 in chunk 1 after an early spike), still 4-6x copy; top-10 % patches 9.8-11.0 vs copy 6.9-7.9 |
 
 Per-node probe of the existing checkpoints (global columns, 126 test events):
 no checkpoint's columns predicted the next input (column R^2 at or below -1
