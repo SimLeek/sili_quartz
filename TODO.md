@@ -651,6 +651,17 @@ model first.
 
 ## Backlog (not blockers)
 
+- **Tell the actor about robonet outages (user 2026-12-01):** queue 26's
+  cSK run lost all input for 20+ min at 00:02 UTC (endpoint deadlock in
+  pyautogui's shared Xlib connection, fixed in robot_network PR #6, 4060033;
+  the run was redone). robonet now exits and restarts on a stalled loop
+  (endpoint ~1 s, brain ~12 s; times in Bee `~/robonet_logs/robonet_restarts.log`).
+  For now a restart is a time-skip blip the actor doesn't know about. Better:
+  the brain sends a bridge event on an endpoint restart or dropped input,
+  and the actor adds one line to its next turn ("input was lost for N s")
+  so it doesn't spend compute acting into nothing or learn from turns its
+  actions never reached; the trainer masks those turns.
+
 - **Sound input:** robot_network already takes mic and desktop audio; feed it
   to the model. Useful in many games (footsteps, mobs, cues off screen).
 - **Varying energy dose = homeostasis:** sleep homeostasis, GPU-temperature
