@@ -1,0 +1,99 @@
+# Input prediction: make it work, then put it in the tree (started 2026-12-01)
+
+Curiosity needs a working next-input predictor, and the other RL needs
+curiosity. On 2026-12-01 we found that no run so far trained one. This file
+tracks the methods (tried, being tested, planned), the plan from here to the
+tournament runs, and the results so far. Update it whenever a run moves a
+method.
+
+## What "working" means
+
+On a recording of mostly similar frames, the best a predictor can do is about
+copy (the next frame equals this one), so the bar is:
+
+- **Reach copy** on the input-side chunk with the senses fixed: the columns'
+  error at or below copy's, per patch.
+- **Beat copy where frames change**: below copy on the 10 % most-changed
+  patches (local events).
+- **Keep the input real**: copy's own error stays at its natural level (it
+  falls toward 0 if the model makes frames alike, rises if it re-encodes them).
+- **Hold up with the policy on**, in live play, and improve with curiosity
+  moving the input.
+
+## Methods (micro-todo)
+
+Status: **fails**, **testing**, **in use**, **built** (not yet run), **planned**,
+**fallback** (only if the above fail), **later**.
+
+| method | source | status |
+|---|---|---|
+| Depth columns, one global vector (chunk tether: last action token's chunk average vs next frame's mean image input) | ours, first version | fails: never reached copy; not the intended design |
+| 1x1 x depth columns per image token, raw vectors, loss relative to copy (`--tether tokens --tether-norm none`) | ours, the intended design | testing |
+| Same, standardized per dimension by banks (`--tether-norm bank`) | ours | fails (frozen senses: 2-4x copy) |
+| Width groups of 8 residual coordinates, projected target (`--tether-col-size 8`) | ours | fails (worse: uncorrelated) |
+| Width groups of 8 MLP hidden units, projected target (`--tether-units mlp`) | ours | built; low priority (arbitrary target map, like the above) |
+| Fixed senses: vision tower frozen (`--freeze-visual`) | fixed target encoder: BYOL (Grill et al. 2020), I-JEPA (Assran et al. 2023) | in use for the diagnostics |
+| Energy on the input neurons (`--energy-io --energy-io-side in`) as the collapse guard | ours | prevented collapse over 132 steps (global tether); re-encoded the input (per-token) |
+| Slow (EMA) copy for the deeper chunks' targets | BYOL, I-JEPA, SPR (Schwarzer et al. 2021) | planned, if chunks 2-3 drift or collapse |
+| Variance term | VICReg (Bardes et al. 2022) | not planned (user: little help) |
+| Error-weighted training: weight patches by how much they changed (`--tether-weight change`) | prioritized replay (Schaul et al. 2016) | in use |
+| Separate learning rate / budget for the predictor (policy keeps its slow rate) | ours | planned, for running with the policy |
+| Delta-rule surprise: the Gated DeltaNet layers' own prediction error on the next frame's tokens | fast weights (Schlag et al. 2021), DeltaNet (Yang et al. 2024) | planned as a probe (no new parameters) |
+| Forward-model head from the columns, own optimizer | ICM (Pathak et al. 2017), BYOL-Explore (Guo et al. 2022) | fallback |
+| Predictive-coding feedback: the prediction made after acting is fed into the next frame's columns | Rao & Ballard 1999, PredNet (Lotter et al. 2016), Feedback Transformer (Fan et al. 2020) | later (also gives the patch columns the same-turn action) |
+| Per-position energy neurons (state per patch and channel, not per channel) | ours (user) | later |
+
+## Plan
+
+**A. Make the predictor viable** (P40, tether only, policy loss off, 30 min
+each on the winner's replay; through `tools/run_queue.py`):
+1. raw 1x1 columns, frozen senses, energy off (running);
+2. raw, energy on the input neurons instead of freezing (the energy design);
+3. raw, frozen senses + energy on the input neurons;
+4. chunk size 6 (2 chunks tethered) against 4;
+5. the best of these for 2 h, to see whether it keeps improving.
+Pass: the bar above on chunk 1, copy stable; chunks 2-3 not drifting.
+
+**B. With the policy on** (live sessions, both GPUs): the winner's drives plus
+the best predictor, the predictor on its own learning rate. Track column vs
+copy error per patch over the session, plus the game scorecard.
+
+**C. Score it in evaluation**: `tools/world_model_probe.py --events` scores
+the old global columns; switch it to per-patch columns (copy vs columns, all
+patches and top-changed, per chunk), add that gain to `eval_node.sh` and as a
+metric in `svd_select.py`, and rescore the existing nodes.
+
+**D. Tournament**: rebuild the tree with the predictor as a required piece
+(re-run root and the passing set), then the queue-26 carriers. The PR review
+window opens here: the runs take days, so feedback or a merge can land while
+they run.
+
+## Runner
+
+`tools/run_queue.py` keeps the queue in one JSON file (`~/runs/queue.json` on
+Bee). `order` is the insertion index: lower runs sooner, and any number fits
+between two others. `gpus` lists what a job needs (P40, 2060), `after` lists
+jobs that must finish first, `status` hold skips a job. The runner re-reads the
+file every 30 s, so edits apply live.
+
+## Results so far
+
+Tether-only diagnostics on the winner's replay, 30 min each, MSE in the last
+fifth of the run (chunks 1-3), against copy:
+
+| # | setup | column MSE | copy MSE | read |
+|---|---|---|---|---|
+| 1 | global tether, run settings (lr 5e-5, clip 1, energy 33) | 1.36, 1.18, 1.07 | 0.05, 0.39, 0.75 | fails |
+| 2 | 1 + no clip | 1.40, 1.21, 1.03 | 0.04, 0.38, 0.67 | Adam: clip does not set step size |
+| 3 | 2 + energy off | 1.26, 1.07, 0.85 | 0.05, 0.26, 0.49 | a little better, still fails |
+| 4 | 3 + lr 1e-3 | 0.11, 0.08, 0.06 | 0.00, 0.00, 0.00 | collapse: vision tower made frames alike (patch_embed moved 16 %) |
+| 5 | 4 + energy on the input neurons | 0.33, 0.64, 0.36 | 0.04, 1.49, 0.78 | no collapse; chunks 2-3 below copy (targets energy-perturbed) |
+| 6 | per-token, banks, energy on inputs, lr 1e-3 | 1.74, 1.72, 1.72 | 1.70, 1.54, 1.48 | about copy; top-10 % chunk 1: 4.62 vs 5.78; input re-encoded (copy 0.26 -> 1.70) |
+| 7 | per-token, banks, frozen senses, energy off | 0.45, 0.62, 0.38 | 0.14, 0.14, 0.08 | fails |
+| 8 | 7 with 8-wide residual groups | 1.46, 1.42, 1.63 | 0.14, 0.15, 0.14 | fails, worse |
+| 9 | per-token raw (the design), frozen senses, energy off | | | running |
+
+Per-node probe of the existing checkpoints (global columns, 126 test events):
+no checkpoint's columns predicted the next input (column R^2 at or below -1
+in every chunk, gain -1.3 to -2.0 against copy); Root_g's checkpoint equals
+the base weights.

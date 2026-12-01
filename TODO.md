@@ -633,6 +633,10 @@ on the trained checkpoint and the base (control):
 
 ## Input prediction must work (user 2026-12-01: "things are on fire")
 
+Plan, method tracker (micro-todo) and results:
+[docs/energy-controller/input-prediction.md](docs/energy-controller/input-prediction.md).
+Runs go through `tools/run_queue.py` (priority queue, `~/runs/queue.json` on Bee).
+
 Curiosity needs a working next-input predictor, and the other RL needs
 curiosity. Found 2026-12-01 (raw numbers in the results doc for this):
 - The chunk tether predicted one global vector (mean next-frame input) from
