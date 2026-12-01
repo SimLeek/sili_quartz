@@ -28,7 +28,7 @@ Status: **fails**, **testing**, **in use**, **built** (not yet run), **planned**
 | method | source | status |
 |---|---|---|
 | Depth columns, one global vector (chunk tether: last action token's chunk average vs next frame's mean image input) | ours, first version | fails: never reached copy; not the intended design |
-| 1x1 x depth columns per image token, raw vectors, loss relative to copy (`--tether tokens --tether-norm none`) | ours, the intended design | plateaus at 4-9x copy with energy off (A5); below copy in chunks 2-3 with energy on the inputs (A2); A3 (frozen senses + energy on inputs) reaches copy, at or below it on the most-changed patches; A6 (2 h) running |
+| 1x1 x depth columns per image token, raw vectors, loss relative to copy (`--tether tokens --tether-norm none`) | ours, the intended design | plateaus at 4-9x copy with energy off (A5); below copy in chunks 2-3 with energy on the inputs (A2); passes with frozen senses + energy on the input neurons (A6: below copy on the most-changed patches in every chunk after 2 h); energy off plateaus at 4-9x copy (A5) |
 | Same, standardized per dimension by banks (`--tether-norm bank`) | ours | fails (frozen senses: 2-4x copy) |
 | Width groups of 8 residual coordinates, projected target (`--tether-col-size 8`) | ours | fails (worse: uncorrelated) |
 | Width groups of 8 MLP hidden units, projected target (`--tether-units mlp`) | ours | built; low priority (arbitrary target map, like the above) |
@@ -37,7 +37,7 @@ Status: **fails**, **testing**, **in use**, **built** (not yet run), **planned**
 | Slow (EMA) copy for the deeper chunks' targets | BYOL, I-JEPA, SPR (Schwarzer et al. 2021) | planned, if chunks 2-3 drift or collapse |
 | Variance term | VICReg (Bardes et al. 2022) | not planned (user: little help) |
 | Error-weighted training: weight patches by how much they changed (`--tether-weight change`) | prioritized replay (Schaul et al. 2016) | in use |
-| Separate learning rate / budget for the predictor (policy keeps its slow rate) | ours | planned, for running with the policy |
+| Separate learning rate for the predictor: a second AdamW over the same adapters (`--lr-tether`); Adam caps each parameter's step near its lr, so loss weighting cannot do this | ours | built (6246cc3), offline smoke queued (B0) |
 | Delta-rule surprise: the Gated DeltaNet layers' own prediction error on the next frame's tokens | fast weights (Schlag et al. 2021), DeltaNet (Yang et al. 2024) | planned as a probe (no new parameters) |
 | Forward-model head from the columns, own optimizer | ICM (Pathak et al. 2017), BYOL-Explore (Guo et al. 2022) | fallback |
 | Predictive-coding feedback: the prediction made after acting is fed into the next frame's columns | Rao & Ballard 1999, PredNet (Lotter et al. 2016), Feedback Transformer (Fan et al. 2020) | later (also gives the patch columns the same-turn action) |
@@ -58,10 +58,10 @@ Pass: the bar above on chunk 1, copy stable; chunks 2-3 not drifting.
 the best predictor, the predictor on its own learning rate. Track column vs
 copy error per patch over the session, plus the game scorecard.
 
-**C. Score it in evaluation**: `tools/world_model_probe.py --events` scores
-the old global columns; switch it to per-patch columns (copy vs columns, all
-patches and top-changed, per chunk), add that gain to `eval_node.sh` and as a
-metric in `svd_select.py`, and rescore the existing nodes.
+**C. Score it in evaluation**: `tools/world_model_probe.py --events --tokens`
+scores the per-patch columns (built, being tested); next: add it to `eval_node.sh` and as a metric
+in `svd_select.py` (copy-relative error on the most-changed patches, per
+chunk), and rescore the existing nodes.
 
 **D. Tournament**: rebuild the tree with the predictor as a required piece
 (re-run root and the passing set), then the queue-26 carriers. The PR review
@@ -96,6 +96,7 @@ fifth of the run (chunks 1-3), against copy:
 | A2 | per-token raw, energy on the input neurons (dose 33), vision trainable (135 steps) | 4.70, 0.90, 0.90 | 1.0 (raw, relative to copy) | chunks 2-3 below copy (top-10 %: 1.11 vs 1.42, 1.20 vs 1.44), against 6.0 / 3.7 for #9 with energy off; chunk 1 unstable (spike 10.8: its target, the vision output, moves). Copy-relative units hide copy drift: log raw copy too |
 | A5 | #9 for 2 h (815 steps) | 8.72, 8.29, 4.09 | 1.0 (raw) | plateaus after ~300-500 steps at 4-9x copy (top-10 %: 10.7-13.0 vs 6.3-7.9); #9's fall was recovery from its early spike. With energy off and fixed senses, the raw columns do not reach copy |
 | A3 | per-token raw, frozen senses + energy on the input neurons (165 steps) | 1.77, 1.28, 1.07 | 1.0 (raw) | at copy: top-10 % 4.21 vs 4.35 (chunk 1, slightly below), 2.65 vs 2.65, 2.47 vs 2.48; chunk 1 raw copy flat (input stable). Chunks 2-3 raw copy fell 5-9x early then held: layers 0-7 dropped most of the frame-to-frame variation they add over the embedding (EMA-target case). Best so far; energy is the difference from A5 |
+| A6 | A3 for 2 h (696 steps) | 1.63, 1.19, 1.03 | 1.0 (raw) | **passes the bar**: below copy on the most-changed patches in every chunk (4.04 vs 4.39, 2.74 vs 2.78, 2.71 vs 2.77), still improving; raw copy flat in all chunks. Chunk 1 overall 1.63 = small errors on still patches, which change weighting barely trains |
 
 Per-node probe of the existing checkpoints (global columns, 126 test events):
 no checkpoint's columns predicted the next input (column R^2 at or below -1

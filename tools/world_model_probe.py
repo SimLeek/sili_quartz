@@ -50,7 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 from gamescaling_trainer import CENTRE, assistant_content, read_rows  # noqa: E402
 
-from sili_quartz.actor_objective import image_means, turn_positions  # noqa: E402
+from sili_quartz.actor_objective import image_means, image_runs, turn_positions  # noqa: E402
 from sili_quartz.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
 
 
@@ -141,6 +141,10 @@ def main() -> None:
     ap.add_argument("--dump", type=Path, default=None,
                     help="(--events) write one line per test event: frame change, bin, length, and per chunk the "
                          "squared error of the standardized columns and of copy, for gain-vs-change curves")
+    ap.add_argument("--tokens", action="store_true",
+                    help="(--events) score the per-patch (1x1 x depth) columns as the --tether tokens trainer "
+                         "does: at each image token, the chunk's average output on frame t against the chunk's "
+                         "input on frame t+1, raw, relative to copy; all patches and the 10%% most changed")
     ap.add_argument("--chunk", type=int, default=4, help="layers per depth column chunk (--events), as --tether-chunk")
     a = ap.parse_args()
 
@@ -192,6 +196,10 @@ def main() -> None:
                 hs = model(**inp, output_hidden_states=True, logits_to_keep=1).hidden_states
                 after = [t["action"][-1] for t in turns]
                 states = [t["state"] for t in turns]
+                if a.events and a.tokens:
+                    xs.append(token_scores(hs, image_runs(ids, image_token, states), a.chunk))
+                    ys.append(None)
+                    continue
                 if a.events:
                     nl = len(hs) - 1
                     # per chunk: (T, d) column values (average of the chunk's layer outputs after acting)
@@ -203,6 +211,15 @@ def main() -> None:
                     continue
                 xs.append(hs[CENTRE][0, after].float().cpu())
                 ys.append(image_means(ids, hs[0][0], image_token, states).float().cpu())
+        if a.events and a.tokens:
+            row = token_summary(ck, events, xs)
+            row["unmatched_keys"] = len(missing)
+            print(json.dumps(row), flush=True)
+            with open(a.out, "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+            del model
+            torch.cuda.empty_cache()
+            continue
         if a.events:  # targets are this checkpoint's own chunk inputs, as in training
             row = graded(ck, events, windows, xs, ys, split_n, a.dump)
             row["unmatched_keys"] = len(missing)
@@ -232,6 +249,43 @@ def main() -> None:
             fh.write(json.dumps(row) + "\n")
         del model
         torch.cuda.empty_cache()
+
+
+def token_scores(hs, runs, chunk: int, top: float = 0.1):
+    """Per chunk, for the event's last transition (frame t = runs[-2], t+1 = runs[-1]): the
+    per-patch columns' error relative to copy, over all patches and the most-changed ones.
+    None if the two frames have different token counts."""
+    (a1, b1), (a2, b2) = runs[-2], runs[-1]
+    if b1 - a1 != b2 - a2:
+        return None
+    out = []
+    for lo in range(0, len(hs) - 1, chunk):
+        x = torch.stack([hs[lo + k + 1][0, a1:b1] for k in range(chunk)]).mean(0).float()
+        y, c = hs[lo][0, a2:b2].float(), hs[lo][0, a1:b1].float()
+        se, ce = (x - y).pow(2).mean(1), (c - y).pow(2).mean(1)
+        ref = float(ce.mean()) + 1e-12
+        k = max(1, int(top * ce.numel()))
+        idx = ce.topk(k).indices
+        out.append((float(se.mean()) / ref, float(se[idx].mean()) / ref, float(ce[idx].mean()) / ref))
+    return out
+
+
+def token_summary(ck, events, xs) -> dict:
+    """Medians over events of the copy-relative errors (copy = 1.0 over all patches), per chunk,
+    overall and per frame-change bin."""
+    import statistics as st
+
+    def summ(sel):
+        sel = [x for x in sel if x is not None]
+        if len(sel) < 3:
+            return {"n": len(sel)}
+        n_ch = len(sel[0])
+        med = lambda i, c: round(st.median(x[c][i] for x in sel), 3)  # noqa: E731
+        return {"n": len(sel), "col": [med(0, c) for c in range(n_ch)],
+                "top_col": [med(1, c) for c in range(n_ch)], "top_copy": [med(2, c) for c in range(n_ch)]}
+
+    return {"checkpoint": ck, "tokens": True, "all": summ(xs),
+            "by_bin": {b: summ([x for ev, x in zip(events, xs) if ev[3] == b]) for b in ("jump", "middle", "similar")}}
 
 
 def graded(ck, events, windows, xs, ys, split_n, dump=None) -> dict:
