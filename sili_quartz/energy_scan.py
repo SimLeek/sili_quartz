@@ -35,28 +35,34 @@ except ImportError:  # CPU-only test machines
 ACTIVATION_THRESHOLD = 1e-4
 
 
-def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0):
+def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0,
+                          want_c: bool = False):
     """h, noise: (T, M); e: (M,) state, updated in place; dose: [drive, cost, decay, exploration].
-    Returns gate (T, M) in h's dtype and const (T, M) in h's dtype."""
+    Returns gate (T, M) in h's dtype and const (T, M) in h's dtype; with want_c also
+    c (T, M) float32 = e * (1 - decay) + drive + noise, the energy before the token's activity cost."""
     drive, cost, decay, expl = (float(v) for v in dose)
-    gates, consts = [], []
+    gates, consts, cs = [], [], []
     for t in range(h.shape[0]):
         x = h[t].float() / scale
         alive = x.abs() > ACTIVATION_THRESHOLD
-        ne = e * (1 - decay) + drive + expl * noise[t] - cost * torch.where(alive, x, 0.0).abs()
+        c = e * (1 - decay) + drive + expl * noise[t]
+        cs.append(c.clone())
+        ne = c - cost * torch.where(alive, x, 0.0).abs()
         fire, shut = ne >= 2.0, ne <= -2.0
         shut_v = torch.where(shut, e + 2.0, 0.0)
         ne = torch.where(fire, 0.0, torch.where(shut, -2.0, ne))
         gates.append((~fire & ~shut & alive).to(h.dtype))
         consts.append((torch.where(fire, 2.0, shut_v) * scale).to(h.dtype))
         e.copy_(ne)
+    if want_c:
+        return torch.stack(gates), torch.stack(consts), torch.stack(cs)
     return torch.stack(gates), torch.stack(consts)
 
 
 if triton is not None:
     @triton.jit
-    def _energy_scan_kernel(h_ptr, noise_ptr, e_ptr, gate_ptr, const_ptr, dose_ptr, T, M, scale,
-                            BLOCK: tl.constexpr):
+    def _energy_scan_kernel(h_ptr, noise_ptr, e_ptr, gate_ptr, const_ptr, dose_ptr, c_ptr, T, M, scale,
+                            BLOCK: tl.constexpr, STORE_C: tl.constexpr):
         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < M
         drive = tl.load(dose_ptr + 0)
@@ -68,7 +74,10 @@ if triton is not None:
             x = tl.load(h_ptr + t * M + offs, mask=mask, other=0.0).to(tl.float32) / scale
             nz = tl.load(noise_ptr + t * M + offs, mask=mask, other=0.0)
             alive = tl.abs(x) > 1e-4
-            ne = e * (1.0 - decay) + drive + expl * nz - cost * tl.abs(tl.where(alive, x, 0.0))
+            c = e * (1.0 - decay) + drive + expl * nz
+            if STORE_C:
+                tl.store(c_ptr + t * M + offs, c, mask=mask)
+            ne = c - cost * tl.abs(tl.where(alive, x, 0.0))
             fire = ne >= 2.0
             shut = ne <= -2.0
             shut_v = tl.where(shut, e + 2.0, 0.0)
@@ -81,18 +90,19 @@ if triton is not None:
         tl.store(e_ptr + offs, e, mask=mask)
 
 
-def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0):
+def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0, want_c: bool = False):
     """Same contract as energy_scan_reference; Triton on CUDA, the loop elsewhere."""
     if triton is None or not h.is_cuda:
-        return energy_scan_reference(h, e, noise, dose, scale)
+        return energy_scan_reference(h, e, noise, dose, scale, want_c)
     h = h.contiguous()
     T, M = h.shape
     gate = torch.empty_like(h)
     const = torch.empty_like(h)
+    c = torch.empty((T, M), device=h.device, dtype=torch.float32) if want_c else gate
     block = 256
-    _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, T, M, float(scale),
-                                                 BLOCK=block)
-    return gate, const
+    _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, c, T, M, float(scale),
+                                                 BLOCK=block, STORE_C=want_c)
+    return (gate, const, c) if want_c else (gate, const)
 
 
 @dataclass
@@ -120,6 +130,12 @@ class ScanEnergy:
         is not a multiple of col are left per-neuron."""
         self.sites, self.decay_div, self.batch, self.col = sites, decay_div, batch, col
         self.enabled = True
+        # setpoint error (as energy.NeuronEnergy): with reactivity > 0 and grad enabled, each call adds
+        # reactivity / 2 * sum((c - cost * |x| - setpoint)^2), c = the energy before the token's
+        # activity cost (detached); its gradient raises |x| of a neuron whose energy sits above the
+        # setpoint (too quiet) and lowers it below (too busy). Read with aux_loss() after the forward.
+        self.reactivity, self.setpoint = 0.0, 1.0
+        self.aux_terms: list[Tensor] = []
         self.states: list[Tensor | None] = [None] * len(sites)
         self.doses: list[Tensor | None] = [None] * len(sites)
         self.fired: list[Tensor | None] = [None] * len(sites)  # running device counters
@@ -150,8 +166,13 @@ class ScanEnergy:
             if self.doses[i] is not None:
                 self.doses[i].copy_(torch.tensor(self._dose_values(site)))
 
+    def aux_loss(self) -> Tensor | None:
+        """The setpoint error collected in this step's forward (None if off or empty)."""
+        return torch.stack(self.aux_terms).sum() if self.aux_terms else None
+
     def begin_step(self, seed: int, at_rest: bool = True) -> None:
         """Training: start a step (one replayed window). at_rest: energy starts at 0."""
+        self.aux_terms = []  # also drops terms a checkpointed recompute added during the last backward
         self.step_seed = seed
         self.snapshots = [None] * len(self.sites)
         if at_rest:
@@ -188,7 +209,14 @@ class ScanEnergy:
                 self.states[i].copy_(self.snapshots[i])
             gen = torch.Generator(device=h.device).manual_seed(self.step_seed * 1000 + i)
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32, generator=gen)
-        gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
+        want_c = self.reactivity > 0 and torch.is_grad_enabled() and x.requires_grad
+        if want_c:
+            gate, const, c = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale, want_c=True)
+            cost = self.doses[i][1]
+            self.aux_terms.append(self.reactivity / 2 * (c - cost * (x.float() / site.scale).abs()
+                                                         - self.setpoint).pow(2).sum())
+        else:
+            gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
         if self.col > 1 and n % self.col == 0:
             delta = x * (gate - 1) + const  # energy's change to each neuron's output
             out = x + delta.reshape(t, b * n // self.col, self.col).mean(-1, keepdim=True).expand(

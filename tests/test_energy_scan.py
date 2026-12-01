@@ -83,3 +83,51 @@ def test_training_step_recompute_gives_same_output():
     en.end_step()
     torch.testing.assert_close(first, again)
     assert not torch.equal(first, h)
+
+
+def test_setpoint_error_pushes_quiet_neurons_up_and_busy_ones_down():
+    """reactivity > 0: the aux term's gradient raises |x| where energy sits above the setpoint
+    (too quiet) and lowers it below (too busy), as energy.NeuronEnergy's energy_loss."""
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+
+    torch.manual_seed(0)
+    site = nn.Identity()
+    en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)
+    en.reactivity = 0.01
+    en.begin_step(seed=1, at_rest=True)
+    with torch.no_grad():  # first call sets up the state, no aux
+        site(torch.zeros(1, 1, 2))
+    en.states[0].copy_(torch.tensor([1.8, -1.8]))  # neuron 0 near forced fire (quiet), neuron 1 near shut-off (busy)
+    en.snapshots[0] = en.states[0].clone()
+    x = torch.tensor([[[0.5, 0.5]]], requires_grad=True)
+    site(x)
+    loss = en.aux_loss()
+    assert loss is not None
+    loss.backward()
+    g = x.grad[0, 0]
+    assert g[0] < 0 < g[1]  # gradient descent: |x0| grows (quiet neuron), |x1| shrinks (busy neuron)
+    en.remove()
+
+
+def test_kernel_c_matches_reference():
+    """The Triton kernel's c (energy before the activity cost) equals the reference's (GPU only)."""
+    import pytest
+    import torch
+
+    from sili_quartz import energy_scan as es
+
+    if es.triton is None or not torch.cuda.is_available():
+        pytest.skip("needs CUDA + triton")
+    torch.manual_seed(0)
+    T, M = 7, 300
+    h = torch.randn(T, M, device="cuda")
+    noise = torch.randn(T, M, device="cuda")
+    dose = torch.tensor([0.3, 0.2, 0.01, 0.001], device="cuda")
+    e1 = torch.zeros(M, device="cuda")
+    e2 = e1.clone()
+    g1, k1, c1 = es.energy_scan(h, e1, noise, dose, 1.0, want_c=True)
+    g2, k2, c2 = es.energy_scan_reference(h, e2, noise, dose, 1.0, want_c=True)
+    assert torch.allclose(c1, c2, atol=1e-5) and torch.equal(g1, g2) and torch.allclose(e1, e2, atol=1e-5)

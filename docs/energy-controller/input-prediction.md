@@ -36,6 +36,8 @@ Status: **fails**, **testing**, **in use**, **built** (not yet run), **planned**
 | Energy on the input neurons (`--energy-io --energy-io-side in`) as the collapse guard | ours | prevented collapse over 132 steps (global tether); re-encoded the input (per-token) |
 | Slow (EMA) copy for the deeper chunks' targets | BYOL, I-JEPA, SPR (Schwarzer et al. 2021) | needed if deeper chunks are tethered: A6 made their inputs stop changing (change/power 0.4 -> 0.07) |
 | Tether only chunk 1 (the frozen real input) | ours | testing (A7) |
+| Energy's setpoint error back in the scan energy (`--energy-reactivity 0.01`): a required part of energy the fast version had dropped; may also resist the deep inputs going static | ours (user) | built; A8 = A6 + reactivity, queued |
+| Change-driven energy (cost on |x(t) - x(t-1)| at the same patch) | ours | idea, if A8 is not enough |
 | Variance term | VICReg (Bardes et al. 2022) | not planned (user: little help) |
 | Error-weighted training: weight patches by how much they changed (`--tether-weight change`) | prioritized replay (Schaul et al. 2016) | in use |
 | Separate learning rate for the predictor: a second AdamW over the same adapters (`--lr-tether`); Adam caps each parameter's step near its lr, so loss weighting cannot do this | ours | built (6246cc3), offline smoke queued (B0) |

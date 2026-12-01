@@ -30,6 +30,13 @@ WeightRenorm reversed rank collapse, which turned out to be purely
 directional (columns rotating into alignment, norms unchanged).
 *Trap:* scoring energy on whether it teaches behaviour by itself, or
 treating it as an intrinsic reward.
+**Its setpoint error is a required part** (user 2026-12-01): besides the
+forward perturbation (forced fire / shut-off), each energy neuron gets a
+backprop error toward keeping its energy at the setpoint (1.0), raising a
+too-quiet neuron's activation and lowering a too-busy one's
+(`energy.NeuronEnergy` energy_loss; `ScanEnergy.reactivity`, trainer
+`--energy-reactivity`). The fast scan version used in track A had dropped it.
+*Trap:* a perturbation-only energy.
 
 **Curiosity is predictive information, not prediction error** (working bet).
 The drive is a pointwise mutual-information estimate between the past

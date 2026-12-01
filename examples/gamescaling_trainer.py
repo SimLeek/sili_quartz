@@ -201,6 +201,10 @@ def main() -> None:
                     help="input tether: the centre state after acting predicts the next frame's input "
                          "(head: linear readout; col: neural columns, each column's average matches one value)")
     ap.add_argument("--w-tether", type=float, default=1.0)
+    ap.add_argument("--energy-reactivity", type=float, default=0.0,
+                    help="energy's setpoint error (as energy.NeuronEnergy, default there 0.01): each energy "
+                         "neuron's |activation| gets gradient toward keeping its energy at the setpoint (1.0): "
+                         "up when it is too quiet, down when too busy. 0 = the forward perturbation only")
     ap.add_argument("--lr-tether", type=float, default=None,
                     help="give the tether its own AdamW over the same adapters at this lr (direct params at "
                          "lr/5), stepped from the tether's own gradient; the policy's optimizer keeps --lr. "
@@ -390,6 +394,7 @@ def main() -> None:
     cols_t = torch.tensor(cols, device=a.device)
     energy = make_energy(model, mlp_means, attn_means, io_means=io_means if a.energy_io else None,
                          n_choice=len(cols), col=a.energy_col)
+    energy.reactivity = a.energy_reactivity
     if "energy" in drives_set:  # sites: MLP outputs per layer, then attention outputs per layer, then the input sites
         nl = len(mlp_means)
         if a.reward_sites == "input":
@@ -641,6 +646,9 @@ def main() -> None:
         loss = a.w_rep * loss_rep + a.w_pg * loss_pg + a.w_health * loss_h
         if "self_loss" in res:
             loss = loss + res["self_loss"]
+        energy_aux = energy.aux_loss() if not warm else None
+        if energy_aux is not None:
+            loss = loss + energy_aux
         loss_t = None
         if tres is not None and not warm:
             if a.lr_tether is None:
@@ -728,6 +736,7 @@ def main() -> None:
                "energy_snapshot": None if snap is None else int(snap.stem.split("_")[1]),
                "lam_act": round(dual_act.lam, 4), "ceil_act": dual_act.ceiling, "lam_act_hi": round(dual_act.lam_hi, 4), "dose": round(d, 4), "energy_changed": energy.changed_count() if d > 0 else 0,
                "energy_intervened": energy.intervened_count() if d > 0 else 0,
+               **({"energy_aux": round(float(energy_aux), 3)} if energy_aux is not None else {}),
                "grad_norm": round(grad_norm, 3), **({"grad_norm_tether": round(grad_norm_t, 3)} if grad_norm_t is not None else {}),
                "tokens": int(ids.numel()), "seconds": round(time.time() - t0, 2), "synced": synced,
                "gpu_gib": round(torch.cuda.max_memory_allocated(a.device) / 2**30, 2)}
