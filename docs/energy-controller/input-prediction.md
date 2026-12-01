@@ -50,7 +50,7 @@ optimizer state so the policy, prediction and energy terms can share one
 optimizer again.
 | Variance term | VICReg (Bardes et al. 2022) | not planned (user: little help) |
 | Error-weighted training: weight patches by how much they changed (`--tether-weight change`) | prioritized replay (Schaul et al. 2016) | in use |
-| Separate learning rate for the predictor: a second AdamW over the same adapters (`--lr-tether`); Adam caps each parameter's step near its lr, so loss weighting cannot do this | ours | built (6246cc3), offline smoke queued (B0) |
+| Separate learning rate for the predictor (`--lr-tether`); Adam caps each parameter's step near its lr, so loss weighting cannot do this. `--tether-precond adam` = a second AdamW; `shared` = step lr*g/(max(sqrt(v),|g|)+eps) with the policy Adam's v, no new state | ours | in use: B0 (adam) and B0b (shared) match with the policy on (chunk 1 most-changed 4.11 vs 4.12, 4.16 vs 4.18; 9.3 vs 9.0 s/step); shared is the default for stage B |
 | Delta-rule surprise: the Gated DeltaNet layers' own prediction error on the next frame's tokens | fast weights (Schlag et al. 2021), DeltaNet (Yang et al. 2024) | planned as a probe (no new parameters) |
 | Forward-model head from the columns, own optimizer | ICM (Pathak et al. 2017), BYOL-Explore (Guo et al. 2022) | fallback |
 | Predictive-coding feedback: the prediction made after acting is fed into the next frame's columns | Rao & Ballard 1999, PredNet (Lotter et al. 2016), Feedback Transformer (Fan et al. 2020) | later (also gives the patch columns the same-turn action) |
