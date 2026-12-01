@@ -5,7 +5,7 @@
     python tools/run_queue.py --queue ~/runs/queue.json list
     python tools/run_queue.py --queue ~/runs/queue.json set NAME order=15        (or status=hold, note=...)
     python tools/run_queue.py --queue ~/runs/queue.json remove NAME
-    python tools/run_queue.py --queue ~/runs/queue.json stop NAME [--requeue]    (kills it, incl. gpu_guard workloads)
+    python tools/run_queue.py --queue ~/runs/queue.json stop NAME [--requeue]    (kills it and everything below it, incl. gpu_guard workloads)
     python tools/run_queue.py --queue ~/runs/queue.json run                      (the runner; one per machine)
 
 order: lower runs sooner; any number, so a new job goes between two others by picking a value
@@ -23,7 +23,6 @@ import argparse
 import fcntl
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -87,17 +86,32 @@ def refresh(q: dict) -> None:
             j["status"] = "done" if rc == 0 else "failed"
 
 
+def descendants(pid: int) -> list[int]:
+    """All processes below pid by parent link (setsid moves a workload to its own session and
+    group, as gpu_guard does, but keeps the parent link)."""
+    kids: dict[int, list[int]] = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                stat = open(f"/proc/{d}/stat").read()
+                ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+                kids.setdefault(ppid, []).append(int(d))
+            except (OSError, ValueError):
+                pass
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        for c in kids.get(p, []):
+            out.append(c)
+            todo.append(c)
+    return out
+
+
 def stop_job(j: dict) -> None:
-    """Kill a running job's process group and any workload gpu_guard started in its own group
-    (gpu_guard logs "launched pid=N pgid=M")."""
-    groups = {j["pid"]}
-    try:
-        groups |= {int(m) for m in re.findall(r"launched pid=\d+ pgid=(\d+)", Path(j["log"]).read_text())}
-    except OSError:
-        pass
-    for g in groups:
+    """Kill a running job and everything below it (workloads in their own process group too)."""
+    for p in [j["pid"]] + descendants(j["pid"]):
         try:
-            os.killpg(g, signal.SIGTERM)
+            os.kill(p, signal.SIGTERM)
         except OSError:
             pass
 

@@ -28,7 +28,7 @@ Status: **fails**, **testing**, **in use**, **built** (not yet run), **planned**
 | method | source | status |
 |---|---|---|
 | Depth columns, one global vector (chunk tether: last action token's chunk average vs next frame's mean image input) | ours, first version | fails: never reached copy; not the intended design |
-| 1x1 x depth columns per image token, raw vectors, loss relative to copy (`--tether tokens --tether-norm none`) | ours, the intended design | plateaus at 4-9x copy with energy off (A5); below copy in chunks 2-3 with energy on the inputs (A2); A3 separates energy's help from input perturbation |
+| 1x1 x depth columns per image token, raw vectors, loss relative to copy (`--tether tokens --tether-norm none`) | ours, the intended design | plateaus at 4-9x copy with energy off (A5); below copy in chunks 2-3 with energy on the inputs (A2); A3 (frozen senses + energy on inputs) reaches copy, at or below it on the most-changed patches; A6 (2 h) running |
 | Same, standardized per dimension by banks (`--tether-norm bank`) | ours | fails (frozen senses: 2-4x copy) |
 | Width groups of 8 residual coordinates, projected target (`--tether-col-size 8`) | ours | fails (worse: uncorrelated) |
 | Width groups of 8 MLP hidden units, projected target (`--tether-units mlp`) | ours | built; low priority (arbitrary target map, like the above) |
@@ -95,6 +95,7 @@ fifth of the run (chunks 1-3), against copy:
 
 | A2 | per-token raw, energy on the input neurons (dose 33), vision trainable (135 steps) | 4.70, 0.90, 0.90 | 1.0 (raw, relative to copy) | chunks 2-3 below copy (top-10 %: 1.11 vs 1.42, 1.20 vs 1.44), against 6.0 / 3.7 for #9 with energy off; chunk 1 unstable (spike 10.8: its target, the vision output, moves). Copy-relative units hide copy drift: log raw copy too |
 | A5 | #9 for 2 h (815 steps) | 8.72, 8.29, 4.09 | 1.0 (raw) | plateaus after ~300-500 steps at 4-9x copy (top-10 %: 10.7-13.0 vs 6.3-7.9); #9's fall was recovery from its early spike. With energy off and fixed senses, the raw columns do not reach copy |
+| A3 | per-token raw, frozen senses + energy on the input neurons (165 steps) | 1.77, 1.28, 1.07 | 1.0 (raw) | at copy: top-10 % 4.21 vs 4.35 (chunk 1, slightly below), 2.65 vs 2.65, 2.47 vs 2.48; chunk 1 raw copy flat (input stable). Chunks 2-3 raw copy fell 5-9x early then held: layers 0-7 dropped most of the frame-to-frame variation they add over the embedding (EMA-target case). Best so far; energy is the difference from A5 |
 
 Per-node probe of the existing checkpoints (global columns, 126 test events):
 no checkpoint's columns predicted the next input (column R^2 at or below -1
