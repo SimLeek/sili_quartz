@@ -65,6 +65,7 @@ examples/                      train_recall.py --family …, capacity_sweep.py
 tools/run_batches.py           integration batches across the 3 GPUs under tools/gpu_guard.sh
 docs/PROPERTIES.md             what a working model must do, sourced, mapped to tests
 docs/ARCHITECTURES.md          why these four families and not more
+docs/UNUSUAL.md                where this project departs from standard practice (read first)
 tests/                         fast unit tests; `-m integration` trains for real
 ```
 

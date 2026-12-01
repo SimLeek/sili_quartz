@@ -5,6 +5,11 @@ record under [Done](#done) at the bottom; results live in `docs/results/`.
 
 ## 0. Working agreements
 - `main` is branch-protected: work on branches, open PRs, the user merges.
+- Read [docs/UNUSUAL.md](docs/UNUSUAL.md) before proposing a mechanism, loss,
+  guard, probe or optimizer: it lists where this project departs from standard
+  practice and the old default each choice replaces. When an approach here is
+  validated or overturned, update it in the same PR. New approaches are easy
+  to drift away from back toward familiar older research.
 - Every model family and every implementation of it lives side by side in
   `sili_quartz/models/`, so the torch and sili versions sit next to each other:
 
