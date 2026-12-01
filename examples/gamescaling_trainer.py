@@ -206,6 +206,10 @@ def main() -> None:
                          "lr/5), stepped from the tether's own gradient; the policy's optimizer keeps --lr. "
                          "One optimizer cannot do this: Adam caps each parameter's step near its lr, so "
                          "weighting a loss only changes its share of that step. Costs a second backward")
+    ap.add_argument("--tether-precond", choices=("adam", "shared"), default="adam",
+                    help="with --lr-tether: adam = a second AdamW (its own m, v: one more optimizer state); "
+                         "shared = no new state, step lr * g / (sqrt(v) + eps) with v the policy optimizer's "
+                         "bias-corrected second moment (|g| where it has none yet: a sign step)")
     ap.add_argument("--tether-units", choices=("residual", "mlp"), default="residual",
                     help="--tether tokens: columns of residual-stream coordinates, or of MLP hidden units "
                          "(the neurons energy acts on)")
@@ -330,7 +334,9 @@ def main() -> None:
          + (list(rnd.predictor.parameters()) if rnd is not None else []), "lr": 1e-3},
     ])
     opt_t = None
-    if a.lr_tether is not None:
+    tether_params = (list(lora.parameters()) + list(direct.values())) if a.lr_tether is not None else []
+    tether_lr = {id(p): a.lr_tether for p in lora.parameters()} | {id(p): (a.lr_tether or 0) / 5 for p in direct.values()}
+    if a.lr_tether is not None and a.tether_precond == "adam":
         opt_t = torch.optim.AdamW([
             {"params": list(lora.parameters()), "lr": a.lr_tether, "weight_decay": 0.0},
             {"params": list(direct.values()), "lr": a.lr_tether / 5, "weight_decay": 0.0},
@@ -637,7 +643,7 @@ def main() -> None:
             loss = loss + res["self_loss"]
         loss_t = None
         if tres is not None and not warm:
-            if opt_t is None:
+            if a.lr_tether is None:
                 loss = loss + a.w_tether * tres["tether_loss"]
             else:
                 loss_t = a.w_tether * tres["tether_loss"]
@@ -649,7 +655,7 @@ def main() -> None:
         grad_norm_t = None
         if loss_t is not None:
             # both gradients at the current weights, then each optimizer steps on its own
-            shared = [p for g in opt_t.param_groups for p in g["params"]]
+            shared = tether_params
             g_t = torch.autograd.grad(loss_t, shared, retain_graph=loss.requires_grad, allow_unused=True)
             if loss.requires_grad:
                 loss.backward()
@@ -657,12 +663,28 @@ def main() -> None:
                 [p for g in opt.param_groups for p in g["params"]], a.clip)) if loss.requires_grad else 0.0
             if loss.requires_grad:
                 opt.step()
-            opt_t.zero_grad(set_to_none=True)
+            for p in shared:
+                p.grad = None
             for p, g in zip(shared, g_t):
                 p.grad = g
             grad_norm_t = float(torch.nn.utils.clip_grad_norm_(shared, a.clip))
-            opt_t.step()
-            opt_t.zero_grad(set_to_none=True)
+            if opt_t is not None:
+                opt_t.step()
+                opt_t.zero_grad(set_to_none=True)
+            else:  # shared preconditioning: the policy optimizer's second moment, no new state
+                with torch.no_grad():
+                    beta2 = opt.param_groups[0]["betas"][1]
+                    for p in shared:
+                        if p.grad is None:
+                            continue
+                        st = opt.state.get(p, {})
+                        v = st.get("exp_avg_sq")
+                        if v is None:
+                            denom = p.grad.abs() + 1e-8
+                        else:
+                            denom = (v / (1 - beta2 ** float(st["step"]))).sqrt() + 1e-8
+                        p.add_(p.grad / denom, alpha=-tether_lr[id(p)])
+                        p.grad = None
         elif loss.requires_grad:
             loss.backward()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(
