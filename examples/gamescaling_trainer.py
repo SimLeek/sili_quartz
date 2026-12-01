@@ -201,6 +201,11 @@ def main() -> None:
                     help="input tether: the centre state after acting predicts the next frame's input "
                          "(head: linear readout; col: neural columns, each column's average matches one value)")
     ap.add_argument("--w-tether", type=float, default=1.0)
+    ap.add_argument("--lr-tether", type=float, default=None,
+                    help="give the tether its own AdamW over the same adapters at this lr (direct params at "
+                         "lr/5), stepped from the tether's own gradient; the policy's optimizer keeps --lr. "
+                         "One optimizer cannot do this: Adam caps each parameter's step near its lr, so "
+                         "weighting a loss only changes its share of that step. Costs a second backward")
     ap.add_argument("--tether-units", choices=("residual", "mlp"), default="residual",
                     help="--tether tokens: columns of residual-stream coordinates, or of MLP hidden units "
                          "(the neurons energy acts on)")
@@ -324,6 +329,12 @@ def main() -> None:
         {"params": list(pi.parameters()) + (list(tether.parameters()) if tether else [])
          + (list(rnd.predictor.parameters()) if rnd is not None else []), "lr": 1e-3},
     ])
+    opt_t = None
+    if a.lr_tether is not None:
+        opt_t = torch.optim.AdamW([
+            {"params": list(lora.parameters()), "lr": a.lr_tether, "weight_decay": 0.0},
+            {"params": list(direct.values()), "lr": a.lr_tether / 5, "weight_decay": 0.0},
+        ])
     sync = WeightSync(sync_tensors(linears, direct), run / "sync")
     dual = Dual(enabled=a.arm != "A1-lam")
     bored = Boredom() if a.arm == "A1+bored" else None
@@ -624,14 +635,35 @@ def main() -> None:
         loss = a.w_rep * loss_rep + a.w_pg * loss_pg + a.w_health * loss_h
         if "self_loss" in res:
             loss = loss + res["self_loss"]
+        loss_t = None
         if tres is not None and not warm:
-            loss = loss + a.w_tether * tres["tether_loss"]
+            if opt_t is None:
+                loss = loss + a.w_tether * tres["tether_loss"]
+            else:
+                loss_t = a.w_tether * tres["tether_loss"]
         if loss_nov is not None and not warm:
             loss = loss + loss_nov  # trains the RND predictor only (its input is detached)
         if ores is not None and not warm:
             loss = loss + (a.w_tether if a.w_tether_out is None else a.w_tether_out) * ores["tether_out_loss"]
         opt.zero_grad(set_to_none=True)
-        if loss.requires_grad:
+        grad_norm_t = None
+        if loss_t is not None:
+            # both gradients at the current weights, then each optimizer steps on its own
+            shared = [p for g in opt_t.param_groups for p in g["params"]]
+            g_t = torch.autograd.grad(loss_t, shared, retain_graph=loss.requires_grad, allow_unused=True)
+            if loss.requires_grad:
+                loss.backward()
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                [p for g in opt.param_groups for p in g["params"]], a.clip)) if loss.requires_grad else 0.0
+            if loss.requires_grad:
+                opt.step()
+            opt_t.zero_grad(set_to_none=True)
+            for p, g in zip(shared, g_t):
+                p.grad = g
+            grad_norm_t = float(torch.nn.utils.clip_grad_norm_(shared, a.clip))
+            opt_t.step()
+            opt_t.zero_grad(set_to_none=True)
+        elif loss.requires_grad:
             loss.backward()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(
                 [p for g in opt.param_groups for p in g["params"]], a.clip))
@@ -651,6 +683,8 @@ def main() -> None:
         if step % a.merge_every == 0:
             changed = lora.merge()
             reset_adam_state(opt, list(lora.parameters()))
+            if opt_t is not None:
+                reset_adam_state(opt_t, list(lora.parameters()))
             renormed = 0
             if band is not None:
                 moved, renormed = band.step()
@@ -672,7 +706,8 @@ def main() -> None:
                "energy_snapshot": None if snap is None else int(snap.stem.split("_")[1]),
                "lam_act": round(dual_act.lam, 4), "ceil_act": dual_act.ceiling, "lam_act_hi": round(dual_act.lam_hi, 4), "dose": round(d, 4), "energy_changed": energy.changed_count() if d > 0 else 0,
                "energy_intervened": energy.intervened_count() if d > 0 else 0,
-               "grad_norm": round(grad_norm, 3), "tokens": int(ids.numel()), "seconds": round(time.time() - t0, 2), "synced": synced,
+               "grad_norm": round(grad_norm, 3), **({"grad_norm_tether": round(grad_norm_t, 3)} if grad_norm_t is not None else {}),
+               "tokens": int(ids.numel()), "seconds": round(time.time() - t0, 2), "synced": synced,
                "gpu_gib": round(torch.cuda.max_memory_allocated(a.device) / 2**30, 2)}
         if tres is not None:
             row["tether_mse"] = round(tres["tether_mse"], 4)
