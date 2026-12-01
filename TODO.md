@@ -631,6 +631,31 @@ on the trained checkpoint and the base (control):
 5. Perturbation decay: timescale of a one-off state nudge (a log needs ~8).
 1-3 gate the recurrence checks; 4-5 are diagnostics.
 
+## Input prediction must work (user 2026-12-01: "things are on fire")
+
+Curiosity needs a working next-input predictor, and the other RL needs
+curiosity. Found 2026-12-01 (raw numbers in the results doc for this):
+- The chunk tether predicted one global vector (mean next-frame input) from
+  the last action token; it never reached copy in any run or diagnostic.
+  The intended design is 1x1 x depth columns: per image token, the chunk's
+  layer average predicts that token's chunk input on the next frame.
+  Rebuilt as `--tether tokens` (PerTokenTether, d33de57).
+- At lr 1e-3 with energy off, the tether trained the vision tower to make
+  every frame alike (copy MSE -> 0): a target produced by trained weights is
+  a training setup error. Energy on the input neurons (`--energy-io`)
+  prevented it over 132 steps; `--freeze-visual` is the standard guard.
+- The runs' lr (5e-5 for ~600 steps) barely moves the adapters; Adam makes
+  the clip irrelevant to step size.
+- Next: per-token tether arms (energy-io vs frozen vision), then a separate
+  learning rate / adapters for the predictor, then back into the curiosity
+  runs.
+- **Energy per spatial neuron (user):** each image token's outputs should be
+  energy neurons in their own right (state per position and channel), as
+  nature has no weight sharing across the sensor. Today one energy state per
+  channel runs across all tokens. Per-position state would make every part
+  of the sensor train, and deeper tokens learn objects spanning several
+  patches. Lower priority than the per-token tether.
+
 ## Interoceptive cortex (after this PR merges and the recurrent-state carriers)
 
 The actor cannot see its own energy state, so it cannot act to fix it. Feed
