@@ -31,12 +31,12 @@ Status: **fails**, **testing**, **in use**, **built** (not yet run), **planned**
 | 1x1 x depth columns per image token, raw vectors, loss relative to copy (`--tether tokens --tether-norm none`) | ours, the intended design | plateaus at 4-9x copy with energy off (A5); below copy in chunks 2-3 with energy on the inputs (A2); passes with frozen senses + energy on the input neurons (A6: below copy on the most-changed patches in every chunk after 2 h); energy off plateaus at 4-9x copy (A5) |
 | Same, standardized per dimension by banks (`--tether-norm bank`) | ours | fails (frozen senses: 2-4x copy) |
 | Width groups of 8 residual coordinates, projected target (`--tether-col-size 8`) | ours | fails (worse: uncorrelated) |
-| Width groups of 8 MLP hidden units, projected target (`--tether-units mlp`) | ours | built; low priority (arbitrary target map, like the above) |
+| Width groups of 8 MLP hidden units, projected target (`--tether-units mlp`) | ours | fails (A9: held-out 5.88 vs copy 4.18) |
 | Fixed senses: vision tower frozen (`--freeze-visual`) | fixed target encoder: BYOL (Grill et al. 2020), I-JEPA (Assran et al. 2023) | in use for the diagnostics |
 | Energy on the input neurons (`--energy-io --energy-io-side in`) as the collapse guard | ours | prevented collapse over 132 steps (global tether); re-encoded the input (per-token) |
 | Slow (EMA) copy for the deeper chunks' targets | BYOL, I-JEPA, SPR (Schwarzer et al. 2021) | needed if deeper chunks are tethered: A6 made their inputs stop changing (change/power 0.4 -> 0.07) |
 | Tether only chunk 1 (the frozen real input) | ours | testing (A7) |
-| Energy's setpoint error back in the scan energy (`--energy-reactivity 0.01`): a required part of energy the fast version had dropped; may also resist the deep inputs going static | ours (user) | built; A8 = A6 + reactivity, queued |
+| Energy's setpoint error back in the scan energy (`--energy-reactivity`): a required part of energy the fast version had dropped | ours (user) | in use at 1e-4: keeps the deep inputs changing (A8b); 0.01 swamps everything (A8), 1e-3 costs the predictor (A8c) |
 | Change-driven energy (cost on |x(t) - x(t-1)| at the same patch) | ours | idea, if A8 is not enough |
 | Curiosity reward from the predictor's surprise: per-patch column error beyond copy on the next frame | ICM (Pathak et al. 2017), on our columns | planned for stage B, beside energy + episodic |
 | Curiosity reward from learning progress: how much that error fell on similar scenes | Schmidhuber 1991; Oudeyer et al. 2007 (robust to "noisy TV" frames) | planned for stage B |
@@ -113,6 +113,22 @@ fifth of the run (chunks 1-3), against copy:
 | A4b | A3 with chunk 6 (2 tethered), 30 min | 1.75, 1.04 | 1.0 (raw) | top-10 % 4.08 vs 4.41, 2.34 vs 2.45: slightly better than chunk 4 at equal time |
 | A7 | A6 settings, only chunk 1 tethered, 1 h (348 steps) | 1.43 | 1.0 (raw) | top-10 % 3.96 vs 4.46 (11 % below copy; A6 managed 8 % in 2 h) |
 | A8 | A6 (3 chunks) + energy setpoint error 0.01 (332 steps) | 5.12, 2.37, 1.56 | 1.0 (raw) | the setpoint term swamps the tether: energy_aux median ~431k (3.2M -> 308k) vs tether ~2, grad norm ~748 (tether-only runs 2-10); columns never learn. Deep raw copy rose instead of falling (no static collapse). The term sums over tokens x neurons x sites, so 0.01 is ~100x too strong here: sweep 1e-4 (A8b) and 1e-3 (A8c), chunk 1 only |
+
+**Sweep, chunk 1 tethered (1 h each; held-out probe on the curio replay):**
+
+| run | train: chunk 1 top-10 % col / copy | held-out chunk 1 all | held-out top-10 % col / copy | held-out deep change/power, chunks 2-4 |
+|---|---|---|---|---|
+| base | | 1.58 | 4.28 / 4.18 | 0.33, 0.41, 0.43 |
+| A7 (no setpoint error) | 3.97 / 4.48 | 1.35 | 3.64 / 4.18 (-13 %) | 0.17, 0.20, 0.25 |
+| A8b (setpoint error 1e-4) | 4.44 / 4.54 | 1.34 | 3.91 / 4.18 (-6 %) | 0.33, 0.31, 0.31 |
+| A8c (setpoint error 1e-3) | 5.45 / 4.54 | 1.64 | 4.25 / 4.18 (~copy) | 0.38, 0.37, 0.38 |
+| A9 (MLP-unit columns, 8 wide) | 5.04 / 4.54 | 2.80 | 5.88 / 4.18 | 0.21, 0.21, 0.28 |
+
+Energy's setpoint error keeps the deeper inputs changing with the frame (back to
+about base at 1e-4) at some cost to the predictor; 1e-4 is the balance. MLP-unit
+columns fail. **B1** (the first live run on this): the winner's drives with the
+A8b predictor, policy on, the predictor on its own update (`--lr-tether 1e-3
+--tether-precond shared`), 2 h, then the held-out probe and eval_node.
 
 **Held-out check of A7** (same probe): chunk 1 all 1.35 (base 1.58), most-changed 3.64 vs copy 4.18 (13 % below), big jumps 0.97. The deeper inputs still lose frame-to-frame change, though much less than A6: change/power of the chunk 2-6 inputs 0.17 / 0.20 / 0.25 / 0.29 / 0.37 (base 0.33 / 0.41 / 0.43 / 0.45 / 0.44; A6 0.11 / 0.07 / 0.07 / 0.14 / 0.15). Cause: chunk 1's column averages the residual at layers 1-4, and layer 4's output is also the next chunk's input, so predicting the next frame pulls it toward a prediction (less frame-specific detail). The residual stream carries both the prediction and the feed-forward signal. Next: A8 (A7 + energy setpoint error), then prediction carried by a subset of units (`--tether-units mlp`).
 
