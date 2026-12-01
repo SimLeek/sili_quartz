@@ -27,7 +27,7 @@ def test_queue_runs_by_order_respects_gpus_and_dependencies(tmp_path):
     q(path, "add", "--id", "fails", "--order", "40", "--cmd", "exit 3")
     q(path, "add", "--id", "held", "--order", "1", "--hold", "--cmd", f"echo held >> {out}")
 
-    runner = threading.Thread(target=q, args=(path, "run", "--poll", "0.2"))
+    runner = threading.Thread(target=q, args=(path, "run", "--poll", "0.2", "--once"))
     runner.start()
     time.sleep(0.3)
     q(path, "set", "late", "order=15")  # a live edit: late now runs before other_gpu would be blocked by nothing
@@ -49,7 +49,7 @@ def test_stop_kills_gpu_guard_style_workloads_and_holds_the_job(tmp_path):
     log = tmp_path / "inner.log"  # the workload reports to its own file, as gpu_guard under a redirect does
     cmd = (f"setsid bash -c 'sleep 60' & echo \"launched pid=$! pgid=$!\" > {log}; wait")
     q(path, "add", "--id", "j", "--order", "1", "--cmd", cmd)
-    runner = threading.Thread(target=q, args=(path, "run", "--poll", "0.2"))
+    runner = threading.Thread(target=q, args=(path, "run", "--poll", "0.2", "--once"))
     runner.start()
     time.sleep(1.0)
     jobs = json.loads(path.read_text())["jobs"]

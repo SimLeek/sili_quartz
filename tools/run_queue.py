@@ -12,8 +12,8 @@ order: lower runs sooner; any number, so a new job goes between two others by pi
 between theirs (25 between 20 and 30). The runner re-reads the file every --poll seconds, so
 hand edits and `set` take effect without restarting it. It starts the lowest-order pending job
 whose GPUs are all free and whose `after` jobs are done, records pid / start / end / exit code,
-and keeps going until the file says nothing is left (or the stop file exists, which ends it after
-the running jobs finish). Status: pending, running, done, failed, hold (skipped until set back
+and keeps waiting for new jobs until the stop file exists (it then exits once the running jobs
+finish; --once exits when nothing is running or pending). Status: pending, running, done, failed, hold (skipped until set back
 to pending). Reads and writes take a lock and replace the file atomically.
 """
 
@@ -142,7 +142,7 @@ def launch(j: dict, logdir: Path) -> None:
              started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
 
 
-def run(path: Path, poll: float, stop: Path) -> None:
+def run(path: Path, poll: float, stop: Path, once: bool = False) -> None:
     logdir = path.parent / "queue_logs"
     while True:
         with locked(path):
@@ -158,9 +158,11 @@ def run(path: Path, poll: float, stop: Path) -> None:
             pending = [j["id"] for j in q["jobs"] if j.get("status", "pending") == "pending"]
         for jid in started:
             print(json.dumps({"t": time.strftime("%H:%M:%S"), "started": jid}), flush=True)
-        if not running and (not pending or stop.exists()):
-            print(json.dumps({"t": time.strftime("%H:%M:%S"), "event": "queue empty" if not pending else "stopped"}),
-                  flush=True)
+        if stop.exists() and not running:
+            print(json.dumps({"t": time.strftime("%H:%M:%S"), "event": "stopped"}), flush=True)
+            return
+        if once and not running and not pending:
+            print(json.dumps({"t": time.strftime("%H:%M:%S"), "event": "queue empty"}), flush=True)
             return
         time.sleep(poll)
 
@@ -190,11 +192,12 @@ def main() -> None:
     ru = sub.add_parser("run")
     ru.add_argument("--poll", type=float, default=30.0)
     ru.add_argument("--stop-file", type=Path, default=None)
+    ru.add_argument("--once", action="store_true", help="exit when nothing is running or pending (default: wait for new jobs)")
     args = ap.parse_args()
     path = args.queue.expanduser()
 
     if args.op == "run":
-        run(path, args.poll, args.stop_file or path.with_suffix(".stop"))
+        run(path, args.poll, args.stop_file or path.with_suffix(".stop"), args.once)
         return
     with locked(path):
         q = load(path)
