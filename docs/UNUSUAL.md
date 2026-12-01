@@ -9,6 +9,11 @@ Read this before proposing a mechanism, loss, guard, probe or optimizer.
 When a new approach is validated (or one listed here is overturned), update
 this file in the same PR.
 
+Track A's per-piece evidence (which pieces are required, kept off or
+rejected, with the run tree) lives in
+[energy-controller/track-a-required-pieces.md](energy-controller/track-a-required-pieces.md);
+this file is the cross-project summary of the departures themselves.
+
 Status words: **validated** (measured here, held up), **working bet**
 (chosen and in use, not settled), **hypothesis** (proposed, being tested),
 **planned**.
