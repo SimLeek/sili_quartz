@@ -100,9 +100,9 @@ def main() -> None:
         set(cov) | {"t_" + p.stem.split("wm_tokens_", 1)[1] for p in R.glob("wm_tokens_*.jsonl")})
     cache_path = R / "diversity_cache.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
-    print("Column titles: + means higher is better, - means lower is better.\n")
-    print("| run | effective scenes (diversity) + | skill own (prediction) + | coverage + | held-out all + | "
-          "held-out top + | deep chg c2-4 + | scroll - | mouse + |")
+    print("Column titles: \u25b2 means higher is better, \u25bc means lower is better.\n")
+    print("| run | effective scenes (diversity) \u25b2 | skill own (prediction) \u25b2 | coverage \u25b2 | "
+          "held-out all \u25b2 | held-out top \u25b2 | deep chg c2-4 \u25b2 | scroll \u25bc | mouse \u25b2 |")
     print("|---|---|---|---|---|---|---|---|---|")
     for name in names:
         run_dir = R / name
