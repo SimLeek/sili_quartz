@@ -105,6 +105,22 @@ def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float 
     return (gate, const, c) if want_c else (gate, const)
 
 
+class _AddGrad(torch.autograd.Function):
+    """Identity forward; backward adds a precomputed gradient (energy's setpoint error, in
+    closed form) to whatever flows back. Inside a checkpointed layer it is recomputed with the
+    forward, so nothing is kept across the step."""
+
+    @staticmethod
+    def forward(ctx, x, extra):
+        ctx.save_for_backward(extra)
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (extra,) = ctx.saved_tensors
+        return g + extra.to(g.dtype), None
+
+
 @dataclass
 class ScanSite:
     module: nn.Module
@@ -186,7 +202,8 @@ class ScanEnergy:
         return out
 
     def aux_loss(self) -> Tensor | None:
-        """The setpoint error collected in this step's forward (None if off or empty)."""
+        """The setpoint error's value in this step's forward, for logging (None if off or empty).
+        Its gradient is already added in the backward of every site the backward reaches."""
         return torch.stack(self.aux_terms).sum() if self.aux_terms else None
 
     def begin_step(self, seed: int, at_rest: bool = True) -> None:
@@ -236,8 +253,12 @@ class ScanEnergy:
             gate, const, c = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale, want_c=True)
             cost = self.doses[i][1]
             if want_aux:
-                self.aux_terms.append(self.reactivity / 2 * (c - cost * (x.float() / site.scale).abs()
-                                                             - self.setpoint).pow(2).sum())
+                # energy's setpoint error reactivity/2 * (c - cost*|x| - setpoint)^2: its gradient wrt x,
+                # added in the backward (no graph kept); the value is kept for logging only
+                dev = c - cost * (x.detach().float() / site.scale).abs() - self.setpoint
+                self.aux_terms.append((self.reactivity / 2 * dev.pow(2).sum()).detach())
+                grad_x = self.reactivity * dev * (-cost * torch.sign(x.detach().float()) / site.scale)
+                x = _AddGrad.apply(x, grad_x)
         else:
             gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
         if not self.effects:

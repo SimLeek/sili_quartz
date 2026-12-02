@@ -701,16 +701,17 @@ def main() -> None:
         if loss_critic is not None:
             loss = loss + loss_critic
         energy_aux = energy.aux_loss() if not warm else None
-        if energy_aux is not None and a.lr_tether is None:
-            loss = loss + energy_aux  # with --lr-tether it rides the tether's update instead (below)
+        if energy_aux is not None:
+            # its gradient is added in the backward at each energy site (closed form, no graph kept);
+            # a zero-weighted term on the last hidden state makes the backward reach every layer
+            loss = loss + 0.0 * hs[-1].float().mean()
         loss_t = None
         if tres is not None and not warm:
             if a.lr_tether is None:
                 loss = loss + a.w_tether * tres["tether_loss"]
             else:
                 loss_t = a.w_tether * tres["tether_loss"]
-        if energy_aux is not None and a.lr_tether is not None:
-            loss_t = energy_aux if loss_t is None else loss_t + energy_aux
+
         if loss_nov is not None and not warm:
             loss = loss + loss_nov  # trains the RND predictor only (its input is detached)
         if ores is not None and not warm:

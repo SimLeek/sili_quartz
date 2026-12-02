@@ -103,10 +103,9 @@ def test_setpoint_error_pushes_quiet_neurons_up_and_busy_ones_down():
     en.states[0].copy_(torch.tensor([1.8, -1.8]))  # neuron 0 near forced fire (quiet), neuron 1 near shut-off (busy)
     en.snapshots[0] = en.states[0].clone()
     x = torch.tensor([[[0.5, 0.5]]], requires_grad=True)
-    site(x)
-    loss = en.aux_loss()
-    assert loss is not None
-    loss.backward()
+    y = site(x)
+    assert en.aux_loss() is not None  # the value, for logging
+    (0.0 * y.sum()).backward()  # any backward through the site adds the setpoint error's gradient
     g = x.grad[0, 0]
     assert g[0] < 0 < g[1]  # gradient descent: |x0| grows (quiet neuron), |x1| shrinks (busy neuron)
     en.remove()
