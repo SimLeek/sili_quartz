@@ -261,6 +261,11 @@ def main() -> None:
                          "--intero), detached from the model: advantage = r + gamma V(next) - V instead of the "
                          "per-position baseline; trained toward that TD target")
     ap.add_argument("--critic-gamma", type=float, default=0.9)
+    ap.add_argument("--critic-kind", choices=("scalar", "vector"), default="scalar",
+                    help="scalar: V(s) of the reward; vector: the head predicts the whole energy reading (the 8 "
+                         "layer groups' setpoint distances) as one continuous output, TD per group toward "
+                         "g(t+1) + gamma V(s'); the advantage is minus the middle-weighted mean TD error (needs "
+                         "--energy-reward setpoint). A step toward a critic answering in a few neuralese tokens")
     ap.add_argument("--energy-reward", choices=("share", "setpoint"), default="share",
                     help="--reward energy: share = the share of neurons energy forced or shut off (older); "
                          "setpoint = energy neurons' mean distance from their setpoint, over every layer's "
@@ -349,7 +354,10 @@ def main() -> None:
     episodic = EpisodicNovelty() if "episodic" in drives_set else None
     rnd = RNDNovelty(d=model.config.text_config.hidden_size, seed=a.seed).to(a.device) if "rnd" in drives_set else None
     image_token = model.config.image_token_id
-    critic = torch.nn.Linear(model.config.text_config.hidden_size, 1).to(a.device) if a.critic else None
+    critic = (torch.nn.Linear(model.config.text_config.hidden_size, 8 if a.critic_kind == "vector" else 1)
+              .to(a.device) if a.critic else None)
+    if a.critic and a.critic_kind == "vector":
+        assert a.energy_reward == "setpoint", "--critic-kind vector predicts the setpoint distances"
     opt = torch.optim.AdamW([
         {"params": list(lora.parameters()), "lr": a.lr},
         {"params": list(direct.values()), "lr": a.lr_direct, "weight_decay": 0.0},
@@ -605,9 +613,16 @@ def main() -> None:
         # empowerment of the window's last state for the action that led to it
         drives = None
         loss_nov = None
+        groups_t = None  # per-turn energy reading (8 layer groups) for the vector critic
         if "energy" in drives_set and energy.trace:
             drives = energy_drive(energy.trace, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]),
                                   site_w)
+            if critic is not None and a.critic_kind == "vector":
+                # each turn's energy reading: the 8 layer groups' setpoint distance at the user turn's end
+                per_g = n_layers // 8
+                groups_t = torch.tensor([[float(sum(energy.trace[i][t["state"]] for l in range(g * per_g, (g + 1) * per_g)
+                                                    for i in (l, n_layers + l)) / (2 * per_g)) for g in range(8)]
+                                         for t in turns], device=a.device)
             energy.trace = {}
         per_drive: dict[str, dict[int, float]] = {}
         rewards = {}
@@ -639,12 +654,20 @@ def main() -> None:
         if per_drive:
             rewards = mix(per_drive) if all(per_drive.values()) else {}
         loss_critic = None
-        if critic is not None and rewards and len(turns) == len(win):
+        if critic is not None and rewards and len(turns) == len(win) and a.critic_kind == "scalar":
             # value of each turn's state (the user turn's end, after the frame and energy reading)
             v = critic(hs[-1][0, st].detach().float()).squeeze(-1)
             td = {k: rewards[k] + a.critic_gamma * float(v[k + 1].detach()) - v[k] for k in rewards}
             loss_critic = torch.stack([x.pow(2) for x in td.values()]).mean()
             rewards = {k: float(x.detach()) for k, x in td.items()}  # the TD error is the advantage
+        elif critic is not None and rewards and len(turns) == len(win) and groups_t is not None:
+            # the whole future energy reading per layer group (lower = better), TD per group
+            v = critic(hs[-1][0, st].detach().float())  # (turns, 8)
+            gw = torch.tensor([setpoint_site_weights(8, "middle")[g] for g in range(8)], device=a.device)
+            td = {k: groups_t[k + 1] + a.critic_gamma * v[k + 1].detach() - v[k] for k in rewards}
+            loss_critic = torch.stack([x.pow(2).mean() for x in td.values()]).mean()
+            # advantage: the distances came out lower than expected = good
+            rewards = {k: float(-(x.detach() * gw).sum() / gw.sum()) for k, x in td.items()}
         r_mean = sum(rewards.values()) / len(rewards) if rewards else 0.0
         matched = think_matched = 0
         loss_rep = -res["mi"] if res["mi"] is not None else torch.zeros((), device=a.device)
