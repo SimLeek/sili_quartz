@@ -265,10 +265,12 @@ class InputTether(nn.Module):
     the world predictable.
 
     mode "head": a trainer-side linear readout of the state predicts the input.
-    mode "col":  neural columns, no readout. The state's neurons are grouped in
-                 columns of `col_size`; each column's average must match one
-                 value of the input, reduced to d_model / col_size values by a
-                 fixed random orthogonal projection (not trained)."""
+    mode "col":  columns of `col_size` neurons, each column's average matched to
+                 one value of the input reduced to d_model / col_size values by a
+                 fixed random orthogonal projection (not trained).
+    The first, global version of the next-input predictor (one vector per frame,
+    from the state after acting); superseded by PerTokenTether (1x1 x depth columns,
+    raw, no projection), which is what learns. OFFLINE (stored windows), like it."""
 
     def __init__(self, mode: str = "head", d_model: int = 1024, bank: int = 1024, col_size: int = 8,
                  seed: int = 0):
@@ -332,7 +334,9 @@ def image_means(ids: list[int], embeds: Tensor, image_token: int, states: list[i
 
 
 class ChunkTether(nn.Module):
-    """Neural columns across depth. The layers are cut into chunks of `chunk`;
+    """OFFLINE (stored windows). Superseded by PerTokenTether: this one predicts one global
+    vector per frame (the next frame's mean image input) from the last action token, and
+    never reached copy in any run. Neural columns across depth. The layers are cut into chunks of `chunk`;
     for each dimension, the average of the chunk's layer outputs at the state
     after acting on frame t must match the chunk's input at frame t+1 (the mean
     over that frame's image tokens, detached). Each layer adds 1/chunk of the
@@ -454,28 +458,43 @@ class PerTokenTether(nn.Module):
         return (x - ref.mean(0)) / (ref.std(0) + 1e-5)
 
     def forward(self, hs, runs: list[tuple[int, int]]) -> dict | None:
-        """runs: (start, end) of each turn's image tokens, in turn order."""
+        """OFFLINE: trains on a stored, replayed window, where frame t+1 is already in the
+        sequence. An online version (live, without replay) must keep each frame's column
+        prediction until the next frame arrives, then compare and backprop; it gets its own name.
+
+        hs: hidden states as the model returns them (hs[i] = layer i's input, (1, L, d)).
+        runs: (start, end) token positions of each turn's image tokens, in turn order."""
+        # consecutive frames (t, t+1) with the same number of image tokens (same resolution)
         pairs = [(runs[i], runs[i + 1]) for i in range(len(runs) - 1)
                  if runs[i][1] - runs[i][0] == runs[i + 1][1] - runs[i + 1][0]]
         if not pairs:
             return None
+        # every frame-t image token position, all pairs concatenated: (pairs * tokens per frame,)
         cur_idx = torch.cat([torch.arange(a, b) for (a, b), _ in pairs]).to(hs[0].device)
+        # the same patch's position in frame t+1, aligned element by element with cur_idx
         nxt_idx = torch.cat([torch.arange(a, b) for _, (a, b) in pairs]).to(hs[0].device)
         losses, mses, copies, top_mses, top_copies, raw_copy = [], [], [], [], [], []
         for c in range(self.n_chunks):
             lo = c * self.chunk
-            if self.units is not None:  # MLP hidden units of the chunk's layers (hooked in the forward)
+            # the column: each frame-t patch's token vector averaged over the chunk's layer outputs
+            # (hs[lo+1] .. hs[lo+chunk]), (patches, d); MLP hidden units instead with units="mlp"
+            if self.units is not None:
                 x = torch.stack([self.units[lo + k][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
             else:
                 x = torch.stack([hs[lo + k + 1][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
+            # the target: the chunk's input (hs[lo]) at the same patch on frame t+1, detached
             y = hs[lo][0, nxt_idx].detach().float()
+            # copy, the baseline: the chunk's input at the patch on frame t
             cur = hs[lo][0, cur_idx].detach().float()
             if self.reduce is not None:
                 x = x.reshape(x.shape[0], -1, self.col_size).mean(-1)  # each width column's average
                 y, cur = y @ self.reduce, cur @ self.reduce
             ref_x = x.detach() if self.bx[c] is None else torch.cat([self.bx[c], x.detach()], 0)
             ref_y = y if self.by[c] is None else torch.cat([self.by[c], y], 0)
-            if self.norm == "none":  # the chunk's average token vector against the next input token vector
+            # norm "none" (the design, what runs): plain averages compared with the input as they are.
+            # norm "bank" (inherited from ChunkTether): each side z-scored per dimension by its own bank
+            # of recent values; it rescaled the column's copy-like part and did not learn per token
+            if self.norm == "none":
                 se = (x - y).pow(2).mean(1)
                 ce = (cur - y).pow(2).mean(1)
                 scale = ce.mean().detach() + 1e-9  # so 1.0 = as good as copy, per chunk
