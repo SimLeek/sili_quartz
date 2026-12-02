@@ -214,6 +214,9 @@ def main() -> None:
                          "lr/5), stepped from the tether's own gradient; the policy's optimizer keeps --lr. "
                          "One optimizer cannot do this: Adam caps each parameter's step near its lr, so "
                          "weighting a loss only changes its share of that step. Costs a second backward")
+    ap.add_argument("--split-layers", action="store_true",
+                    help="with --lr-tether: the tethered chunks' layers (the predictor) get only the tether and "
+                         "energy setpoint gradients; every other parameter gets only the policy's")
     ap.add_argument("--tether-precond", choices=("adam", "shared"), default="adam",
                     help="with --lr-tether: adam = a second AdamW (its own m, v: one more optimizer state); "
                          "shared = no new state, step lr * g / (max(sqrt(v), |g|) + eps) with v the policy "
@@ -356,6 +359,22 @@ def main() -> None:
     ])
     opt_t = None
     tether_params = (list(lora.parameters()) + list(direct.values())) if a.lr_tether is not None else []
+    predictor_ids: set[int] = set()  # --split-layers: parameters of the tethered chunks' layers
+    if a.split_layers:
+        assert a.lr_tether is not None and a.tether == "tokens", "--split-layers needs --lr-tether and --tether tokens"
+        n_pred = (a.tether_chunks or 1) * a.tether_chunk
+        import re as _re
+
+        def _layer(name: str) -> int | None:
+            # module names use "." and LoRA keys "_" (A.model_language_model_layers_3_mlp_up_proj)
+            m = _re.search(r"language_model[._]layers[._](\d+)[._]", name)
+            return int(m.group(1)) if m else None
+
+        named = dict(model.named_parameters()) | {f"lora.{k}": v for k, v in lora.named_parameters()}
+        for name, prm in named.items():
+            li = _layer(name)
+            if li is not None and li < n_pred:
+                predictor_ids.add(id(prm))
     tether_lr = {id(p): a.lr_tether for p in lora.parameters()} | {id(p): (a.lr_tether or 0) / 5 for p in direct.values()}
     if a.lr_tether is not None and a.tether_precond == "adam":
         opt_t = torch.optim.AdamW([
@@ -704,6 +723,13 @@ def main() -> None:
             g_t = torch.autograd.grad(loss_t, shared, retain_graph=loss.requires_grad, allow_unused=True)
             if loss.requires_grad:
                 loss.backward()
+            if predictor_ids:
+                # the policy does not train the predictor's layers
+                for p in tether_params:
+                    if id(p) in predictor_ids and p.grad is not None:
+                        p.grad = None
+                # and the tether / energy setpoint error trains only the predictor's layers
+                g_t = tuple(g if (g is not None and id(p) in predictor_ids) else None for p, g in zip(shared, g_t))
             grad_norm = float(torch.nn.utils.clip_grad_norm_(
                 [p for g in opt.param_groups for p in g["params"]], a.clip)) if loss.requires_grad else 0.0
             if loss.requires_grad:
