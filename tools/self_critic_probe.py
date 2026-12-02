@@ -8,13 +8,14 @@ For W-turn windows of a recorded run (frames and the actor's actions, replayed):
    frame's weighted setpoint distance D (mean over its image tokens, middle layers most,
    as the trainer's --energy-reward setpoint);
 2. the window is rendered again with the reading after each frame ("energy ... best
-   0.00", as --intero), plus a question after the last one: "Compared with the best, is
-   the energy getting better or worse? Answer:". The self-critic score is
-   log p(" better") - log p(" worse") at the answer;
+   0.00, worst 3.00", as --intero), plus a critic question after the last one (score 0
+   best ... 9 worst: what will the next turns get?). The self-critic score is the expected
+   digit under the model's answer distribution;
 3. a value head: ridge from the hidden state at the last user turn's end, fitted on the
    first 70 % of windows, scored on the rest.
-Both are correlated (Spearman, on the held-out windows) with the last turn's status
-(-D_t) and with the next change (D_t - D_t+1, the setpoint reward).
+Both are correlated (Spearman, on the held-out windows) with the last turn's status D_t
+and with the return: the mean distance over the next --horizon turns (what a critic
+predicts). Lower is better for all three.
 """
 
 from __future__ import annotations
@@ -40,7 +41,10 @@ from sili_quartz.actor_objective import (  # noqa: E402
 from sili_quartz.continual import load_checkpoint  # noqa: E402
 from sili_quartz.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt, intero_text  # noqa: E402
 
-QUESTION = "Compared with the best, is the energy getting better or worse? Answer:"
+# a critic question: the state (frames, actions, energy reading with both ends of the scale) is in the
+# context; the answer is the expected future score on a fixed scale (0 best ... 9 worst)
+QUESTION = ("Score 0 is best (every neuron at its setpoint) and 9 is worst. "
+            "What score will the next turns get? Answer with one digit:")
 
 
 def spearman(a: list[float], b: list[float]) -> float:
@@ -54,7 +58,8 @@ def main() -> None:
     ap.add_argument("checkpoint", nargs="?", default="base")
     ap.add_argument("--ref", type=Path, required=True)
     ap.add_argument("--windows", type=int, default=200)
-    ap.add_argument("--window", type=int, default=4, help="turns per window (plus one for the next change)")
+    ap.add_argument("--window", type=int, default=4, help="turns per window (the last one is evaluated; --horizon more give the return)")
+    ap.add_argument("--horizon", type=int, default=3, help="turns after the evaluated one whose mean distance is the return")
     ap.add_argument("--dose", type=float, default=33.0)
     ap.add_argument("--model", default=os.path.expanduser("~/models/GameScaling-0.8B-work"))
     ap.add_argument("--device", default="cuda:0")
@@ -71,12 +76,11 @@ def main() -> None:
         load_checkpoint(model, a.checkpoint)
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
     rows = read_rows(a.ref / "actor.jsonl", a.ref / "replay")
-    span = a.window + 1
+    span = a.window + a.horizon
     ok = [i for i in range(len(rows) - span) if rows[i + span - 1]["n"] - rows[i]["n"] == span - 1]
     rng = random.Random(a.seed)
     starts = sorted(rng.sample(ok, min(a.windows, len(ok))))
-    better = tok.encode(" better", add_special_tokens=False)[0]
-    worse = tok.encode(" worse", add_special_tokens=False)[0]
+    digits = [tok.encode(f" {d}", add_special_tokens=False)[-1] for d in range(10)]
     image_token = model.config.image_token_id
     n_layers = len(model.model.language_model.layers)
 
@@ -126,15 +130,18 @@ def main() -> None:
             # the question after the last evaluated turn (turn window-1); the extra row gives D_t+1
             q = render(win[:a.window], readings[:a.window], question=True)
             out = model(**q, output_hidden_states=True, logits_to_keep=1)
-            lp = out.logits[0, -1].float().log_softmax(-1)
+            # the model's expected score: digit probabilities renormalized over 0..9
+            pd = out.logits[0, -1].float()[digits].softmax(-1)
+            expected = float((pd * torch.arange(10, device=pd.device)).sum())
             q_ids = q["input_ids"][0].tolist()
             # the last user turn's end: the final <|im_end|> (the question turn after it is left open)
             im_end = tok.convert_tokens_to_ids("<|im_end|>")
             st = max(i for i, t in enumerate(q_ids) if t == im_end)
-            samples.append({"self": float(lp[better] - lp[worse]),
+            last = a.window - 1
+            samples.append({"self": expected,  # lower = better, like the distance
                             "h": out.hidden_states[-1][0, st].float().cpu(),
-                            "status": -d_frame[a.window - 1],
-                            "change": d_frame[a.window - 1] - d_frame[a.window]})
+                            "status": d_frame[last],
+                            "return": sum(d_frame[last + 1:last + 1 + a.horizon]) / a.horizon})
     n = len(samples)
     cut = int(0.7 * n)
     tr, te = samples[:cut], samples[cut:]
@@ -142,7 +149,7 @@ def main() -> None:
     Xt = torch.stack([s["h"] for s in te]).double()
     mu, sd = X.mean(0), X.std(0) + 1e-6
     row = {"checkpoint": a.checkpoint, "windows": n, "test": len(te)}
-    for target in ("status", "change"):
+    for target in ("status", "return"):
         y = torch.tensor([s[target] for s in tr]).double()
         z = (X - mu) / sd
         w = torch.linalg.solve(z.T @ z + 100.0 * torch.eye(z.shape[1], dtype=z.dtype), z.T @ (y - y.mean()))

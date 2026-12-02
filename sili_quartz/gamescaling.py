@@ -295,10 +295,13 @@ USER_TEXT = "current game screen"
 INTERO_MARK = "\u27e6energy\u27e7"
 
 
+INTERO_WORST = 3.0  # farthest an energy can be from its setpoint (1.0): shut-off at -2, forced firing at +2
+
+
 def intero_text(distances: list[float]) -> str:
     """The energy reading as text: each layer group's mean distance from the setpoint, then the
-    all-at-setpoint value ("best"), the top score."""
-    return "energy " + " ".join(f"{v:.2f}" for v in distances) + " best 0.00"
+    two ends of the scale: every neuron at its setpoint (best) and as far as energy goes (worst)."""
+    return "energy " + " ".join(f"{v:.2f}" for v in distances) + f" (best 0.00, worst {INTERO_WORST:.2f})"
 # The chat template renders a past turn without reasoning as
 # "<think>\n\n</think>\n\n" + action, so prefilling the fixed action tag
 # matches training and saves generating it -- but only up to its last

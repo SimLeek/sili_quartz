@@ -285,5 +285,5 @@ def test_intero_text_and_mark():
     from sili_quartz.gamescaling import INTERO_MARK, intero_text
 
     t = intero_text([0.4213, 0.3, 1.0])
-    assert t == "energy 0.42 0.30 1.00 best 0.00"
+    assert t == "energy 0.42 0.30 1.00 (best 0.00, worst 3.00)"
     assert INTERO_MARK not in t
