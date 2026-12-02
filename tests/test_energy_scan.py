@@ -161,3 +161,24 @@ def test_setpoint_site_weights_peak_in_the_middle():
 
     w = setpoint_site_weights(24, "middle")
     assert len(w) == 48 and w[11] > w[0] and w[11] > w[23] and w[11] == w[24 + 11]
+
+
+def test_effects_off_accumulates_without_changing_outputs():
+    """effects False (interoception): the state still moves, the module output is unchanged."""
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+
+    site = nn.Identity()
+    en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)
+    en.effects = False
+    en.set_dose(cost_scale=50.0, noise_scale=0.0)  # strong enough to force / shut neurons
+    x = torch.tensor([[[3.0, 0.0, 1.0]] * 8])
+    with torch.no_grad():
+        y = site(x)
+    assert torch.equal(y, x)
+    assert float(en.states[0].abs().sum()) > 0
+    d = en.layer_distances(n_layers=1, groups=1)
+    assert len(d) == 1 and d[0] > 0
+    en.remove()

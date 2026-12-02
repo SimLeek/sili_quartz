@@ -44,7 +44,7 @@ from PIL import Image
 from sili_quartz.stream_state import snapshot as stream_snapshot
 from sili_quartz.gamescaling import (
     MINECRAFT_KEYS, MINECRAFT_RULES, GameScalingPolicy, PipelinedExecutor, RobonetExecutor, StreamingPolicy,
-    build_system_prompt, parse_action,
+    build_system_prompt, intero_text, parse_action,
 )
 
 
@@ -78,7 +78,7 @@ def save_stream(snap: dict, path: Path, old: Path) -> None:
 
 def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, temperature: float,
                 fast: bool = True, session_turns: int = 30, init: Path | None = None, think_tokens: int = 0,
-                kv_turns: int | None = None):
+                kv_turns: int | None = None, intero: bool = False):
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     processor = AutoProcessor.from_pretrained(model_dir)
@@ -90,8 +90,8 @@ def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, t
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
     if fast:
         return StreamingPolicy(model, processor, system, history_len=history, temperature=temperature,
-                               think_tokens=think_tokens, kv_turns=kv_turns)
-    assert not think_tokens and not kv_turns, "--think-tokens needs the streaming policy"
+                               think_tokens=think_tokens, kv_turns=kv_turns, intero=intero)
+    assert not think_tokens and not kv_turns and not intero, "--think-tokens / --intero need the streaming policy"
     return GameScalingPolicy(model, processor, system, history_len=history, temperature=temperature)
 
 
@@ -161,6 +161,12 @@ def main():
     ap.add_argument("--init", type=Path, default=None,
                     help="start from a trainer checkpoint (the trainer must get the same --init)")
     ap.add_argument("--energy", action="store_true", help="energy on the model, dose from --dose-file")
+    ap.add_argument("--intero", action="store_true",
+                    help="interoception: after each frame the model reads its energy, each layer group's mean "
+                         "distance from the setpoint plus the all-at-setpoint value (needs --energy)")
+    ap.add_argument("--intero-dose", type=float, default=None,
+                    help="with --intero: energy accumulates at this fixed dose with its effects off (outputs "
+                         "unchanged), ignoring --dose-file; default: the dose file's dose, effects on")
     ap.add_argument("--dose-file", type=Path, default=None)
     ap.add_argument("--energy-col", type=int, default=0,
                     help="column-averaged energy: average energy's change to each neuron's output over columns "
@@ -184,13 +190,14 @@ def main():
                     help="mask sampling to the action format, so every decision parses (the trainer must "
                          "run with --grammar too)")
     a = ap.parse_args()
+    assert not a.intero or a.energy, "--intero reads the energy: run with --energy"
 
     if a.random_from:
         policy = ReplayRandomPolicy(a.random_from, a.seed)
     else:
         policy = load_policy(a.model, a.device, getattr(torch, a.dtype), a.history, a.temperature,
                              fast=not a.slow, session_turns=0 if a.slow else 30, init=a.init,
-                             think_tokens=a.think_tokens, kv_turns=a.kv_turns)
+                             think_tokens=a.think_tokens, kv_turns=a.kv_turns, intero=a.intero)
     if a.grammar and not a.random_from:
         from sili_quartz.gamescaling import ActionGrammar
 
@@ -217,6 +224,9 @@ def main():
         energy = make_energy(policy.model, mlp_means, attn_means, io_means=io_means, n_choice=len(cols),
                              col=a.energy_col)
         energy.set_dose(cost_scale=0.0, noise_scale=0.0)
+        if a.intero_dose is not None:
+            energy.effects = False  # read the energy, do not apply it
+            energy.set_dose(cost_scale=a.intero_dose, noise_scale=a.intero_dose)
         policy.decoder.attn_post = decoder_attn_post(energy, len(mlp_means))
         if cols:
             cols_t = torch.tensor(cols, device=policy.model.device)
@@ -250,7 +260,9 @@ def main():
                     time.sleep(wait)
             if applier is not None:
                 applier.step()
-            if energy is not None and a.dose_file and n % 20 == 0 and a.dose_file.exists():
+            if a.intero:
+                policy.intero_text = intero_text(energy.layer_distances(len(mlp_means)))
+            if energy is not None and a.dose_file and n % 20 == 0 and a.dose_file.exists() and a.intero_dose is None:
                 try:
                     new = float(json.loads(a.dose_file.read_text())["dose"])
                 except (ValueError, KeyError, OSError):
@@ -295,7 +307,9 @@ def main():
             if applier is not None:
                 row["synced_updates"] = applier.applied_updates
             if energy is not None:
-                row["dose"] = dose
+                row["dose"] = dose if a.intero_dose is None else a.intero_dose
+            if a.intero:
+                row["intero_text"] = policy.intero_text
                 row["energy_intervened"] = energy.intervened_count()
             if a.log:
                 with open(a.log, "a") as fh:

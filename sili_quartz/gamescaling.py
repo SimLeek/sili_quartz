@@ -290,6 +290,15 @@ def masked_log_probs(logits, allowed=None):
 # -- policy (model card section 4) --------------------------------------------------------
 
 USER_TEXT = "current game screen"
+# interoception: a placeholder after each frame, replaced per decision by the energy reading
+# (intero_text, e.g. "energy 0.42 0.31 ... best 0.00"); last in the turn, as it updates every turn
+INTERO_MARK = "\u27e6energy\u27e7"
+
+
+def intero_text(distances: list[float]) -> str:
+    """The energy reading as text: each layer group's mean distance from the setpoint, then the
+    all-at-setpoint value ("best"), the top score."""
+    return "energy " + " ".join(f"{v:.2f}" for v in distances) + " best 0.00"
 # The chat template renders a past turn without reasoning as
 # "<think>\n\n</think>\n\n" + action, so prefilling the fixed action tag
 # matches training and saves generating it -- but only up to its last
@@ -398,12 +407,13 @@ class GameScalingPolicy:
     def messages(self, frame, turns=None) -> list[dict]:
         turns = self.history if turns is None else turns
         msgs = [{"role": "system", "content": [{"type": "text", "text": self.system}]}]
+        extra = [{"type": "text", "text": INTERO_MARK}] if getattr(self, "intero", False) else []
         for past_frame, content in turns:
             msgs.append({"role": "user", "content": [{"type": "text", "text": USER_TEXT},
-                                                     {"type": "image", "image": past_frame}]})
+                                                     {"type": "image", "image": past_frame}] + extra})
             msgs.append({"role": "assistant", "content": [{"type": "text", "text": content}]})
         msgs.append({"role": "user", "content": [{"type": "text", "text": USER_TEXT},
-                                                 {"type": "image", "image": frame}]})
+                                                 {"type": "image", "image": frame}] + extra})
         msgs.append({"role": "assistant", "content": [{"type": "text", "text": self.prefill}]})
         return msgs
 
@@ -587,7 +597,9 @@ class StreamingPolicy(GameScalingPolicy):
     def __init__(self, model, processor, system_prompt: str, kv_window: int | None = None,
                  history_len: int = 5, temperature: float = 1.0, generator=None, max_len: int = 8192,
                  max_new_tokens: int | None = None, keep_transcript: bool = False, think_tokens: int = 0,
-                 kv_turns: int | None = None):
+                 kv_turns: int | None = None, intero: bool = False):
+        self.intero = intero  # put the energy reading (intero_text) after each frame; set before rendering
+        self.intero_text = intero_text([1.0] * 8)
         super().__init__(model, processor, system_prompt, history_len=history_len, temperature=temperature,
                          max_new_tokens=max_new_tokens, session_turns=0, generator=generator,
                          fast_decode=True, max_len=max_len, think_tokens=think_tokens)
@@ -638,6 +650,8 @@ class StreamingPolicy(GameScalingPolicy):
         dev = self.model.device
         first = self.cache is None
         text = self.first_text if first else self.owed + self.turn_text
+        if self.intero:
+            text = text.replace(INTERO_MARK, self.intero_text)
         with torch.no_grad():
             inputs = self.processor(text=[text], images=[frame], return_tensors="pt").to(dev)
             n = int(inputs["input_ids"].shape[1])

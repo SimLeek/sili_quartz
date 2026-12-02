@@ -140,6 +140,9 @@ class ScanEnergy:
         # "setpoint": mean over the position's neurons of |energy - setpoint| (energy after the
         # token's activity cost), the setpoint distance used as the energy reward
         self.trace_mode = "share"
+        # effects False: energy still accumulates (states, traces, setpoint distances) but leaves the
+        # module outputs unchanged, e.g. an actor that reads its energy (interoception) without the dose
+        self.effects = True
         self.states: list[Tensor | None] = [None] * len(sites)
         self.doses: list[Tensor | None] = [None] * len(sites)
         self.fired: list[Tensor | None] = [None] * len(sites)  # running device counters
@@ -169,6 +172,18 @@ class ScanEnergy:
         for i, site in enumerate(self.sites):
             if self.doses[i] is not None:
                 self.doses[i].copy_(torch.tensor(self._dose_values(site)))
+
+    def layer_distances(self, n_layers: int, groups: int = 8) -> list[float]:
+        """Interoception: mean |energy - setpoint| over each group of layers' MLP (site l) and
+        attention (site n_layers + l) neurons, from the current states (after the last token)."""
+        per = n_layers // groups
+        out = []
+        for g in range(groups):
+            vals = [float((self.states[i] - self.setpoint).abs().mean())
+                    for l in range(g * per, (g + 1) * per) for i in (l, n_layers + l)
+                    if i < len(self.states) and self.states[i] is not None]
+            out.append(sum(vals) / len(vals) if vals else float(self.setpoint))
+        return out
 
     def aux_loss(self) -> Tensor | None:
         """The setpoint error collected in this step's forward (None if off or empty)."""
@@ -225,7 +240,9 @@ class ScanEnergy:
                                                              - self.setpoint).pow(2).sum())
         else:
             gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
-        if self.col > 1 and n % self.col == 0:
+        if not self.effects:
+            out = x
+        elif self.col > 1 and n % self.col == 0:
             delta = x * (gate - 1) + const  # energy's change to each neuron's output
             out = x + delta.reshape(t, b * n // self.col, self.col).mean(-1, keepdim=True).expand(
                 t, b * n // self.col, self.col).reshape(t, b * n)

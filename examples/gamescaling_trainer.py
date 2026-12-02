@@ -250,6 +250,11 @@ def main() -> None:
     ap.add_argument("--novelty-layer", type=int, default=12,
                     help="--reward episodic|rnd: the frame representation is this layer's state averaged over the "
                          "frame's image tokens (detached)")
+    ap.add_argument("--critic", action="store_true",
+                    help="a value head on the user turn's last hidden state (after the energy reading, with "
+                         "--intero), detached from the model: advantage = r + gamma V(next) - V instead of the "
+                         "per-position baseline; trained toward that TD target")
+    ap.add_argument("--critic-gamma", type=float, default=0.9)
     ap.add_argument("--energy-reward", choices=("share", "setpoint"), default="share",
                     help="--reward energy: share = the share of neurons energy forced or shut off (older); "
                          "setpoint = energy neurons' mean distance from their setpoint, over every layer's "
@@ -338,11 +343,13 @@ def main() -> None:
     episodic = EpisodicNovelty() if "episodic" in drives_set else None
     rnd = RNDNovelty(d=model.config.text_config.hidden_size, seed=a.seed).to(a.device) if "rnd" in drives_set else None
     image_token = model.config.image_token_id
+    critic = torch.nn.Linear(model.config.text_config.hidden_size, 1).to(a.device) if a.critic else None
     opt = torch.optim.AdamW([
         {"params": list(lora.parameters()), "lr": a.lr},
         {"params": list(direct.values()), "lr": a.lr_direct, "weight_decay": 0.0},
         {"params": list(pi.parameters()) + (list(tether.parameters()) if tether else [])
-         + (list(rnd.predictor.parameters()) if rnd is not None else []), "lr": 1e-3},
+         + (list(rnd.predictor.parameters()) if rnd is not None else [])
+         + (list(critic.parameters()) if critic is not None else []), "lr": 1e-3},
     ])
     opt_t = None
     tether_params = (list(lora.parameters()) + list(direct.values())) if a.lr_tether is not None else []
@@ -373,7 +380,10 @@ def main() -> None:
         msgs = [{"role": "system", "content": [{"type": "text", "text": system}]}]
         for r in rows:
             img = Image.open(replay / f"{r['n']:06d}.jpg").convert("RGB")
-            msgs.append({"role": "user", "content": [{"type": "text", "text": USER_TEXT}, {"type": "image", "image": img}]})
+            # an interoception run logs the energy reading it showed after this frame: render it the same way
+            extra = [{"type": "text", "text": r["intero_text"]}] if r.get("intero_text") else []
+            msgs.append({"role": "user", "content": [{"type": "text", "text": USER_TEXT}, {"type": "image", "image": img}]
+                         + extra})
             msgs.append({"role": "assistant", "content": [{"type": "text", "text": assistant_content(r)}]})
         return proc.apply_chat_template(msgs, tokenize=True, return_dict=True, return_tensors="pt").to(a.device)
 
@@ -606,6 +616,13 @@ def main() -> None:
                     per_drive["rnd"] = {k: nov_r[k + 1] for k in range(len(turns) - 1)} if not warm else {}
         if per_drive:
             rewards = mix(per_drive) if all(per_drive.values()) else {}
+        loss_critic = None
+        if critic is not None and rewards and len(turns) == len(win):
+            # value of each turn's state (the user turn's end, after the frame and energy reading)
+            v = critic(hs[-1][0, st].detach().float()).squeeze(-1)
+            td = {k: rewards[k] + a.critic_gamma * float(v[k + 1].detach()) - v[k] for k in rewards}
+            loss_critic = torch.stack([x.pow(2) for x in td.values()]).mean()
+            rewards = {k: float(x.detach()) for k, x in td.items()}  # the TD error is the advantage
         r_mean = sum(rewards.values()) / len(rewards) if rewards else 0.0
         matched = think_matched = 0
         loss_rep = -res["mi"] if res["mi"] is not None else torch.zeros((), device=a.device)
@@ -659,6 +676,8 @@ def main() -> None:
         loss = a.w_rep * loss_rep + a.w_pg * loss_pg + a.w_health * loss_h
         if "self_loss" in res:
             loss = loss + res["self_loss"]
+        if loss_critic is not None:
+            loss = loss + loss_critic
         energy_aux = energy.aux_loss() if not warm else None
         if energy_aux is not None and a.lr_tether is None:
             loss = loss + energy_aux  # with --lr-tether it rides the tether's update instead (below)
@@ -755,6 +774,7 @@ def main() -> None:
                "lam_act": round(dual_act.lam, 4), "ceil_act": dual_act.ceiling, "lam_act_hi": round(dual_act.lam_hi, 4), "dose": round(d, 4), "energy_changed": energy.changed_count() if d > 0 else 0,
                "energy_intervened": energy.intervened_count() if d > 0 else 0,
                **({"energy_aux": round(float(energy_aux), 3)} if energy_aux is not None else {}),
+               **({"critic_loss": round(float(loss_critic), 4)} if loss_critic is not None else {}),
                "grad_norm": round(grad_norm, 3), **({"grad_norm_tether": round(grad_norm_t, 3)} if grad_norm_t is not None else {}),
                "tokens": int(ids.numel()), "seconds": round(time.time() - t0, 2), "synced": synced,
                "gpu_gib": round(torch.cuda.max_memory_allocated(a.device) / 2**30, 2)}

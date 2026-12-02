@@ -279,3 +279,11 @@ def test_trainer_finds_the_sampled_thought_tokens_in_the_rerendered_window():
             assert pos is not None and [ids[q] for q in pos] == r["thought"], tok.decode(ids[t["state"]:t["action"][0]])
         else:
             assert pos is None
+
+
+def test_intero_text_and_mark():
+    from sili_quartz.gamescaling import INTERO_MARK, intero_text
+
+    t = intero_text([0.4213, 0.3, 1.0])
+    assert t == "energy 0.42 0.30 1.00 best 0.00"
+    assert INTERO_MARK not in t
