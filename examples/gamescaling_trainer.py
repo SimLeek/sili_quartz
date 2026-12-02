@@ -71,9 +71,12 @@ import torch
 from PIL import Image
 
 from sili_quartz.actor_objective import (
-    Boredom, ChunkTether, CovControl, Dual, EpisodicNovelty, RNDNovelty, RewardMix, InputTether, OutputTether, PerTokenTether, energy_drive, setpoint_site_weights, PredictiveInfo, choice_columns, image_means, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
+    Boredom, CovControl, Dual, EpisodicNovelty, RNDNovelty, RewardMix, OutputTether, PerTokenTether, energy_drive,
+    setpoint_site_weights, choice_columns, image_means, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
+from sili_quartz.history.global_tethers import ChunkTether, InputTether
+from sili_quartz.history.predictive_info import PredictiveInfo
 from sili_quartz.continual import (
     ContinualLoRA, RowNormBand, WeightSync, direct_params, load_checkpoint, reset_adam_state, sync_tensors, target_linears,
 )

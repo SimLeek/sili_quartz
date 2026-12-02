@@ -4,8 +4,9 @@ import os
 import pytest
 import torch
 
+from sili_quartz.history.predictive_info import PredictiveInfo, gaussian_bc, pointwise_mi
 from sili_quartz.actor_objective import (
-    Dual, PredictiveInfo, gaussian_bc, participation_ratio, pointwise_mi, turn_positions,
+    Dual, participation_ratio, turn_positions,
 )
 
 
@@ -147,7 +148,7 @@ def test_flat_token_site_steps_over_tokens_not_rows():
 
 
 def test_input_tether_trains_the_state_or_head_and_never_the_target():
-    from sili_quartz.actor_objective import InputTether
+    from sili_quartz.history.global_tethers import InputTether
 
     torch.manual_seed(0)
     for mode in ("head", "col"):
@@ -164,7 +165,7 @@ def test_input_tether_trains_the_state_or_head_and_never_the_target():
 
 
 def test_input_tether_col_mode_matches_column_averages_and_leaves_the_rest_free():
-    from sili_quartz.actor_objective import InputTether
+    from sili_quartz.history.global_tethers import InputTether
 
     torch.manual_seed(1)
     inp = torch.randn(40, 16)
@@ -226,7 +227,7 @@ def _chunk_states(n_layers=4, chunk=2, T=30, d=6, seed=0):
 
 
 def test_chunk_tether_is_zero_when_each_chunks_layer_average_is_the_next_input():
-    from sili_quartz.actor_objective import ChunkTether
+    from sili_quartz.history.global_tethers import ChunkTether
 
     hs, after, runs = _chunk_states()
     out = ChunkTether(4, chunk=2)(hs, after, runs)
@@ -236,7 +237,7 @@ def test_chunk_tether_is_zero_when_each_chunks_layer_average_is_the_next_input()
 
 
 def test_chunk_tether_trains_the_layers_and_never_the_chunk_input():
-    from sili_quartz.actor_objective import ChunkTether
+    from sili_quartz.history.global_tethers import ChunkTether
 
     hs, after, runs = _chunk_states()
     hs = [h.clone().requires_grad_(True) for h in hs]
@@ -310,7 +311,7 @@ def test_gaussian_capacity_is_zero_when_every_probe_predicts_the_same_and_grows_
 
 
 def test_chunk0_stats_gate_opens_only_when_the_tether_beats_copying():
-    from sili_quartz.actor_objective import ChunkTether
+    from sili_quartz.history.global_tethers import ChunkTether
 
     hs, after, runs = _chunk_states(T=60)
     tet = ChunkTether(4, chunk=2)
@@ -327,7 +328,7 @@ def test_chunk0_stats_gate_opens_only_when_the_tether_beats_copying():
 
 
 def test_chunk_tether_can_leave_the_chunks_nearest_the_output_untouched():
-    from sili_quartz.actor_objective import ChunkTether
+    from sili_quartz.history.global_tethers import ChunkTether
 
     hs, after, runs = _chunk_states()
     hs = [h.clone().requires_grad_(True) for h in hs]

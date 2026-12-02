@@ -1,4 +1,9 @@
-"""Track A objective parts (A.10): predictive information of the agent's own stream,
+"""Track A objective parts. The predictive-information machinery (gaussian_bc, pointwise_mi,
+PredictiveInfo) and the superseded global tethers (InputTether, ChunkTether) lost the
+tournament and live in sili_quartz/history/ (still importable for old arms). The text
+below describes the original A.10 design.
+
+Track A objective parts (A.10): predictive information of the agent's own stream,
 the health floor and the dual that sets the energy dose.
 
 Stream features, per turn t of a replayed conversation (one turn = one frame
@@ -29,7 +34,6 @@ lambda <- max(0, lambda + eta * (floor - PR) / floor) is the energy dose
 
 from __future__ import annotations
 
-import math
 
 import numpy as np
 import torch
@@ -136,185 +140,6 @@ def decoder_attn_post(energy: ScanEnergy, n_layers: int):
 
 # --- Gaussian predictive information ---------------------------------------------------------
 
-def _logdet_cov(x: Tensor) -> Tensor:
-    xc = x - x.mean(0, keepdim=True)
-    cov = xc.T @ xc / (x.shape[0] - 1)
-    cov = cov + 1e-5 * torch.eye(cov.shape[0], device=x.device, dtype=x.dtype)
-    return torch.linalg.slogdet(cov)[1]
-
-
-def wishart_bias(d: int, n: int) -> float:
-    i = torch.arange(1, d + 1, dtype=torch.float64)
-    return float(torch.special.digamma((n - i) / 2).sum() + d * math.log(2 / (n - 1)))
-
-
-def gaussian_bc(x: Tensor, y: Tensor) -> Tensor:
-    """Bias-corrected Gaussian MI in nats; differentiable in x and y."""
-    n, dx, dy = x.shape[0], x.shape[1], y.shape[1]
-    raw = 0.5 * (_logdet_cov(x) + _logdet_cov(y) - _logdet_cov(torch.cat([x, y], 1)))
-    return raw - 0.5 * (wishart_bias(dx, n) + wishart_bias(dy, n) - wishart_bias(dx + dy, n))
-
-
-@torch.no_grad()
-def pointwise_mi(xb: Tensor, yb: Tensor, x: Tensor, y: Tensor) -> Tensor:
-    """log p(y|x) - log p(y) for the rows of (x, y), under the Gaussian fitted to (xb, yb)."""
-    xy = torch.cat([xb, yb], 1).double()
-    mu = xy.mean(0)
-    cov = torch.cov(xy.T) + 1e-5 * torch.eye(xy.shape[1], dtype=torch.float64, device=xy.device)
-    dx = xb.shape[1]
-    sxx, sxy, syy = cov[:dx, :dx], cov[:dx, dx:], cov[dx:, dx:]
-    w = torch.linalg.solve(sxx, sxy)  # (dx, dy)
-    s_res = syy - sxy.T @ w
-    xc, yc = x.double() - mu[:dx], y.double() - mu[dx:]
-    r_cond = yc - xc @ w
-
-    def logn(r, s):
-        L = torch.linalg.cholesky(s)
-        z = torch.cholesky_solve(r.T, L).T
-        return -0.5 * ((r * z).sum(1) + 2 * torch.log(torch.diagonal(L)).sum())
-
-    return (logn(r_cond, s_res) - logn(yc, syy)).float()
-
-
-class PredictiveInfo(nn.Module):
-    """Projections, the pair bank and the estimate for one arm. The bank keeps
-    raw (d_model) features of recent pairs and is re-projected every step, so
-    it never goes stale as the projections train."""
-
-    PAST = {"A1": ("s", "a"), "A1-act": ("s",), "A1+self": ("s", "a"), "A1-lam": ("s", "a"),
-            "A1+bored": ("s", "a"), "A2": ("a",), "A3": ("rA",)}
-
-    def __init__(self, arm: str = "A1", d_model: int = 1024, d: int = 32, bank: int = 1024):
-        super().__init__()
-        self.arm = arm
-        self.past_parts = self.PAST[arm]
-        self.fut_key = "rB" if arm == "A3" else "s"
-        self.proj = nn.ModuleDict({k: nn.Linear(d_model, d) for k in ("s", "a", "rA", "rB")})
-        self.self_head = nn.Linear(d, d) if arm == "A1+self" else None
-        self.d, self.bank_size = d, bank
-        self.bank: dict[str, Tensor] | None = None  # raw past parts + "future"
-        self.noise_seed = 0
-
-    def ready(self) -> bool:
-        """Enough banked pairs for a covariance in the joint dimension."""
-        dx = self.d * len(self.past_parts)
-        return self.bank is not None and self.bank["future"].shape[0] >= 2 * (dx + self.d)
-
-    @property
-    def bank_rows(self) -> int:
-        return 0 if self.bank is None else self.bank["future"].shape[0]
-
-    def _project(self, raw: dict[str, Tensor], ref: dict[str, Tensor] | None = None,
-                 noise: bool = True) -> tuple[Tensor, Tensor]:
-        """Project, standardize each dimension by the bank's statistics (ref), and add
-        unit Gaussian noise: the estimate is then the MI of a noisy channel, at most
-        1/2 log 2 nats per dimension, so a static (near-deterministic) code cannot
-        drive it to infinity."""
-        ref = raw if ref is None else ref
-
-        def code(k_list, r_src, r_ref, stream):
-            z = torch.cat([self.proj[k](r_src[k].float()) for k in k_list], 1)
-            zr = torch.cat([self.proj[k](r_ref[k].float()) for k in k_list], 1)
-            z = (z - zr.mean(0)) / (zr.std(0) + 1e-5)
-            if noise:
-                g = torch.Generator(device=z.device).manual_seed(2 * self.noise_seed + stream)
-                z = z + torch.randn(z.shape, generator=g, device=z.device)
-            return z
-
-        x = code(self.past_parts, raw, ref, 0)
-        fut = {self.fut_key: raw["future"]}
-        fut_ref = {self.fut_key: ref["future"]}
-        y = code((self.fut_key,), fut, fut_ref, 1)
-        return x, y
-
-    def forward(self, feats: dict[str, Tensor]) -> dict:
-        """feats: name -> (T, d_model) for consecutive turns."""
-        raw = {k: feats[k][:-1] for k in self.past_parts}
-        raw["future"] = feats[self.fut_key][1:]
-        out = {"pairs": raw["future"].shape[0]}
-        self.noise_seed += 1
-        if not self.ready():
-            out["mi"] = None
-            out["reward"] = torch.zeros(out["pairs"], device=raw["future"].device)
-        else:
-            both = {k: torch.cat([self.bank[k], raw[k]], 0) for k in raw}
-            xa, ya = self._project(both)
-            nb = self.bank["future"].shape[0]
-            xb, yb, x, y = xa[:nb], ya[:nb], xa[nb:], ya[nb:]
-            out["mi"] = gaussian_bc(xa, ya)
-            out["reward"] = pointwise_mi(xb.detach(), yb.detach(), x.detach(), y.detach())
-        if self.self_head is not None:
-            a = self.proj["a"](feats["a"].float())
-            s_ = self.proj["s"](feats["s"].float())
-            out["self_loss"] = (self.self_head(s_[:-1]) - a[1:].detach()).pow(2).mean()
-        self._push({k: v.detach() for k, v in raw.items()})
-        return out
-
-    def _push(self, raw: dict[str, Tensor]) -> None:
-        if self.bank is None:
-            self.bank = raw
-        else:
-            self.bank = {k: torch.cat([self.bank[k], v], 0)[-self.bank_size:] for k, v in raw.items()}
-
-
-class InputTether(nn.Module):
-    """The state after acting on frame t predicts frame t+1's input: the mean of
-    its image-token embeddings (the model's input layer), detached, standardized
-    per dimension by a bank of recent targets. A representation loss only, never
-    a reward: it ties the state to the world without paying the policy to make
-    the world predictable.
-
-    mode "head": a trainer-side linear readout of the state predicts the input.
-    mode "col":  columns of `col_size` neurons, each column's average matched to
-                 one value of the input reduced to d_model / col_size values by a
-                 fixed random orthogonal projection (not trained).
-    The first, global version of the next-input predictor (one vector per frame,
-    from the state after acting); superseded by PerTokenTether (1x1 x depth columns,
-    raw, no projection), which is what learns. OFFLINE (stored windows), like it."""
-
-    def __init__(self, mode: str = "head", d_model: int = 1024, bank: int = 1024, col_size: int = 8,
-                 seed: int = 0):
-        super().__init__()
-        assert mode in ("head", "col")
-        self.mode = mode
-        self.head = nn.Linear(d_model, d_model) if mode == "head" else None
-        self.col_size = col_size
-        if mode == "col":
-            assert d_model % col_size == 0
-            g = torch.Generator().manual_seed(seed)
-            q, _ = torch.linalg.qr(torch.randn(d_model, d_model // col_size, generator=g))
-            self.register_buffer("reduce", q)  # (d_model, n_columns), orthonormal columns
-        self.bank_size = bank
-        self.targets: Tensor | None = None
-        self.states: Tensor | None = None
-
-    @staticmethod
-    def _z(x: Tensor, ref: Tensor) -> Tensor:
-        return (x - ref.mean(0)) / (ref.std(0) + 1e-5)
-
-    def forward(self, state: Tensor, target: Tensor) -> dict:
-        """state: (T, d) after acting on each frame; target: (T, d) each frame's
-        input. Pairs (state_t, target_t+1)."""
-        x, tg = state[:-1].float(), target.detach().float()
-        if self.head is None:
-            tg = tg @ self.reduce
-            x = x.reshape(x.shape[0], -1, self.col_size).mean(-1)  # each column's average
-        y, cur = tg[1:], tg[:-1]
-        ref_y = y if self.targets is None else torch.cat([self.targets, y], 0)
-        yz = self._z(y, ref_y)
-        if self.head is not None:
-            pred = self.head(x)
-        else:
-            ref_x = x.detach() if self.states is None else torch.cat([self.states, x.detach()], 0)
-            pred = self._z(x, ref_x)
-        loss = (pred - yz).pow(2).mean()
-        copy = (self._z(cur, ref_y) - yz).pow(2).mean()  # predict t+1's input by t's: the floor to beat
-        self.targets = ref_y[-self.bank_size:].detach()
-        if self.head is None:
-            self.states = ref_x[-self.bank_size:]
-        return {"tether_loss": loss, "tether_mse": float(loss), "tether_copy_mse": float(copy)}
-
-
 def image_runs(ids: list[int], image_token: int, states: list[int]) -> list[tuple[int, int]]:
     """For each user-turn end in `states`, the (start, end) of the last run of
     image tokens before it."""
@@ -331,73 +156,6 @@ def image_runs(ids: list[int], image_token: int, states: list[int]) -> list[tupl
 def image_means(ids: list[int], embeds: Tensor, image_token: int, states: list[int]) -> Tensor:
     """Mean input embedding over each turn's image tokens."""
     return torch.stack([embeds[a:b].mean(0) for a, b in image_runs(ids, image_token, states)])
-
-
-class ChunkTether(nn.Module):
-    """OFFLINE (stored windows). Superseded by PerTokenTether: this one predicts one global
-    vector per frame (the next frame's mean image input) from the last action token, and
-    never reached copy in any run. Neural columns across depth. The layers are cut into chunks of `chunk`;
-    for each dimension, the average of the chunk's layer outputs at the state
-    after acting on frame t must match the chunk's input at frame t+1 (the mean
-    over that frame's image tokens, detached). Each layer adds 1/chunk of the
-    average, so each can correct it. Standardized per dimension by banks of
-    recent values, as InputTether. A representation loss only, never a reward.
-
-    hs: hidden states as the model returns them, hs[i] = input of layer i,
-    hs[i + 1] = its output."""
-
-    def __init__(self, n_layers: int, chunk: int = 4, bank: int = 1024, n_tethered: int | None = None):
-        """n_tethered: tether only the first n chunks (the input side), leaving the
-        chunks nearest the output to the policy; default all."""
-        super().__init__()
-        assert n_layers % chunk == 0
-        self.chunk, self.bank_size = chunk, bank
-        self.n_chunks = n_layers // chunk if n_tethered is None else min(n_tethered, n_layers // chunk)
-        self.bx: list[Tensor | None] = [None] * self.n_chunks
-        self.by: list[Tensor | None] = [None] * self.n_chunks
-        self.bc: Tensor | None = None  # chunk 1's current-frame inputs, aligned with bx[0], by[0]
-
-    @staticmethod
-    def _z(x: Tensor, ref: Tensor) -> Tensor:
-        return (x - ref.mean(0)) / (ref.std(0) + 1e-5)
-
-    def chunk0_stats(self) -> dict | None:
-        """Chunk 1 (the one tied to the raw input), from the banks: the
-        prediction's mean and std (to standardize a new prediction), sigma2 =
-        per-dimension squared error of the standardized prediction, and
-        "ready" = its mean error is below the copy baseline's (predicting the
-        next frame's input by the current one)."""
-        if self.bx[0] is None or self.bx[0].shape[0] < 2:
-            return None
-        bx, by, bc = self.bx[0], self.by[0], self.bc
-        mx, sx = bx.mean(0), bx.std(0) + 1e-5
-        zx, zy = (bx - mx) / sx, self._z(by, by)
-        sigma2 = (zx - zy).pow(2).mean(0)
-        copy = float((self._z(bc, by) - zy).pow(2).mean())
-        return {"mean_x": mx, "std_x": sx, "sigma2": sigma2, "mse": float(sigma2.mean()), "copy_mse": copy,
-                "ready": float(sigma2.mean()) < copy}
-
-    def forward(self, hs, after: list[int], runs: list[tuple[int, int]]) -> dict:
-        losses, mses, copies = [], [], []
-        for c in range(self.n_chunks):
-            lo = c * self.chunk
-            out = torch.stack([hs[lo + k + 1][0, after] for k in range(self.chunk)]).mean(0).float()
-            inp = torch.stack([hs[lo][0, a:b].mean(0) for a, b in runs]).detach().float()
-            x, y, cur = out[:-1], inp[1:], inp[:-1]
-            ref_x = x.detach() if self.bx[c] is None else torch.cat([self.bx[c], x.detach()], 0)
-            ref_y = y if self.by[c] is None else torch.cat([self.by[c], y], 0)
-            yz = self._z(y, ref_y)
-            loss = (self._z(x, ref_x) - yz).pow(2).mean()
-            losses.append(loss)
-            mses.append(round(float(loss), 4))
-            copies.append(round(float((self._z(cur, ref_y) - yz).pow(2).mean()), 4))
-            self.bx[c], self.by[c] = ref_x[-self.bank_size:], ref_y[-self.bank_size:].detach()
-            if c == 0:
-                ref_c = cur if self.bc is None else torch.cat([self.bc, cur], 0)
-                self.bc = ref_c[-self.bank_size:]
-        total = torch.stack(losses).mean()
-        return {"tether_loss": total, "tether_mse": float(total), "tether_copy_mse": sum(copies) / len(copies),
-                "tether_chunk_mse": mses, "tether_chunk_copy_mse": copies}
 
 
 class PerTokenTether(nn.Module):
@@ -526,7 +284,8 @@ class PerTokenTether(nn.Module):
 
 
 class OutputTether(nn.Module):
-    """The output side of the depth columns. The output neurons decide the
+    """UNPROVEN: could be useful, not shown to help in any run yet; keep or move to history
+    once tested. The output side of the depth columns. The output neurons decide the
     actual output, as the input is the actual input; the last chunk's layers
     should also average to it. At each emitted action token, the average of
     the last `chunk` layer outputs at the position that predicted it must match

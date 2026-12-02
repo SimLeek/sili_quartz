@@ -33,7 +33,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
-from sili_quartz.actor_objective import ChunkTether, image_runs, turn_positions  # noqa: E402
+from sili_quartz.actor_objective import image_runs, turn_positions  # noqa: E402
+from sili_quartz.history.global_tethers import ChunkTether  # noqa: E402
 from sili_quartz.continual import load_checkpoint  # noqa: E402
 from sili_quartz.empowerment import state_empowerment  # noqa: E402
 from sili_quartz.gamescaling import (  # noqa: E402
