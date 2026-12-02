@@ -131,3 +131,33 @@ def test_kernel_c_matches_reference():
     g1, k1, c1 = es.energy_scan(h, e1, noise, dose, 1.0, want_c=True)
     g2, k2, c2 = es.energy_scan_reference(h, e2, noise, dose, 1.0, want_c=True)
     assert torch.allclose(c1, c2, atol=1e-5) and torch.equal(g1, g2) and torch.allclose(e1, e2, atol=1e-5)
+
+
+def test_setpoint_trace_is_the_mean_distance_from_the_setpoint():
+    """trace_mode setpoint: trace[site][t] = mean over neurons of |energy after the token's cost - setpoint|."""
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+
+    site = nn.Identity()
+    en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=0.0)
+    en.trace_mode, en.trace_sites = "setpoint", {0}
+    en.set_dose(cost_scale=1.0, noise_scale=0.0)
+    with torch.no_grad():
+        site(torch.zeros(1, 1, 3))  # sets up state and dose
+        en.states[0].zero_()
+        x = torch.tensor([[[1.0, 0.5, 0.0], [1.0, 0.5, 0.0]]])
+        site(x)
+    # drive = cost * mean = 0.5, decay 0; token 0 from e = 0: e_after = 0.5 - 0.5 * |x|
+    e0 = torch.tensor([0.0, 0.25, 0.5])
+    expect0 = float((e0 - 1.0).abs().mean())
+    assert abs(float(en.trace[0][0]) - expect0) < 1e-5
+    en.remove()
+
+
+def test_setpoint_site_weights_peak_in_the_middle():
+    from sili_quartz.actor_objective import setpoint_site_weights
+
+    w = setpoint_site_weights(24, "middle")
+    assert len(w) == 48 and w[11] > w[0] and w[11] > w[23] and w[11] == w[24 + 11]

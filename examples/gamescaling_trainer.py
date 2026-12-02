@@ -71,7 +71,7 @@ import torch
 from PIL import Image
 
 from sili_quartz.actor_objective import (
-    Boredom, ChunkTether, CovControl, Dual, EpisodicNovelty, RNDNovelty, RewardMix, InputTether, OutputTether, PerTokenTether, energy_drive, PredictiveInfo, choice_columns, image_means, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
+    Boredom, ChunkTether, CovControl, Dual, EpisodicNovelty, RNDNovelty, RewardMix, InputTether, OutputTether, PerTokenTether, energy_drive, setpoint_site_weights, PredictiveInfo, choice_columns, image_means, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
 from sili_quartz.continual import (
@@ -250,6 +250,12 @@ def main() -> None:
     ap.add_argument("--novelty-layer", type=int, default=12,
                     help="--reward episodic|rnd: the frame representation is this layer's state averaged over the "
                          "frame's image tokens (detached)")
+    ap.add_argument("--energy-reward", choices=("share", "setpoint"), default="share",
+                    help="--reward energy: share = the share of neurons energy forced or shut off (older); "
+                         "setpoint = energy neurons' mean distance from their setpoint, over every layer's "
+                         "MLP and attention sites weighted by --setpoint-weights (the reward is its reduction)")
+    ap.add_argument("--setpoint-weights", choices=("middle", "depth", "uniform"), default="middle",
+                    help="--energy-reward setpoint: layer weights (middle = the abstract middle layers most)")
     ap.add_argument("--reward-layers", type=int, default=12,
                     help="--reward energy: the first N layers' MLP and attention sites are the input side")
     ap.add_argument("--probes", type=int, default=4, help="probe actions per empowerment estimate")
@@ -396,9 +402,14 @@ def main() -> None:
     energy = make_energy(model, mlp_means, attn_means, io_means=io_means if a.energy_io else None,
                          n_choice=len(cols), col=a.energy_col)
     energy.reactivity = a.energy_reactivity
+    site_w = None  # per-site weights for the setpoint-distance reward
     if "energy" in drives_set:  # sites: MLP outputs per layer, then attention outputs per layer, then the input sites
         nl = len(mlp_means)
-        if a.reward_sites == "input":
+        if a.energy_reward == "setpoint":
+            energy.trace_mode = "setpoint"
+            site_w = setpoint_site_weights(nl, a.setpoint_weights)
+            energy.trace_sites = set(site_w)
+        elif a.reward_sites == "input":
             assert a.energy_io, "--reward-sites input needs --energy-io (energy on the input neurons)"
             energy.trace_sites = {2 * nl, 2 * nl + 1}
         else:
@@ -563,7 +574,8 @@ def main() -> None:
         drives = None
         loss_nov = None
         if "energy" in drives_set and energy.trace:
-            drives = energy_drive(energy.trace, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]))
+            drives = energy_drive(energy.trace, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]),
+                                  site_w)
             energy.trace = {}
         per_drive: dict[str, dict[int, float]] = {}
         rewards = {}

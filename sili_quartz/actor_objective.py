@@ -534,13 +534,32 @@ class OutputTether(nn.Module):
         return {"tether_out_loss": loss, "tether_out_mse": float(loss)}
 
 
-def energy_drive(trace: dict, runs: list[tuple[int, int]]) -> list[float]:
-    """Homeostatic drive per frame: the share of the traced neurons (ScanEnergy.trace,
-    site -> (T,)) that energy had to force or shut off, averaged over the frame's
-    image tokens and the sites. High when under-driven (a static screen: forced
-    firing) and when over-driven (chaos: shut-offs)."""
-    sites = list(trace.values())
-    return [float(sum(t[a:b].mean() for t in sites) / len(sites)) for a, b in runs]
+def energy_drive(trace: dict, runs: list[tuple[int, int]], weights: dict | None = None) -> list[float]:
+    """Homeostatic drive per frame from ScanEnergy.trace (site -> (T,)), averaged over the
+    frame's image tokens and over the sites (weighted by `weights`, site -> weight, if given).
+    With trace_mode "setpoint" the trace is each position's mean |energy - setpoint|: the
+    setpoint distance, the energy reward. With "share" (the older reward) it is the share of
+    neurons energy had to force or shut off."""
+    sites = list(trace)
+    w = {k: (weights or {}).get(k, 1.0) for k in sites}
+    total = sum(w.values()) or 1.0
+    return [float(sum(w[k] * trace[k][a:b].mean() for k in sites) / total) for a, b in runs]
+
+
+def setpoint_site_weights(n_layers: int, mode: str = "middle") -> dict[int, float]:
+    """Weights for the MLP (index l) and attention (index n_layers + l) energy sites of layer l.
+    middle: a sine bump peaking at the middle layers (the most abstract, away from the input and
+    the output); depth: rising with depth; uniform: equal."""
+    import math as _m
+
+    def w(l: int) -> float:
+        if mode == "middle":
+            return _m.sin(_m.pi * (l + 0.5) / n_layers)
+        if mode == "depth":
+            return (l + 1) / n_layers
+        return 1.0
+
+    return {l: w(l) for l in range(n_layers)} | {n_layers + l: w(l) for l in range(n_layers)}
 
 
 class CovControl:

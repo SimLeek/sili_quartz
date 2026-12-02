@@ -136,6 +136,10 @@ class ScanEnergy:
         # setpoint (too quiet) and lowers it below (too busy). Read with aux_loss() after the forward.
         self.reactivity, self.setpoint = 0.0, 1.0
         self.aux_terms: list[Tensor] = []
+        # trace_mode "share": trace[site] = share of each position's neurons forced or shut off;
+        # "setpoint": mean over the position's neurons of |energy - setpoint| (energy after the
+        # token's activity cost), the setpoint distance used as the energy reward
+        self.trace_mode = "share"
         self.states: list[Tensor | None] = [None] * len(sites)
         self.doses: list[Tensor | None] = [None] * len(sites)
         self.fired: list[Tensor | None] = [None] * len(sites)  # running device counters
@@ -209,12 +213,16 @@ class ScanEnergy:
                 self.states[i].copy_(self.snapshots[i])
             gen = torch.Generator(device=h.device).manual_seed(self.step_seed * 1000 + i)
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32, generator=gen)
-        want_c = self.reactivity > 0 and torch.is_grad_enabled() and x.requires_grad
+        tracing = self.trace_sites is not None and i in self.trace_sites and b == 1 and not one_step
+        want_aux = self.reactivity > 0 and torch.is_grad_enabled() and x.requires_grad
+        want_c = want_aux or (tracing and self.trace_mode == "setpoint")
+        c = None
         if want_c:
             gate, const, c = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale, want_c=True)
             cost = self.doses[i][1]
-            self.aux_terms.append(self.reactivity / 2 * (c - cost * (x.float() / site.scale).abs()
-                                                         - self.setpoint).pow(2).sum())
+            if want_aux:
+                self.aux_terms.append(self.reactivity / 2 * (c - cost * (x.float() / site.scale).abs()
+                                                             - self.setpoint).pow(2).sum())
         else:
             gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
         if self.col > 1 and n % self.col == 0:
@@ -228,8 +236,13 @@ class ScanEnergy:
         # gate and the activity tell it apart from the dead zone
         hit = (const != 0) | ((gate == 0) & (x.detach().abs() / site.scale > ACTIVATION_THRESHOLD))
         self.intervened[i].add_(hit.sum())
-        if self.trace_sites is not None and i in self.trace_sites and b == 1 and not one_step:
-            self.trace[i] = hit.float().mean(-1).detach()
+        if tracing:
+            if self.trace_mode == "setpoint":
+                # energy after the token's activity cost, before the fire / shut-off reset
+                e_after = c - self.doses[i][1] * (x.detach().float() / site.scale).abs()
+                self.trace[i] = (e_after - self.setpoint).abs().mean(-1)
+            else:
+                self.trace[i] = hit.float().mean(-1).detach()
         out = out.reshape(t, b, n).transpose(0, 1)
         return out[:, 0] if one_step else out
 
