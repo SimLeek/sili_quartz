@@ -196,7 +196,7 @@ def main():
 
         policy.grammar = ActionGrammar(policy.tok, policy.vocab, policy.max_new_tokens)
     client = make_client()
-    if not client.connect(timeout_s=30):
+    if not client.connect(timeout_s=180):  # robonet can restart during startup (liveness) on a busy disk
         raise SystemExit("robonet bridge not reachable")
     threading.Thread(target=client.run, daemon=True).start()
     while client.frame is None:
