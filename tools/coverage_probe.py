@@ -14,8 +14,11 @@ for other RL such as empowerment), so "played normally" is not the score:
   each patch's token vector averaged over layers 1-4) predict the next frame's input at
   each patch. skill = 1 - (column error / copy error), pooled over the scored scenes
   (each scene contributes one event): above 0 = that much better than copy, below 0 =
-  worse. Also the per-scene mean (clipped to [-1, 1]) and the share of patches where
-  the columns beat copy.
+  worse. Also the per-scene mean (clipped to [-1, 1]), the per-scene gain over copy
+  normalized by the input power (copy error - column error, / mean square of the input;
+  averaged with each scene equal, no blow-up on still scenes), and the share of patches
+  where the columns beat copy. (A ratio to copy's error explodes only on a scene that
+  does not change, where copy's error is ~0.)
 - coverage = skill x effective_scenes (negative when the predictor is worse than copy).
 """
 
@@ -111,7 +114,7 @@ def main() -> None:
         if lab not in first_of and rows[i + 1]["n"] == rows[i]["n"] + 1:
             first_of[lab] = i
     picks = [first_of[s] for s in order if s in first_of][:a.events]
-    beats, errs = [], []
+    beats, errs, norm = [], [], []
     with torch.no_grad():
         for i in picks:
             msgs = [{"role": "system", "content": [{"type": "text", "text": system}]}]
@@ -134,6 +137,9 @@ def main() -> None:
             se, ce = (x - y).pow(2).mean(1), (c - y).pow(2).mean(1)
             beats.append(float((se < ce).float().mean()))
             errs.append((float(se.mean()), float(ce.mean())))
+            # per scene, normalized by the scene's input power instead of copy's error: never divides by a
+            # near-zero change, so it can be averaged with every scene counting equally
+            norm.append(float((ce.mean() - se.mean()) / (y.pow(2).mean() + 1e-12)))
     # pooled over the scored scenes (one event each): a near-still scene, where copy's error is
     # ~0, cannot blow the ratio up; the per-scene mean (clipped to [-1, 1]) is reported beside it
     skill = 1.0 - sum(e for e, _ in errs) / max(sum(c for _, c in errs), 1e-12) if errs else 0.0
@@ -141,6 +147,7 @@ def main() -> None:
     row.update({"scored_scenes": len(errs), "skill_vs_copy": round(skill, 4),
                 "skill_per_scene_mean": round(float(np.mean(per)), 4) if per else None,
                 "beats_copy_share": round(float(np.mean(beats)), 3) if beats else None,
+                "gain_over_copy_per_power": round(float(np.mean(norm)), 6) if norm else None,
                 "coverage": round(skill * eff, 3)})
     print(json.dumps(row), flush=True)
     with open(a.out, "a") as fh:
