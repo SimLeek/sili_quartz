@@ -638,6 +638,13 @@ on the trained checkpoint and the base (control):
 5. Perturbation decay: timescale of a one-off state nudge (a log needs ~8).
 1-3 gate the recurrence checks; 4-5 are diagnostics.
 
+## PR review notes (user 2026-12-01): energy setpoint reward + critic, cleanup
+
+Organized plan: [docs/energy-controller/review-2026-12-01.md](docs/energy-controller/review-2026-12-01.md)
+(energy setpoint distance as the RL reward, interoceptive energy tokens as the
+critic, low-lr input prediction, offline vs online naming, history folder for
+the methods that lost, sili optimizer state, robonet priorities).
+
 ## Input prediction must work (user 2026-12-01: "things are on fire")
 
 Plan, method tracker (micro-todo) and results:
