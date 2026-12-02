@@ -261,6 +261,9 @@ def main() -> None:
                          "--intero), detached from the model: advantage = r + gamma V(next) - V instead of the "
                          "per-position baseline; trained toward that TD target")
     ap.add_argument("--critic-gamma", type=float, default=0.9)
+    ap.add_argument("--critic-groups", type=int, choices=(8, 24, 48), default=8,
+                    help="--critic-kind vector: resolution of the predicted energy reading: 8 layer groups, "
+                         "24 layers, or 48 sites (each layer's MLP and attention separately)")
     ap.add_argument("--critic-kind", choices=("scalar", "vector"), default="scalar",
                     help="scalar: V(s) of the reward; vector: the head predicts the whole energy reading (the 8 "
                          "layer groups' setpoint distances) as one continuous output, TD per group toward "
@@ -354,7 +357,7 @@ def main() -> None:
     episodic = EpisodicNovelty() if "episodic" in drives_set else None
     rnd = RNDNovelty(d=model.config.text_config.hidden_size, seed=a.seed).to(a.device) if "rnd" in drives_set else None
     image_token = model.config.image_token_id
-    critic = (torch.nn.Linear(model.config.text_config.hidden_size, 8 if a.critic_kind == "vector" else 1)
+    critic = (torch.nn.Linear(model.config.text_config.hidden_size, a.critic_groups if a.critic_kind == "vector" else 1)
               .to(a.device) if a.critic else None)
     if a.critic and a.critic_kind == "vector":
         assert a.energy_reward == "setpoint", "--critic-kind vector predicts the setpoint distances"
@@ -618,11 +621,17 @@ def main() -> None:
             drives = energy_drive(energy.trace, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]),
                                   site_w)
             if critic is not None and a.critic_kind == "vector":
-                # each turn's energy reading: the 8 layer groups' setpoint distance at the user turn's end
-                per_g = n_layers // 8
-                groups_t = torch.tensor([[float(sum(energy.trace[i][t["state"]] for l in range(g * per_g, (g + 1) * per_g)
-                                                    for i in (l, n_layers + l)) / (2 * per_g)) for g in range(8)]
-                                         for t in turns], device=a.device)
+                # each turn's energy reading at the user turn's end, at --critic-groups resolution:
+                # 48 = every site (MLP l, then attention n_layers + l); else groups of layers, both sites averaged
+                if a.critic_groups == 2 * n_layers:
+                    groups_t = torch.tensor([[float(energy.trace[i][t["state"]]) for i in range(2 * n_layers)]
+                                             for t in turns], device=a.device)
+                else:
+                    per_g = n_layers // a.critic_groups
+                    groups_t = torch.tensor([[float(sum(energy.trace[i][t["state"]]
+                                                        for l in range(g * per_g, (g + 1) * per_g)
+                                                        for i in (l, n_layers + l)) / (2 * per_g))
+                                              for g in range(a.critic_groups)] for t in turns], device=a.device)
             energy.trace = {}
         per_drive: dict[str, dict[int, float]] = {}
         rewards = {}
@@ -663,7 +672,10 @@ def main() -> None:
         elif critic is not None and rewards and len(turns) == len(win) and groups_t is not None:
             # the whole future energy reading per layer group (lower = better), TD per group
             v = critic(hs[-1][0, st].detach().float())  # (turns, 8)
-            gw = torch.tensor([setpoint_site_weights(8, "middle")[g] for g in range(8)], device=a.device)
+            # middle-weighted, per group (48: each site takes its layer's weight)
+            G = a.critic_groups
+            lw = setpoint_site_weights(n_layers if G == 2 * n_layers else G, "middle")
+            gw = torch.tensor([lw[g] for g in range(G)], device=a.device)
             td = {k: groups_t[k + 1] + a.critic_gamma * v[k + 1].detach() - v[k] for k in rewards}
             loss_critic = torch.stack([x.pow(2).mean() for x in td.values()]).mean()
             # advantage: the distances came out lower than expected = good
