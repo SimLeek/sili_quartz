@@ -14,6 +14,9 @@ Columns:
                      the curio replay): 1 - column/copy over all patches, and on the 10 % most changed
   deep chg c2-4      change / power of the chunk 2-4 inputs on that replay (base ~0.33/0.41/0.43;
                      low = the deeper layers stopped carrying the frame)
+  energy first->last the ENERGY OBJECTIVE (what a critic should improve): the trainer's per-turn
+                     drive, first fifth -> last fifth of the run; "share" (old bucket reward) and
+                     "setpoint" (distance) have different units
   scroll, mouse      behaviour, last 30 min: share of actions that scroll, median |mouse| (px)
 """
 
@@ -81,6 +84,23 @@ def behaviour(run_dir: Path, minutes: float = 30) -> tuple[float | None, float |
     return round(sum(scroll) / len(scroll), 2), round(st.median(mouse), 0)
 
 
+def energy_trend(run_dir: Path) -> str | None:
+    """The energy objective over the run: the trainer's per-turn drive (share of neurons energy
+    forced or shut off, or the mean setpoint distance with --energy-reward setpoint), averaged per
+    window, first fifth -> last fifth. The two modes have different units; the mode is printed."""
+    f = run_dir / "trainer.jsonl"
+    if not f.exists():
+        return None
+    rows = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
+    d = [sum(r["drive"]) / len(r["drive"]) for r in rows if not r.get("warm") and r.get("drive")]
+    if len(d) < 10:
+        return None
+    q = len(d) // 5
+    out = (run_dir / "trainer.out").read_text(errors="replace") if (run_dir / "trainer.out").exists() else ""
+    mode = "setpoint" if "energy-reward setpoint" in out else "share"
+    return f"{mode} {st.mean(d[:q]):.3g}\u2192{st.mean(d[-q:]):.3g}"
+
+
 def fmt(v, nd=2):
     return "—" if v is None else (f"{v:.{nd}f}" if isinstance(v, float) else str(v))
 
@@ -104,8 +124,8 @@ def main() -> None:
     print("Column titles: \u25b2 means higher is better, \u25bc means lower is better, "
           "~ means an important signal that does not rank runs by itself.\n")
     print("| run | effective scenes (diversity) ~ | skill own (prediction) \u25b2 | coverage \u25b2 | "
-          "held-out all \u25b2 | held-out top \u25b2 | deep chg c2-4 \u25b2 | scroll ~ | mouse ~ |")
-    print("|---|---|---|---|---|---|---|---|---|")
+          "held-out all \u25b2 | held-out top \u25b2 | deep chg c2-4 \u25b2 | energy first\u2192last \u25bc | scroll ~ | mouse ~ |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for name in names:
         run_dir = R / name
         if not run_dir.exists():
@@ -126,7 +146,7 @@ def main() -> None:
         skill_own = c.get("skill_vs_copy")
         coverage = round(max(skill_own, 0.0) * div, 2) if skill_own is not None and div is not None else None
         print(f"| {name[2:]} | {fmt(div, 1)} | {fmt(skill_own, 3)} | {fmt(coverage, 2)} | "
-              f"{fmt(ho_all, 3)} | {fmt(ho_top, 3)} | {deep or '—'} | {fmt(sc)} | {fmt(mo, 0)} |")
+              f"{fmt(ho_all, 3)} | {fmt(ho_top, 3)} | {deep or '—'} | {energy_trend(run_dir) or '—'} | {fmt(sc)} | {fmt(mo, 0)} |")
     cache_path.write_text(json.dumps(cache, indent=1))
 
 
