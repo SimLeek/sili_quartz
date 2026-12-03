@@ -1,0 +1,11 @@
+[Unit]
+Description=GPU power limits (Tesla P40 at 200 W)
+After=nvidia-persistenced.service systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'i=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | grep "Tesla P40" | cut -d, -f1); [ -n "$i" ] && nvidia-smi -i "$i" -pl 200'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
