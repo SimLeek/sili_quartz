@@ -376,6 +376,18 @@ def last_pause_time(log_tail: str) -> float | None:
     return t
 
 
+MONITOR_STATUS = Path.home() / "robonet_logs" / "monitor" / "status.json"
+
+
+def ai_inputs_total() -> int | None:
+    """How many key / mouse events the AI has sent through robonet so far (the brain monitor's
+    counters), or None if the monitor is not running."""
+    try:
+        return int(sum(json.loads(MONITOR_STATUS.read_text()).get("ai_action_counts", {}).values()))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def log_tail(n_bytes: int = 65536) -> str:
     """The ends of the game's logs (debug.log and latest.log; the pause line can land in either)."""
     out = []
@@ -394,7 +406,7 @@ def watch(poll_s: float = 0.5, relaunch_every_s: float = 10.0, wait_s: float = 2
           hang_s: float = 180.0, hang_check_s: float = 15.0, still_s: float = 30.0) -> None:
     """Keep the game up and in front: relaunch it into the world (no reset)
     when it is not running, and run focus_guard every poll. If the screen has
-    not changed at all for hang_s:
+    not changed at all for hang_s (the AI's inputs through robonet count as change):
     - the game was paused (a "Saving and pausing game" log line around the time
       the screen froze): the agent chose the pause menu and stayed there (the
       dark room). Press Esc once and count it ("paused: pressed Esc", pause_n),
@@ -409,12 +421,18 @@ def watch(poll_s: float = 0.5, relaunch_every_s: float = 10.0, wait_s: float = 2
     last_check = last_hang_check = 0.0
     last_hash, same_since = None, time.time()
     pause_n = 0
+    last_inputs = ai_inputs_total()
     while True:
         now = time.time()
         if game_pids() and now - last_hang_check >= hang_check_s:
             last_hang_check = now
             h = screen_hash()
-            if h is None or h != last_hash:
+            # the AI's own inputs through robonet count as change: a menu it is working in (mouse moving
+            # over items that do not redraw, a cursor the screenshot does not capture) is not a hang
+            inputs = ai_inputs_total()
+            acting = inputs is not None and last_inputs is not None and inputs != last_inputs
+            last_inputs = inputs
+            if h is None or h != last_hash or acting:
                 if last_hash is not None and now - same_since >= still_s:
                     print(json.dumps({"t": now, "event": "still episode", "seconds": round(now - same_since),
                                       "ended_by": "self"}), flush=True)
