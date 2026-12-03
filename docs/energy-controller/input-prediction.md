@@ -139,6 +139,14 @@ error on) plays normally (scroll 0.01-0.11, mouse 12-48 px). The fast predictor 
 the shared adapters bends the policy's outputs; the setpoint error adds to it. Live runs use
 `--lr-tether 1e-4`; B1c is the corrected B1.
 
+**Observed live (user, 2026-12-03, ~1:30 AM AZ), R2 = B3 without the energy reading (predictor,
+setpoint-distance reward, scalar critic):** the first run that looks like someone trying to
+figure Minecraft out: mouse moves to menu buttons, and it clicked "Open Pack Folder" several
+times to see the file manager over the game (the least Minecraft-like frame reachable: high
+episodic novelty), then stopped on its own as that wore off. Earlier it pressed T (chat) and
+did not know Enter or Esc closes chat; the user pressed Esc once (one manual intervention in
+this run). B3 / B3v (with the energy reading) froze the camera and flipped menus instead.
+
 **Held-out check of A7** (same probe): chunk 1 all 1.35 (base 1.58), most-changed 3.64 vs copy 4.18 (13 % below), big jumps 0.97. The deeper inputs still lose frame-to-frame change, though much less than A6: change/power of the chunk 2-6 inputs 0.17 / 0.20 / 0.25 / 0.29 / 0.37 (base 0.33 / 0.41 / 0.43 / 0.45 / 0.44; A6 0.11 / 0.07 / 0.07 / 0.14 / 0.15). Cause: chunk 1's column averages the residual at layers 1-4, and layer 4's output is also the next chunk's input, so predicting the next frame pulls it toward a prediction (less frame-specific detail). The residual stream carries both the prediction and the feed-forward signal. Next: A8 (A7 + energy setpoint error), then prediction carried by a subset of units (`--tether-units mlp`).
 
 **Held-out check of A6** (`world_model_probe --events 160 --tokens` on the curio run's replay, never trained on): chunk 1 beats copy on the most-changed patches by 12 % (3.70 vs 4.18; base 4.28) and is below copy overall on big-jump events (0.97). But the deeper inputs stopped changing with the frame: change / power of the chunk inputs fell from 0.33 / 0.41 / 0.43 (chunks 2-4, base) to 0.11 / 0.07 / 0.07. The tether trained layers 0-11 to strip frame-dependent variation so the deeper targets became trivial (the same setup error as the vision collapse, one level down). So A6's chunk 2-3 "below copy" is mostly that shortcut; chunk 1 (frozen target) is the real predictor. Next: tether only chunk 1 (A7), or EMA targets for the deeper chunks.
