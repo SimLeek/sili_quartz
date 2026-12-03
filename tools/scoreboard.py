@@ -8,7 +8,8 @@ Columns:
                      probe has not run yet)
   skill own          PREDICTION on the run's own scenes: 1 - column error / copy error,
                      pooled over one event per scene (coverage_probe); > 0 = better than copy
-  coverage           DIVERSITY x PREDICTION (coverage_probe)
+  coverage           max(PREDICTION, 0) x DIVERSITY: scenes count only where the predictor beats
+                     copy (otherwise more scenes would make a bad predictor score worse)
   held-out all/top   GENERALIZATION: skill on another run's play (world_model_probe --tokens on
                      the curio replay): 1 - column/copy over all patches, and on the 10 % most changed
   deep chg c2-4      change / power of the chunk 2-4 inputs on that replay (base ~0.33/0.41/0.43;
@@ -120,7 +121,11 @@ def main() -> None:
             if "raw_copy" in p:
                 deep = "/".join(f"{c_ / w:.2f}" for c_, w in zip(p["raw_copy"][1:4], p["raw_power"][1:4]))
         sc, mo = behaviour(run_dir)
-        print(f"| {name[2:]} | {fmt(div, 1)} | {fmt(c.get('skill_vs_copy'), 3)} | {fmt(c.get('coverage'), 2)} | "
+        # coverage counts scenes only where the predictor beats copy: a worse-than-copy predictor scores 0,
+        # not "more negative the more scenes it saw"; its skill shows in the skill column
+        skill_own = c.get("skill_vs_copy")
+        coverage = round(max(skill_own, 0.0) * div, 2) if skill_own is not None and div is not None else None
+        print(f"| {name[2:]} | {fmt(div, 1)} | {fmt(skill_own, 3)} | {fmt(coverage, 2)} | "
               f"{fmt(ho_all, 3)} | {fmt(ho_top, 3)} | {deep or '—'} | {fmt(sc)} | {fmt(mo, 0)} |")
     cache_path.write_text(json.dumps(cache, indent=1))
 

@@ -19,7 +19,8 @@ for other RL such as empowerment), so "played normally" is not the score:
   averaged with each scene equal, no blow-up on still scenes), and the share of patches
   where the columns beat copy. (A ratio to copy's error explodes only on a scene that
   does not change, where copy's error is ~0.)
-- coverage = skill x effective_scenes (negative when the predictor is worse than copy).
+- coverage = max(skill, 0) x effective_scenes: scenes count only where the predictor beats
+  copy (a worse-than-copy predictor scores 0; its skill is reported separately).
 """
 
 from __future__ import annotations
@@ -148,7 +149,7 @@ def main() -> None:
                 "skill_per_scene_mean": round(float(np.mean(per)), 4) if per else None,
                 "beats_copy_share": round(float(np.mean(beats)), 3) if beats else None,
                 "gain_over_copy_per_power": round(float(np.mean(norm)), 6) if norm else None,
-                "coverage": round(skill * eff, 3)})
+                "coverage": round(max(skill, 0.0) * eff, 3)})
     print(json.dumps(row), flush=True)
     with open(a.out, "a") as fh:
         fh.write(json.dumps(row) + "\n")
