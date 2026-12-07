@@ -133,6 +133,8 @@ PROBES = [
     Probe("thought_influence", True, 600,
           lambda r: None if "--think-tokens" in flags(r) else "no thoughts in this run",
           lambda r, ck, out, a: None),  # the probe reads the base model only so far: N/A until it takes a checkpoint
+    Probe("menu_share", False, 60, lambda r: None if (r / "replay").is_dir() else "no replay",
+          lambda r, ck, out, a: _py("tools/probes/menu_share.py", f"--run {r} --every 2 --out {out}")),
     Probe("scorecard", False, 20, lambda r: None if (r / "actor.jsonl").exists() else "no actor log",
           lambda r, ck, out, a: _py("tools/run_scorecard.py", f"--ref {a.runs_dir / 't_Root_g'} --minutes 10 --out {out} {r}")),
 ]
@@ -178,6 +180,9 @@ COLUMNS = [
     ("state-frame corr", "~", lambda res: (res.get("recurrence") or {}).get("state_frame_corr")),
     ("distinct actions", "~", lambda res: (res.get("repertoire") or {}).get("distinct_actions")),
     ("energy last", "▼", lambda res: res.get("_energy_last")),
+    ("menu share", "~", lambda res: (res.get("menu_share") or {}).get("menu_share")),
+    ("menu first→last", "~", lambda res: (lambda m: None if not m else
+                                           f"{m['menu_share_first']:.2f}→{m['menu_share_last']:.2f}")(res.get("menu_share"))),
     ("scroll", "~", lambda res: res.get("_scroll")),
     ("mouse", "~", lambda res: res.get("_mouse")),
 ]
