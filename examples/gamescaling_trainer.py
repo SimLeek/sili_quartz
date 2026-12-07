@@ -230,6 +230,11 @@ def main() -> None:
                          "--intero), detached from the model: advantage = r + gamma V(next) - V instead of the "
                          "per-position baseline; trained toward that TD target")
     ap.add_argument("--critic-gamma", type=float, default=0.9)
+    ap.add_argument("--critic-reads", choices=("context", "energy"), default="context",
+                    help="context: the critic reads only the hidden state (the energy reading reaches it only "
+                         "if the actor puts it in context, --intero); energy: the head also gets the 8 layer "
+                         "groups' setpoint distances as input features, so the critic sees the energy reading "
+                         "while the policy does not (run the actor without --intero; needs --energy-reward setpoint)")
     ap.add_argument("--critic-groups", type=int, choices=(8, 24, 48), default=8,
                     help="--critic-kind vector: resolution of the predicted energy reading: 8 layer groups, "
                          "24 layers, or 48 sites (each layer's MLP and attention separately)")
@@ -312,8 +317,11 @@ def main() -> None:
     episodic = EpisodicNovelty() if "episodic" in drives_set else None
     rnd = RNDNovelty(d=model.config.text_config.hidden_size, seed=a.seed).to(a.device) if "rnd" in drives_set else None
     image_token = model.config.image_token_id
-    critic = (torch.nn.Linear(model.config.text_config.hidden_size, a.critic_groups if a.critic_kind == "vector" else 1)
+    critic_in = model.config.text_config.hidden_size + (8 if a.critic_reads == "energy" else 0)
+    critic = (torch.nn.Linear(critic_in, a.critic_groups if a.critic_kind == "vector" else 1)
               .to(a.device) if a.critic else None)
+    if a.critic and a.critic_reads == "energy":
+        assert a.energy_reward == "setpoint", "--critic-reads energy reads the setpoint distances"
     if a.critic and a.critic_kind == "vector":
         assert a.energy_reward == "setpoint", "--critic-kind vector predicts the setpoint distances"
     opt = torch.optim.AdamW([
@@ -530,9 +538,19 @@ def main() -> None:
         drives = None
         loss_nov = None
         groups_t = None  # per-turn energy reading (8 layer groups) for the vector critic
+        read_t = None  # per-turn 8-group energy reading as the critic's input (--critic-reads energy)
         if "energy" in drives_set and energy.trace:
             drives = energy_drive(energy.trace, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]),
                                   site_w)
+            def group_reading(G: int) -> torch.Tensor:
+                per_g = n_layers // G
+                return torch.tensor([[float(sum(energy.trace[i][t["state"]]
+                                                for l in range(g * per_g, (g + 1) * per_g)
+                                                for i in (l, n_layers + l)) / (2 * per_g))
+                                      for g in range(G)] for t in turns], device=a.device)
+
+            if critic is not None and a.critic_reads == "energy":
+                read_t = group_reading(8)
             if critic is not None and a.critic_kind == "vector":
                 # each turn's energy reading at the user turn's end, at --critic-groups resolution:
                 # 48 = every site (MLP l, then attention n_layers + l); else groups of layers, both sites averaged
@@ -540,11 +558,7 @@ def main() -> None:
                     groups_t = torch.tensor([[float(energy.trace[i][t["state"]]) for i in range(2 * n_layers)]
                                              for t in turns], device=a.device)
                 else:
-                    per_g = n_layers // a.critic_groups
-                    groups_t = torch.tensor([[float(sum(energy.trace[i][t["state"]]
-                                                        for l in range(g * per_g, (g + 1) * per_g)
-                                                        for i in (l, n_layers + l)) / (2 * per_g))
-                                              for g in range(a.critic_groups)] for t in turns], device=a.device)
+                    groups_t = group_reading(a.critic_groups)
             energy.trace = {}
         per_drive: dict[str, dict[int, float]] = {}
         rewards = {}
@@ -574,15 +588,22 @@ def main() -> None:
         if per_drive:
             rewards = mix(per_drive) if all(per_drive.values()) else {}
         loss_critic = None
-        if critic is not None and rewards and len(turns) == len(win) and a.critic_kind == "scalar":
+        # the critic's input: the state at the user turn's end (detached), plus the energy reading with
+        # --critic-reads energy
+        c_in = None
+        if critic is not None:
+            c_in = hs[-1][0, st].detach().float()
+            if a.critic_reads == "energy":
+                c_in = torch.cat([c_in, read_t], -1) if read_t is not None else None
+        if critic is not None and c_in is not None and rewards and len(turns) == len(win) and a.critic_kind == "scalar":
             # value of each turn's state (the user turn's end, after the frame and energy reading)
-            v = critic(hs[-1][0, st].detach().float()).squeeze(-1)
+            v = critic(c_in).squeeze(-1)
             td = {k: rewards[k] + a.critic_gamma * float(v[k + 1].detach()) - v[k] for k in rewards}
             loss_critic = torch.stack([x.pow(2) for x in td.values()]).mean()
             rewards = {k: float(x.detach()) for k, x in td.items()}  # the TD error is the advantage
-        elif critic is not None and rewards and len(turns) == len(win) and groups_t is not None:
+        elif critic is not None and c_in is not None and rewards and len(turns) == len(win) and groups_t is not None:
             # the whole future energy reading per layer group (lower = better), TD per group
-            v = critic(hs[-1][0, st].detach().float())  # (turns, 8)
+            v = critic(c_in)  # (turns, G)
             # middle-weighted, per group (48: each site takes its layer's weight)
             G = a.critic_groups
             lw = setpoint_site_weights(n_layers if G == 2 * n_layers else G, "middle")

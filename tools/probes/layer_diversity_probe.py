@@ -15,7 +15,10 @@ Per sampled pair of consecutive frames (t, t+1), each frame read alone after the
   and pairs (0 = the block ignores the frame change);
 - diversity[l]: block l's patch-mean output over all sampled frames; the effective number of
   directions they span, exp(entropy of the covariance's normalized eigenvalues) (1 = every frame
-  the same direction; up to the number of frames). No clustering radius to tune.
+  the same direction; up to the number of frames); participation[l] is the order-2 version,
+  tr(C)^2 / tr(C^2). No clustering radius to tune. Both depend only on the spectrum's shape, so
+  spreading the same content over more neurons (duplicated units) does not raise them; only
+  new content does.
 
 Separating "the data changed" from "the encoder changed" (TODO_intrinsic_rl.md): run the
 visited frames of two runs through the same encoder (--checkpoint base, --frames-from each run),
@@ -56,6 +59,14 @@ def parse_layers(spec: str | None, n: int) -> list[int]:
     return [i for i in out if 0 <= i < n]
 
 
+def participation_ratio(x: np.ndarray) -> float:
+    """tr(C)^2 / tr(C^2) of the rows' covariance: the order-2 effective number of directions.
+    Duplicating neurons (the same content on more units) leaves it unchanged."""
+    x = x - x.mean(0, keepdims=True)
+    g = x @ x.T  # same non-zero spectrum as the covariance
+    return float(np.trace(g) ** 2 / max(float((g * g).sum()), 1e-30))
+
+
 def effective_directions(x: np.ndarray) -> float:
     """exp(entropy) of the normalized eigenvalues of the rows' covariance (rows = frames)."""
     x = x - x.mean(0, keepdims=True)
@@ -93,7 +104,8 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
     n = len(pairs)
     pooled = np.stack(pooled)  # (frames, layers, d)
     return {"change": [round(v / n, 4) for v in change],
-            "diversity": [round(effective_directions(pooled[:, l]), 2) for l in range(pooled.shape[1])]}
+            "diversity": [round(effective_directions(pooled[:, l]), 2) for l in range(pooled.shape[1])],
+            "participation": [round(participation_ratio(pooled[:, l]), 2) for l in range(pooled.shape[1])]}
 
 
 def sample_pairs(run: Path, n: int) -> list[tuple[Path, Path]]:

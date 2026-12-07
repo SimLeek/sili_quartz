@@ -62,9 +62,14 @@ noted, so read the size of each gap against the noise floor once it is measured.
   seen through encoder f at a chosen layer. H1 is a change in the data:
   D(f_base, X_critic) > D(f_base, X_nocritic) at the deep layers, measured through the
   untouched model. H2 is a change in the encoder: D(f_trained, X) > D(f_base, X) on the
-  same frames X, with the pixel diversity of X unchanged. To do: write this out in
-  Bend (bend_proofs/) as far as it goes, and measure both with the per-layer diversity
-  probe (MERGE_PLAN.md, evaluation). Pixel scenes may simply not be a good enough
+  same frames X, with the pixel diversity of X unchanged. Redundancy (the same content
+  on more neurons) only scales the covariance spectrum: with C -> [[C, C], [C, C]],
+  tr(C) doubles and tr(C^2) quadruples, so tr(C)^2 / tr(C^2) (and the eigen-entropy) is
+  unchanged. So the per-layer diversity probe (`tools/probes/layer_diversity_probe.py`)
+  cannot rise from H2, only from new content: a rise in D(f_base, X_critic) is H1; a rise
+  in neuron usage with flat D(f_trained, X) is H2. Checked in Bend:
+  [bend_proofs/critic_diversity/](bend_proofs/critic_diversity/README.md). To do: run the
+  probe both ways on B3/R1. Pixel scenes may simply not be a good enough
   diversity metric.
 - **Bucket reward as an effective V curve.** Per neuron, the bucket pays when the
   distance d from the setpoint passes the threshold theta (+-2). Over a layer's neurons,
@@ -121,7 +126,8 @@ Tracker (methods, status, results):
 ## Energy
 
 - [ ] Energy reading to the critic only (not to the policy's context): R2 (no reading)
-      beat B3 on most columns. Arm after the noise floor.
+      beat B3 on most columns. Built: `--critic-reads energy` (the head gets the 8 groups'
+      setpoint distances as input; actor without `--intero`); arm R2e queued after W1.
 - [ ] `--setpoint-weights depth` vs middle (menu churn hits input-side layers), again
       once action-aware prediction lands.
 - [ ] Reward shape and weight (above: bucket as an effective V), energy reward weight

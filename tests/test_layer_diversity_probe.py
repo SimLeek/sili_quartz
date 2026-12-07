@@ -27,3 +27,12 @@ def test_parse_layers_is_one_based_and_defaults_to_the_middle_third():
     assert m.parse_layers("9-16", 24) == list(range(8, 16))
     assert m.parse_layers("12", 24) == [11]
     assert m.parse_layers("1,24,30", 24) == [0, 23]
+
+
+def test_redundant_neurons_do_not_raise_diversity():
+    m = _probe()
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=(60, 8))
+    dup = np.concatenate([x, x], 1)  # the same content on twice the neurons
+    assert abs(m.participation_ratio(dup) - m.participation_ratio(x)) < 1e-9
+    assert abs(m.effective_directions(dup) - m.effective_directions(x)) < 1e-9
