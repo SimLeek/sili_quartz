@@ -287,3 +287,23 @@ def test_intero_text_and_mark():
     t = intero_text([0.4213, 0.3, 1.0])
     assert t == "energy 0.42 0.30 1.00 (best 0.00, worst 3.00)"
     assert INTERO_MARK not in t
+
+
+def test_auto_max_len_fits_free_memory_minus_reserve(monkeypatch):
+    import types
+
+    import torch
+
+    from sili_quartz.streaming.gamescaling import auto_max_len
+
+    cfg = types.SimpleNamespace(layer_types=["linear_attention"] * 18 + ["full_attention"] * 6,
+                                num_key_value_heads=2, head_dim=256, max_position_embeddings=262144)
+    model = types.SimpleNamespace(config=types.SimpleNamespace(get_text_config=lambda: cfg),
+                                  dtype=torch.float16, device="cuda:0")
+    per_token = 6 * 2 * 2 * 256 * 2  # 12 KiB: 6 attention layers, K and V, fp16
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (int(2.3 * 2**30), 6 * 2**30))
+    n = auto_max_len(model, reserve_gib=1.5, copies=3)
+    assert n % 1024 == 0 and n * 3 * per_token <= 0.8 * 2**30 < (n + 1024) * 3 * per_token
+    assert auto_max_len(model, reserve_gib=1.5, copies=3, cap=8192) == 8192
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (2**30, 6 * 2**30))  # less than the reserve
+    assert auto_max_len(model, reserve_gib=1.5) == 2048

@@ -66,3 +66,25 @@ def test_stop_kills_gpu_guard_style_workloads_and_holds_the_job(tmp_path):
         alive = False
     assert not alive
     assert json.loads(path.read_text())["jobs"][0]["status"] == "hold"
+
+
+def test_requeue_exit_pauses_the_batch_and_the_job_runs_again_after(tmp_path):
+    path = tmp_path / "queue.json"
+    pause = tmp_path / "queue.pause"
+    out = tmp_path / "out.txt"
+    # first attempt: the prerequisite is missing, so the job pauses the queue and asks to be requeued
+    q(path, "add", "--id", "session", "--order", "10", "--gpus", "P40",
+      "--cmd", f"if [ -e {tmp_path}/ready ]; then echo ran >> {out}; else echo no game > {pause}; exit 75; fi")
+    q(path, "add", "--id", "next", "--order", "20", "--gpus", "P40", "--cmd", f"echo next >> {out}")
+    runner = threading.Thread(target=q, args=(path, "run", "--poll", "0.2", "--once"))
+    runner.start()
+    time.sleep(1.5)
+    jobs = {j["id"]: j for j in json.loads(path.read_text())["jobs"]}
+    assert jobs["session"]["status"] == "pending" and jobs["session"]["requeued"] == 1
+    assert jobs["next"]["status"] == "pending" and not out.exists()  # nothing starts while paused
+    (tmp_path / "ready").write_text("")
+    pause.unlink()
+    runner.join(timeout=30)
+    jobs = {j["id"]: j for j in json.loads(path.read_text())["jobs"]}
+    assert jobs["session"]["status"] == "done" and jobs["next"]["status"] == "done"
+    assert out.read_text().split() == ["ran", "next"]

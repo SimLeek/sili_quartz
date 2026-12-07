@@ -6,6 +6,7 @@ Copies of the scripts that run the track A lineage on the sandbox (they live in
 
 | script | does |
 |---|---|
+| `train_session3.sh COMMIT ARM DOSE TAG [SECS] [TRAINER_EXTRA] [ACTOR_EXTRA]` | one training session (world reset, actor on the 2060, trainer on the P40); if the game did not start it stops, pauses the queue (`~/runs/queue.pause`, reason shown on the screen) and exits 75 so the job is requeued |
 | `eval_node.sh TAG` | scorecard against Root_g (10-minute windows), repertoire and recurrence probes on the node's last checkpoint |
 | `decide_node.py CHILD PARENT` | advance or reject a child against its parent |
 | `select_sibling.py TAG...` | winner and runner-up among siblings (health gate, then input coherence); reruns `TAG_s1` are averaged with `TAG` |

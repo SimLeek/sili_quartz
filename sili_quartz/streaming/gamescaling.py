@@ -565,6 +565,24 @@ class GameScalingPolicy:
         return action, completion
 
 
+def auto_max_len(model, reserve_gib: float = 1.5, copies: int = 3, cap: int | None = None) -> int:
+    """KV length that fits the model's GPU now: (free memory - reserve) / (copies x KV bytes per token).
+
+    Call after the model is loaded. The KV of the full-attention layers is held about `copies`
+    times (the HF cache, the decoder's buffers, the trim's temporary copy); the reserve covers what
+    grows later on the same GPU (the game's memory, CUDA graphs, prefill activations). Rounded down
+    to 1024; capped at the model's max positions (or `cap`)."""
+    import torch
+
+    cfg = model.config.get_text_config()
+    n_attn = sum(1 for t in cfg.layer_types if t != "linear_attention")
+    per_token = n_attn * 2 * cfg.num_key_value_heads * cfg.head_dim * torch.finfo(model.dtype).bits // 8
+    free, _ = torch.cuda.mem_get_info(model.device)
+    n = int((free - reserve_gib * 2**30) // (copies * per_token)) // 1024 * 1024
+    top = min(cap or cfg.max_position_embeddings, cfg.max_position_embeddings)
+    return max(2048, min(n, top))
+
+
 class StreamingPolicy(GameScalingPolicy):
     """Constant cost per decision, for unbounded play: only the new frame turn
     is run through the model, and decoding is the CUDA-graph decoder.

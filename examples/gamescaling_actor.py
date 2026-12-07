@@ -78,7 +78,8 @@ def save_stream(snap: dict, path: Path, old: Path) -> None:
 
 def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, temperature: float,
                 fast: bool = True, init: Path | None = None, think_tokens: int = 0,
-                kv_turns: int | None = None, intero: bool = False):
+                kv_turns: int | None = None, intero: bool = False, max_len: str = "8192",
+                reserve_gib: float = 1.5):
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     processor = AutoProcessor.from_pretrained(model_dir)
@@ -89,8 +90,17 @@ def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, t
         print(f"init: {load_checkpoint(model, init)} tensors from {init}", flush=True)
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
     if fast:
+        # the decoder's KV buffer (and so the default attention window): a fixed size, or "auto" =
+        # what fits this GPU now, minus a reserve (the game shares the 2060)
+        if max_len == "auto":
+            from sili_quartz.streaming.gamescaling import auto_max_len
+
+            n = auto_max_len(model, reserve_gib=reserve_gib)
+        else:
+            n = int(max_len)
+        print(f"max_len: {n} ({max_len})", flush=True)
         return StreamingPolicy(model, processor, system, history_len=history, temperature=temperature,
-                               think_tokens=think_tokens, kv_turns=kv_turns, intero=intero)
+                               think_tokens=think_tokens, kv_turns=kv_turns, intero=intero, max_len=n)
     assert not think_tokens and not kv_turns and not intero, "--think-tokens / --intero need the streaming policy"
     return GameScalingPolicy(model, processor, system, history_len=history, temperature=temperature)
 
@@ -141,6 +151,11 @@ def main():
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
     ap.add_argument("--history", type=int, default=5)
     ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--max-len", default="8192",
+                    help="the decoder's KV buffer in tokens, or auto: what fits the GPU after loading, minus "
+                         "--reserve-gib; the attention window fills it unless --kv-turns is given")
+    ap.add_argument("--reserve-gib", type=float, default=1.5,
+                    help="--max-len auto: GPU memory left free (the game's growth, CUDA graphs, prefill)")
     ap.add_argument("--kv-turns", type=int, default=None,
                     help="the 6 full-attention layers keep the system prompt plus about this many recent turns "
                          "of KV (default --history, 5); longer = more carried context, more attention cost per "
@@ -197,7 +212,8 @@ def main():
     else:
         policy = load_policy(a.model, a.device, getattr(torch, a.dtype), a.history, a.temperature,
                              fast=not a.slow, init=a.init,
-                             think_tokens=a.think_tokens, kv_turns=a.kv_turns, intero=a.intero)
+                             think_tokens=a.think_tokens, kv_turns=a.kv_turns, intero=a.intero,
+                             max_len=a.max_len, reserve_gib=a.reserve_gib)
     if a.grammar and not a.random_from:
         from sili_quartz.streaming.gamescaling import ActionGrammar
 

@@ -1,0 +1,42 @@
+#!/bin/bash
+# One training session: world reset, actor (2060) with replay/sync/energy, trainer (P40) for ARM.
+# usage: train_session3.sh COMMIT ARM DOSE TAG [SECS] [TRAINER_EXTRA] [ACTOR_EXTRA]
+C=$1; ARM=$2; DOSE=$3; TAG=$4; SECS=${5:-7200}; TX=${6:-}; AX=${7:-}
+NAME=t_${TAG}; R=~/runs/$NAME
+mkdir -p $R
+bash ~/runs/sandbox_mode.sh session >> $R/sandbox_mode.log 2>&1
+RUN=$NAME EXTRA="--replay-dir $R/replay --sync-dir $R/sync --energy --dose-file $R/dose.json $AX" bash ~/runs/a0_launch.sh $C $SECS
+until [ -s $R/actor.jsonl ] || ! kill -0 $(cat $R/guard.pid) 2>/dev/null; do sleep 5; done
+# the game must be up: if the launch failed, nothing here can train (the agent would play the desktop).
+# A prerequisite of the whole batch is missing: stop this session, pause the queue (the runner starts
+# nothing until ~/runs/queue.pause is removed), show why on the screen, and exit 75 so the queue
+# puts this job back to pending (tools/run_queue.py REQUEUE).
+if ! python3 -c "import json,sys; s=json.load(open('$R/reset.json')); sys.exit(0 if s.get('running') and s.get('in_world') else 1)" 2>/dev/null; then
+  pkill -f "[g]amescaling_actor.py .*$R/" 2>/dev/null; kill $(cat $R/guard.pid) 2>/dev/null
+  kill $(cat ~/robonet_logs/mc_watch.pid) $(cat $R/stats.pid) $(cat $R/screen.pid) 2>/dev/null
+  MSG="$(date '+%Y-%m-%d %H:%M %Z') $NAME: the game did not start ($R/reset.json: $(cat $R/reset.json 2>/dev/null | cut -c1-200)). The queue is paused. Fix the game, then: rm ~/runs/queue.pause"
+  echo "$MSG" > ~/runs/queue.pause
+  echo "PAUSED: $MSG"
+  export DISPLAY=:0 XAUTHORITY=/run/user/1000/lyxauth
+  notify-send -u critical "Training queue paused" "$MSG" 2>/dev/null
+  PMSG="$MSG" setsid xterm -geometry 110x12 -fa Monospace -fs 14 -bg '#5a1d1d' -fg white -T "Training queue paused" \
+    -e bash -c 'echo; echo "  TRAINING QUEUE PAUSED"; echo; echo "$PMSG" | fold -s -w 100 | sed "s/^/  /"; echo; read -p "  Enter closes this window (the queue stays paused until the file is removed) "' \
+    < /dev/null > /dev/null 2>&1 &
+  exit 75
+fi
+cd ~/sili_quartz_$C && . ~/venv_quartz/bin/activate
+export PYTHONPATH=$PWD PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
+setsid nohup bash tools/gpu_guard.sh --gpu P40 --max-temp 80 --log $R/trainer_temp.csv -- \
+  python examples/gamescaling_trainer.py --run $R --arm "$ARM" --dose "$DOSE" --seconds $SECS $TX \
+  > $R/trainer.out 2>&1 < /dev/null &
+echo $! > $R/trainer_guard.pid
+P=$(cat $R/guard.pid); while kill -0 $P 2>/dev/null; do sleep 30; done
+kill $(cat $R/trainer_guard.pid) 2>/dev/null; sleep 10; pkill -f "^python examples/gamescaling_trainer.py --run $R " 2>/dev/null
+kill $(cat $R/stats.pid) $(cat $R/screen.pid) 2>/dev/null
+cp ~/.local/share/PrismLauncher/instances/1.20.1/minecraft/saves/"World 1"/stats/*.json $R/final_stats.json
+cp ~/robonet_logs/mc_watch.log $R/mc_watch.log 2>/dev/null; cp ~/.local/share/PrismLauncher/instances/1.20.1/minecraft/logs/latest.log $R/game_latest.log 2>/dev/null
+rm -rf $R/sync
+# the game only runs during sessions: stop the watcher and close it (probes and evals do not need it)
+kill $(cat ~/robonet_logs/mc_watch.pid) 2>/dev/null; sleep 1
+~/claude_code/robot_network/venv/bin/python ~/robonet_logs/minecraft.py stop >/dev/null 2>&1
+echo SESSION_DONE $NAME

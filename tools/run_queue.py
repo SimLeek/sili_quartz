@@ -15,6 +15,11 @@ whose GPUs are all free and whose `after` jobs are done, records pid / start / e
 and keeps waiting for new jobs until the stop file exists (it then exits once the running jobs
 finish; --once exits when nothing is running or pending). Status: pending, running, done, failed, hold (skipped until set back
 to pending). Reads and writes take a lock and replace the file atomically.
+
+Pause: while the pause file (queue.pause, beside the queue) exists, the runner starts nothing but
+keeps running, and resumes when the file is removed. A job that finds a prerequisite of the whole
+batch missing (e.g. the game did not start) writes the reason into the pause file and exits with
+code 75 (REQUEUE): it goes back to pending instead of failed, and runs again after the pause.
 """
 
 from __future__ import annotations
@@ -76,14 +81,22 @@ def alive(pid: int) -> bool:
         return False
 
 
+REQUEUE = 75  # exit code: a batch-wide prerequisite is missing; back to pending (the job paused the queue)
+
+
 def refresh(q: dict) -> None:
-    """Mark running jobs whose process ended as done / failed (exit code from the rc file)."""
+    """Mark running jobs whose process ended as done / failed (exit code from the rc file); exit code
+    REQUEUE puts the job back to pending."""
     for j in q["jobs"]:
         if j.get("status") == "running" and "pid" in j and not alive(j["pid"]):
             rc_file = Path(j["rc_file"])
             rc = int(rc_file.read_text().strip()) if rc_file.exists() and rc_file.read_text().strip() else None
             j["rc"], j["ended"] = rc, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             j["status"] = "done" if rc == 0 else "failed"
+            if rc == REQUEUE:
+                j["status"] = "pending"
+                j["requeued"] = j.get("requeued", 0) + 1
+                j.pop("pid", None)
 
 
 def descendants(pid: int) -> list[int]:
@@ -144,12 +157,20 @@ def launch(j: dict, logdir: Path) -> None:
 
 def run(path: Path, poll: float, stop: Path, once: bool = False) -> None:
     logdir = path.parent / "queue_logs"
+    pause = path.with_suffix(".pause")
+    was_paused = False
     while True:
+        paused = pause.exists()
+        if paused != was_paused:
+            reason = pause.read_text(errors="replace").strip()[:300] if paused else ""
+            print(json.dumps({"t": time.strftime("%H:%M:%S"), "event": "paused" if paused else "resumed",
+                              **({"reason": reason} if paused else {})}), flush=True)
+            was_paused = paused
         with locked(path):
             q = load(path)
             refresh(q)
             started = []
-            if not stop.exists():
+            if not stop.exists() and not paused:
                 for j in next_jobs(q):
                     launch(j, logdir)
                     started.append(j["id"])

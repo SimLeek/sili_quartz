@@ -55,8 +55,9 @@ Feature: Code changes                                                       # co
     And the tests pass, and training results are within the noise floor of B1c or better
   Scenario: The attention window fills the GPU by default                    # doing: built, tests pass; training check W1 queued
     When window_tokens() falls back to decoder.max_len - sink
-    Then kv_window / kv_turns still override it, and max_len is sized from the P40's memory,
-         minus room for backprop
+    Then kv_window / kv_turns still override it, and max_len is sized from the actor's GPU
+         (the 2060, beside the game): --max-len auto = free memory minus a reserve (W2 checks speed
+         and memory against W1's fixed 8192)
     And the tests pass, and training results are within the noise floor of B1c or better
   Scenario: Docstrings say what the code is                                  # done
     Then PipelinedExecutor's docstring notes it is the stand-in for something like SuperMimic (also a TODO item)
