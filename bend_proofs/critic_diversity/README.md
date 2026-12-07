@@ -33,3 +33,5 @@ fails).**
    diversity on the same frames, base against trained checkpoint.
 4. Pixel scenes alone cannot settle it (laws 4-7). That is why the report has the layer column
    next to effective scenes.
+
+Not run: `--verdict` (the Lean-kernel recheck). It needs the Lean v4.34.0 toolchain.

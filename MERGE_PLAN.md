@@ -83,6 +83,17 @@ Feature: Evaluation: one report                                             # co
   Scenario: eval_node runs the suite                                         # doing: wired; checked with the first real report
     Then tools/lineage/eval_node.sh calls tools/report.py's probe suite, with the
          prediction / empowerment / curiosity probes for this work plus general-capability probes
+
+Feature: Energy's KL prior and neuron separation                            # user, 2026-12-06
+  Scenario: Check the KL claims with Bend                                    # done (bend_proofs/kl_duplicates)
+    Given energy-based exploration won the curiosity tournament
+    And energy's KL is meant to make neurons represent their own concepts (VAE-like)
+    When population KL (ours) and per-unit rate KL are compared in Bend on duplicate neurons
+    Then the laws show which duplicates each one penalizes and which neither can see
+  Scenario: Turning it on goes into the intrinsic-RL todo, from those results  # done (TODO_intrinsic_rl.md)
+    Then TODO_intrinsic_rl.md has: a differentiable KL in the scan energy (soft count), both
+         kinds as arms (population, per-unit, both), the stochastic "duplicates die out"
+         simulation, and the neuron-redundancy probe column
 ```
 
 ## After the merge (in TODO_intrinsic_rl.md)

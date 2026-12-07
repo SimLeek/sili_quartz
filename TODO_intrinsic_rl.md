@@ -97,6 +97,22 @@ noted, so read the size of each gap against the noise floor once it is measured.
   (`--world-template`), and scene -> action tests (show a scene, ask which actions to
   take, score them). Energy now helps generalize input prediction; the aim is that this
   also generalizes output competence, which scene compression does not measure.
+- **Energy's KL prior: turn it on, and fix it (Bend: [bend_proofs/kl_duplicates/](bend_proofs/kl_duplicates/README.md)).**
+  Population KL (ours) penalizes duplicate neurons whose co-firing makes the per-token count
+  swing, and is blind to duplicates with balanced rates once the count is steady; per-unit
+  rate KL penalizes duplicates of frequent features and is blind to balanced ones. Neither
+  dominates, and neither can see duplicates that fire exactly like two co-occurring features (only
+  the task gradient can). To do, in order:
+  - [ ] Differentiable KL in the scan energy: a soft count (sigmoid of |h| around the
+        activation threshold) so the KL has a gradient; population and per-unit forms.
+  - [ ] Simulation of the stochastic claim (Bee CPU): a small sparse autoencoder on known
+        independent features, planted duplicate units; arms no prior / population KL + p /
+        per-unit KL / both; over seeds, the fraction of planted pairs still correlated > 0.9
+        after T steps. Prediction: falls toward 0 with a prior, flat without.
+  - [ ] Neuron-redundancy column in the layer probe: mean and max pairwise correlation of MLP
+        units across frames (usage_overlap compares frames; this compares neurons).
+  - [ ] Live arms on the B line: population KL, per-unit KL, both, against none, read with
+        the redundancy column, neuron_spread and the critic/diversity question.
 - **energy's p and KL are off in every track A run.** The scan energy runs at p = 1 (no top-p
   ceiling) with no KL term; only the setpoint error is backpropagated. In the torch port
   (`energy.py`) kl_val = precision * KL(active share || density) is computed from a count, so it
