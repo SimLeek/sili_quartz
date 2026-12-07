@@ -21,12 +21,20 @@ Per sampled pair of consecutive frames (t, t+1), each frame read alone after the
   tr(C)^2 / tr(C^2). No clustering radius to tune. Both depend only on the spectrum's shape, so
   spreading the same content over more neurons (duplicated units) does not raise them; only
   new content does.
-- neuron_spread[l], usage_overlap[l]: the neuron side, on block l's MLP output (energy's MLP
-  neurons), per frame the mean |h| of each neuron over the patches. neuron_spread = the fraction
+- neuron_spread[l], usage_overlap[l]: the neuron side, on block l's MLP output (the hidden size;
+  energy's neurons are the act_fn outputs, see neuron_eff_width), per frame the mean |h| of each neuron over the patches. neuron_spread = the fraction
   of neurons a frame effectively uses, (sum |h|)^2 / (n sum h^2); usage_overlap = mean cosine
   between frames' usage profiles. The same content spread over more neurons (H2) raises
   neuron_spread at flat diversity; scenes that recruit different neurons (H1) lower
   usage_overlap. Threshold-free: energy runs at p = 1 here, so "active" has no gate to read.
+- neuron_eff_width[l], dead_share[l]: the energy neurons themselves (mlp.act_fn output, the
+  intermediate neurons energy acts on; neuron_spread and the two below use the MLP output, the
+  hidden size). neuron_eff_width = participation ratio of the neurons' activation covariance over
+  ACT_ROWS_PER_FRAME random patches of every frame: how many independent directions the neurons
+  span; duplicated and dead neurons add nothing (capped by the rows, act_rows). Divided by
+  act_neurons it is the share of the layer in use. dead_share = neurons whose max |activation|
+  over every sampled patch is under DEAD_FRACTION x the layer's median max. Compare runs at the same
+  --pairs (sim analogue: docs/results/2026-12-08-capacity.md).
 - neuron_redundancy[l], duplicate_share[l]: neuron against neuron (usage_overlap compares
   frames): mean |correlation| between MLP units' signed outputs across frames, and the share of
   pairs above 0.9 (near duplicates; what energy's KL priors act on, bend_proofs/kl_duplicates).
@@ -58,6 +66,10 @@ from gamescaling_trainer import read_rows  # noqa: E402
 from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
 from sili_quartz.streaming.gamescaling import (  # noqa: E402
     MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt)
+
+
+ACT_ROWS_PER_FRAME = 8  # patches per frame kept for neuron_eff_width (rows cap the width)
+DEAD_FRACTION = 0.01  # a neuron is dead if its max |activation| is under this x the layer's median max
 
 
 def parse_layers(spec: str | None, n: int) -> list[int]:
@@ -118,9 +130,11 @@ def neuron_redundancy(sig: np.ndarray, hi: float = 0.9) -> tuple[float, float]:
     return float(v.mean()), float((v > hi).mean())
 
 
-def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | None = None) -> list[torch.Tensor]:
+def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | None = None,
+                  act_out: list | None = None) -> list[torch.Tensor]:
     """Each block's output (n_layers tensors of (patches, d)) at the frame's image tokens; with
-    mlp_out (a list), also each block's MLP output there (energy's MLP neurons), appended to it."""
+    mlp_out (a list), also each block's MLP output there (hidden size), appended to it; with act_out,
+    each block's MLP activation (mlp.act_fn output, the intermediate neurons energy acts on)."""
     msgs = [{"role": "system", "content": [{"type": "text", "text": system}]},
             {"role": "user", "content": [{"type": "text", "text": USER_TEXT}, {"type": "image", "image": frame}]}]
     inp = proc.apply_chat_template(msgs, tokenize=True, return_dict=True, return_tensors="pt",
@@ -131,10 +145,13 @@ def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | 
     b = a
     while b < len(ids) and ids[b] == img:
         b += 1
-    hooks, caught = [], []
+    hooks, caught, acts = [], [], []
     if mlp_out is not None:
         for layer in model.model.language_model.layers:
             hooks.append(layer.mlp.register_forward_hook(lambda _m, _i, o: caught.append(o)))
+    if act_out is not None:
+        for layer in model.model.language_model.layers:
+            hooks.append(layer.mlp.act_fn.register_forward_hook(lambda _m, _i, o: acts.append(o)))
     try:
         hs = model(**inp, output_hidden_states=True, logits_to_keep=1).hidden_states
     finally:
@@ -142,6 +159,8 @@ def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | 
             h.remove()
     if mlp_out is not None:
         mlp_out.extend(o[0, a:b].float() for o in caught)
+    if act_out is not None:  # act_fn sees (batch, tokens, ff) or flat tokens
+        act_out.extend((o[0] if o.dim() == 3 else o)[a:b].float() for o in acts)
     return [h[0, a:b].float() for h in hs[1:]]
 
 
@@ -150,11 +169,23 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
     distinct frame in the pairs (both sides; a frame shared by two pairs, i.e. the same Image
     object, counts once: a duplicated row would up-weight its direction in the spectrum)."""
     change, pooled, usage, signed, seen = None, [], [], [], set()
+    rows: list[list[torch.Tensor]] = []  # per layer: a few patches' MLP activations per frame
+    peak: list[torch.Tensor] | None = None  # per layer: each neuron's max |activation| over all patches
+    gen = torch.Generator().manual_seed(0)
 
-    def keep(frame, h, m) -> None:
+    def keep(frame, h, m, acts) -> None:
+        nonlocal peak
         if id(frame) in seen:
             return
         seen.add(id(frame))
+        if acts:
+            idx = torch.randperm(acts[0].shape[0], generator=gen)[:ACT_ROWS_PER_FRAME]
+            if not rows:
+                rows.extend([] for _ in acts)
+            for l, x in enumerate(acts):
+                rows[l].append(x[idx.to(x.device)].half().cpu())
+            mx = [x.abs().amax(0).cpu() for x in acts]
+            peak = mx if peak is None else [torch.maximum(p, q) for p, q in zip(peak, mx)]
         usage.append(np.stack([x.abs().mean(0).cpu().numpy() for x in m]))  # (layers, d): mean |h| per neuron
         signed.append(np.stack([x.mean(0).cpu().numpy() for x in m]))
         pooled.append(np.stack([x.mean(0).cpu().numpy() for x in h]))
@@ -162,9 +193,11 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
     for f0, f1 in pairs:
         m0: list = []
         m1: list = []
-        h0, h1 = block_outputs(model, proc, system, f0, m0), block_outputs(model, proc, system, f1, m1)
-        keep(f0, h0, m0)
-        keep(f1, h1, m1)
+        a0: list = []
+        a1: list = []
+        h0, h1 = block_outputs(model, proc, system, f0, m0, a0), block_outputs(model, proc, system, f1, m1, a1)
+        keep(f0, h0, m0, a0)
+        keep(f1, h1, m1, a1)
         c = [float(((y - x).norm(dim=1) / (x.norm(dim=1) + 1e-6)).mean()) for x, y in zip(h0, h1)]
         change = c if change is None else [u + v for u, v in zip(change, c)]
     n = len(pairs)
@@ -172,7 +205,15 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
     usage = np.stack(usage)  # (frames, layers, d)
     signed = np.stack(signed)  # (frames, layers, d)
     red = [neuron_redundancy(signed[:, l]) for l in range(signed.shape[1])]
+    width, dead = [], []
+    for l in range(len(rows)):
+        x = torch.cat(rows[l]).float()
+        width.append(round(participation_ratio(x.numpy()), 2))
+        p = peak[l]
+        dead.append(round(float((p < DEAD_FRACTION * p.median()).float().mean()), 5))
     return {"frames": len(pooled), "change": [round(v / n, 4) for v in change],
+            "act_neurons": int(peak[0].numel()) if peak else None, "act_rows": int(sum(len(r) for r in rows[0])) if rows else 0,
+            "neuron_eff_width": width, "dead_share": dead,
             "diversity": [round(effective_directions(pooled[:, l]), 2) for l in range(pooled.shape[1])],
             "participation": [round(participation_ratio(pooled[:, l]), 2) for l in range(pooled.shape[1])],
             "neuron_spread": [round(float(np.mean([neuron_spread(u) for u in usage[:, l]])), 4)

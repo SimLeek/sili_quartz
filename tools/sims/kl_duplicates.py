@@ -49,10 +49,11 @@ def data(gen, n, dic, freq):
 
 def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float = 0.1,
         w_kl: float = 0.05, noise: float = 0.05, units: int = 24, feats: int = 16, dim: int = 32,
-        reactivity: float = 0.0, setpoint: float = 1.0, batch: int = 256, decay_div: float = 40.0) -> list[dict]:
+        reactivity: float = 0.0, setpoint: float = 1.0, batch: int = 256, decay_div: float = 40.0,
+        rare: float = 0.08) -> list[dict]:
     g = torch.Generator().manual_seed(seed)
     dic = torch.nn.functional.normalize(torch.randn(feats, dim, generator=g), dim=1)
-    freq = torch.tensor([0.4, 0.3, 0.25, 0.2] + [0.08] * (feats - 4))  # a few frequent, most rare
+    freq = torch.tensor([0.4, 0.3, 0.25, 0.2] + [rare] * (feats - 4))  # a few frequent, most rare
     enc = (torch.randn(units, dim, generator=g) * 0.1).requires_grad_()
     b = torch.zeros(units, requires_grad=True)
     dec = (torch.randn(units, dim, generator=g) * 0.1).requires_grad_()
@@ -99,7 +100,14 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
                             "pair_corr": [round(float(c[i, j]), 4) for i, j in pairs],
                             "dup_share": float((cv > 0.9).float().mean()) if len(cv) else 0.0,
                             "recovered": int((cos.max(0).values > 0.9).sum()),
-                            "recon": float(((h @ dec - test) ** 2).mean())})
+                            "recon": float(((h @ dec - test) ** 2).mean()),
+                            # capacity: fraction of variance unexplained, dead units (never on in the
+                            # held-out batch), effective width = participation ratio of the units'
+                            # activity covariance (duplicate and dead units add nothing)
+                            "fvu": float(((h @ dec - test) ** 2).mean() / ((test - test.mean(0)) ** 2).mean()),
+                            "dead": float((h.max(0).values <= 0).float().mean()),
+                            "eff_width": float(torch.linalg.eigvalsh(hc.T @ hc).clamp_min(0).sum() ** 2
+                                               / torch.linalg.eigvalsh(hc.T @ hc).clamp_min(0).pow(2).sum().clamp_min(1e-30))})
         if step == steps:
             break
         x = data(g, batch, dic, freq)
@@ -139,6 +147,10 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=256, help="tokens per step (T)")
     ap.add_argument("--units", type=int, default=24, help="hidden units (N)")
     ap.add_argument("--decay-div", type=float, default=40.0, help="energy arm: decay = drive / this (sets delta / c)")
+    ap.add_argument("--dim", type=int, default=32, help="input dimensions")
+    ap.add_argument("--feats", type=int, default=16, help="true features (4 frequent, the rest at --rare)")
+    ap.add_argument("--rare", type=float, default=0.08, help="frequency of the rare features")
+    ap.add_argument("--density", type=float, default=0.1, help="KL target density")
     ap.add_argument("--trace", action="store_true", help="checkpoint every 50 steps and keep each seed's pair alpha / corr")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -150,18 +162,20 @@ def main() -> None:
     res = {}
     for arm in a.arms.split(","):
         rows = [run(arm, s, a.steps, cps, w_kl=a.w_kl, noise=a.noise, reactivity=a.reactivity, setpoint=a.setpoint,
-                    batch=a.batch, units=a.units, decay_div=a.decay_div) for s in range(a.seeds)]
+                    batch=a.batch, units=a.units, decay_div=a.decay_div, dim=a.dim, feats=a.feats, rare=a.rare,
+                    density=a.density) for s in range(a.seeds)]
         if a.trace:
             traces[arm] = [[{k: r[k] for k in ("step", "alpha", "pair_corr")} for r in seed_rows] for seed_rows in rows]
         res[arm] = {}
         for k, cp in enumerate(cps):
             pts = [r[k] for r in rows]
             res[arm][cp] = {m: (round(st.mean(p[m] for p in pts), 4), round(st.pstdev(p[m] for p in pts), 4))
-                            for m in ("planted_alive", "dup_share", "recovered", "recon")}
+                            for m in ("planted_alive", "dup_share", "recovered", "recon", "fvu", "dead", "eff_width")}
         print(arm, json.dumps(res[arm][a.steps]), flush=True)
     json.dump({"seeds": a.seeds, "steps": a.steps, "w_kl": a.w_kl, "noise": a.noise,
                "reactivity": a.reactivity, "setpoint": a.setpoint, "batch": a.batch, "units": a.units,
-               "decay_div": a.decay_div, "checkpoints": cps, "results": res,
+               "decay_div": a.decay_div, "dim": a.dim, "feats": a.feats, "rare": a.rare, "density": a.density,
+               "checkpoints": cps, "results": res,
                **({"traces": traces} if a.trace else {})}, open(a.out, "w"), indent=1)
 
 

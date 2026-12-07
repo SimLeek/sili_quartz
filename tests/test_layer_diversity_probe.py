@@ -68,10 +68,12 @@ def test_layer_stats_uses_both_frames_of_each_pair_once():
     class Frame:  # stands in for a PIL image; identity is what layer_stats dedupes on
         pass
 
-    def fake_block_outputs(_model, _proc, _system, frame, mlp_out=None):
+    def fake_block_outputs(_model, _proc, _system, frame, mlp_out=None, act_out=None):
         v = vec.setdefault(id(frame), torch.tensor(rng.normal(size=(3, 8)), dtype=torch.float32))
         if mlp_out is not None:
             mlp_out.extend([v, v])
+        if act_out is not None:
+            act_out.extend([v, v])
         return [v, v * 2]
 
     m.block_outputs = fake_block_outputs
@@ -79,3 +81,34 @@ def test_layer_stats_uses_both_frames_of_each_pair_once():
     st = m.layer_stats(None, None, "", [(a, b), (b, c), (c, d)])
     assert st["frames"] == 4  # a, b, c, d; b and c shared by two pairs count once
     assert len(st["change"]) == 2 and len(st["diversity"]) == 2
+
+
+
+def test_neuron_width_ignores_duplicate_and_dead_neurons():
+    import torch
+
+    m = _probe()
+    rng = np.random.default_rng(2)
+
+    class Frame:
+        pass
+
+    def acts(n):  # 6 neurons on n patches: 4 independent, a copy of neuron 0, one dead
+        x = rng.normal(size=(n, 4))
+        return torch.tensor(np.concatenate([x, x[:, :1], np.zeros((n, 1))], 1), dtype=torch.float32)
+
+    store = {}
+
+    def fake_block_outputs(_model, _proc, _system, frame, mlp_out=None, act_out=None):
+        a = store.setdefault(id(frame), acts(16))
+        if mlp_out is not None:
+            mlp_out.append(a)
+        if act_out is not None:
+            act_out.append(a)
+        return [a]
+
+    m.block_outputs = fake_block_outputs
+    frames = [Frame() for _ in range(40)]
+    st = m.layer_stats(None, None, "", list(zip(frames[::2], frames[1::2])))
+    assert st["act_neurons"] == 6 and st["dead_share"][0] == round(1 / 6, 5)
+    assert 3.0 < st["neuron_eff_width"][0] < 4.5  # about 4 directions, not 6
