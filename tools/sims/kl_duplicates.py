@@ -12,7 +12,7 @@ per-unit KL (per unit: its firing rate over the batch vs the density), both. Bot
 soft active count (sigmoid around a threshold), so they have a gradient. The KL functions are
 energy.py's (population_kl, unit_kl, soft_active), so this tests the code the model runs.
 Arm "energy": both priors from inside EnergyDynamics (p = 1 as on the pretrained model, dead zone,
-fire / shut-off, energy noise; no setpoint error, see run()), wrapping the hidden layer: does the prior still kill
+fire / shut-off, energy noise; setpoint error off unless --reactivity, see run()), wrapping the hidden layer: does the prior still kill
 duplicates inside the energy system, or do its gate and dead zone get in the way?
 
 Measured on a held-out batch at checkpoints, per seed:
@@ -48,7 +48,8 @@ def data(gen, n, dic, freq):
 
 
 def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float = 0.1,
-        w_kl: float = 0.05, noise: float = 0.05, units: int = 24, feats: int = 16, dim: int = 32) -> list[dict]:
+        w_kl: float = 0.05, noise: float = 0.05, units: int = 24, feats: int = 16, dim: int = 32,
+        reactivity: float = 0.0, setpoint: float = 1.0) -> list[dict]:
     g = torch.Generator().manual_seed(seed)
     dic = torch.nn.functional.normalize(torch.randn(feats, dim, generator=g), dim=1)
     freq = torch.tensor([0.4, 0.3, 0.25, 0.2] + [0.08] * (feats - 4))  # a few frequent, most rare
@@ -66,13 +67,14 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
     # climbs to fire nor drains to shut off), decay = drive / 40, fire resets to zero, p = 1. The
     # mean |h| is tracked as the code trains. A fixed dose (the doctest's drive 0.15 against
     # |h| ~ 0.04 here) forces ~95% of outputs to the constant 2: no gradient, and duplicates
-    # output the same constant, which tests the dose, not the prior. reactivity 0: the setpoint
-    # error is a sum over every entry (6144 here) against a mean reconstruction loss; at 0.01 it
-    # drove every activation to 0 within 500 steps (recon = data variance). The question here is
-    # the gate, dead zone and fire / shut-off around the same prior.
+    # output the same constant, which tests the dose, not the prior. reactivity 0 by default: the
+    # setpoint error is a sum over every entry (6144 here) against a mean reconstruction loss; at
+    # 0.01 with setpoint 1 it drove every activation to 0 within 500 steps (recon = data variance):
+    # balanced energy sits near 0, below the setpoint, which reads as "too busy". --reactivity and
+    # --setpoint sweep it (user: the setpoint can be lowered).
     cost = 0.5
     ed = EnergyDynamics(drive=1e-3, activation_cost=cost, precision=w_kl, density=density, p=1.0,
-                        unit_precision=w_kl, fire_reset_to_zero=True, reactivity=0.0,
+                        unit_precision=w_kl, fire_reset_to_zero=True, reactivity=reactivity, setpoint=setpoint,
                         rng=torch.Generator().manual_seed(seed + 10_000))
     mean_h = None
     test = data(g, 2048, dic, freq)
@@ -127,20 +129,24 @@ def main() -> None:
     ap.add_argument("--w-kl", type=float, default=0.05)
     ap.add_argument("--noise", type=float, default=0.05)
     ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--reactivity", type=float, default=0.0, help="energy arm: setpoint error weight")
+    ap.add_argument("--setpoint", type=float, default=1.0, help="energy arm: setpoint")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     torch.set_num_threads(1)
     cps = sorted(c for c in {0, 100, 300, 1000, a.steps // 2, a.steps} if c <= a.steps)
     res = {}
     for arm in a.arms.split(","):
-        rows = [run(arm, s, a.steps, cps, w_kl=a.w_kl, noise=a.noise) for s in range(a.seeds)]
+        rows = [run(arm, s, a.steps, cps, w_kl=a.w_kl, noise=a.noise, reactivity=a.reactivity, setpoint=a.setpoint)
+                for s in range(a.seeds)]
         res[arm] = {}
         for k, cp in enumerate(cps):
             pts = [r[k] for r in rows]
             res[arm][cp] = {m: (round(st.mean(p[m] for p in pts), 4), round(st.pstdev(p[m] for p in pts), 4))
                             for m in ("planted_alive", "dup_share", "recovered", "recon")}
         print(arm, json.dumps(res[arm][a.steps]), flush=True)
-    json.dump({"seeds": a.seeds, "steps": a.steps, "w_kl": a.w_kl, "noise": a.noise, "checkpoints": cps, "results": res}, open(a.out, "w"), indent=1)
+    json.dump({"seeds": a.seeds, "steps": a.steps, "w_kl": a.w_kl, "noise": a.noise,
+               "reactivity": a.reactivity, "setpoint": a.setpoint, "checkpoints": cps, "results": res}, open(a.out, "w"), indent=1)
 
 
 if __name__ == "__main__":

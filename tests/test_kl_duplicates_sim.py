@@ -15,12 +15,14 @@ def _sim():
     return mod
 
 
-@pytest.mark.parametrize("arm", ["both", "energy"])
-def test_priors_make_planted_duplicates_die_out(arm):
+@pytest.mark.parametrize("arm,energy", [("both", {}), ("energy", {}),
+                                        ("energy", {"reactivity": 1e-4, "setpoint": 0.25})])
+def test_priors_make_planted_duplicates_die_out(arm, energy):
+    # the last case: both KLs and the setpoint error together (user, 2026-12-07)
     m = _sim()
-    rows = [m.run(arm, seed, 1500, [1500], w_kl=0.05, noise=0.05)[-1] for seed in range(3)]
+    rows = [m.run(arm, seed, 1500, [1500], w_kl=0.05, noise=0.05, **energy)[-1] for seed in range(3)]
     assert sum(r["planted_alive"] for r in rows) / 3 <= 0.1
-    assert min(r["recovered"] for r in rows) >= (12 if arm == "both" else 8)
+    assert min(r["recovered"] for r in rows) >= (12 if arm == "both" or energy else 8)
 
 
 def test_without_a_prior_duplicates_survive():
