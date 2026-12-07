@@ -212,6 +212,12 @@ the model's own tokens), e.g. OutputUncertaintyMeter.
 - Health checks from sili__new's sleep mode as probes; they belong in sleep mode once
   it exists.
 - Grading recurrence (detail below).
+- Personality (user, 2026-12-07): `tools/probes/trait_probe.py` gives the 240 IPIP-HEXACO items
+  (public domain) and reads both what the model says (1-5, plus how much it still answers with
+  a digit: language-head drift is a signal too) and what it holds (an internal "agree"
+  direction from true vs false statements). Base and every checkpoint, against the repeat
+  runs' noise floor. **Prediction, registered before any reading (user): curiosity-only
+  training raises openness and lowers conscientiousness.**
 
 ## Evolution selection
 

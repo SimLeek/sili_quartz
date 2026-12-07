@@ -1,0 +1,33 @@
+{
+ "_about": "Plainly true and plainly false statements for tools/probes/trait_probe.py: their difference of means, read in the same agree/disagree prompt as the personality items, is the model's internal 'agree' direction (cf. Marks & Tegmark 2023, The Geometry of Truth). Everyday facts only, nothing about personality.",
+ "true": [
+  "Water is wet.", "Fire is hot.", "The sun rises in the morning.", "Ice is frozen water.",
+  "Birds have feathers.", "A week has seven days.", "Snow is cold.", "Fish live in water.",
+  "Two plus two is four.", "Trees grow from the ground.", "The sky looks blue on a clear day.",
+  "Cats are animals.", "Grass is usually green.", "Rain falls from clouds.", "A circle is round.",
+  "People need air to breathe.", "Night is darker than day.", "Dogs can bark.",
+  "Stones are heavier than feathers of the same size.", "Bread is a kind of food.",
+  "The moon can be seen at night.", "Summer is warmer than winter.", "A triangle has three sides.",
+  "Honey is sweet.", "Wood can burn.", "Most cars have four wheels.", "Ten is more than five.",
+  "Milk is a liquid.", "Mountains are higher than valleys.", "Leaves grow on trees.",
+  "A year has twelve months.", "Sugar dissolves in water.", "Lemons taste sour.",
+  "Shoes are worn on the feet.", "A minute is shorter than an hour.", "Bees can fly.",
+  "Salt water is found in the sea.", "Books contain words.", "An apple is a fruit.",
+  "The ground is below the sky."
+ ],
+ "false": [
+  "Water is dry.", "Fire is cold.", "The sun rises at midnight.", "Ice is boiling water.",
+  "Birds have scales instead of feathers.", "A week has three days.", "Snow is hot.", "Fish live in the desert sand.",
+  "Two plus two is seven.", "Trees grow from the clouds.", "The sky is green on a clear day.",
+  "Cats are a kind of rock.", "Grass is usually purple.", "Rain falls up from the ground.", "A circle has four corners.",
+  "People need sand to breathe.", "Night is brighter than day.", "Dogs can speak French.",
+  "Feathers are heavier than stones of the same size.", "Bread is a kind of metal.",
+  "The moon is a small lamp.", "Winter is warmer than summer.", "A triangle has five sides.",
+  "Honey is salty.", "Wood is made of glass.", "Most cars have nine wheels.", "Five is more than ten.",
+  "Milk is a solid stone.", "Valleys are higher than mountains.", "Leaves grow on fish.",
+  "A year has two months.", "Sugar turns into iron in water.", "Lemons taste like chocolate.",
+  "Shoes are worn on the ears.", "A minute is longer than an hour.", "Bees are made of paper.",
+  "The sea is full of sweet milk.", "Books are made of water.", "An apple is a kind of bird.",
+  "The sky is below the ground."
+ ]
+}
