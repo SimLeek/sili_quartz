@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from sili_quartz.energy.controllers import (
-    ENGAGEMENT_AT_ZERO, ENGAGEMENT_NEUTRAL, LEVEL_LIMIT, EffectMeter, Mirostat, ProgressMeter, SurpriseMeter,
+    ENGAGEMENT_AT_ZERO, ENGAGEMENT_NEUTRAL, LEVEL_LIMIT, EffectMeter, Mirostat, ProgressMeter, SurenessMeter,
     effect_kl, engagement, make_controller,
 )
 from sili_quartz.energy.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
@@ -105,14 +105,14 @@ def test_set_dose_rescales_live_states():
 
 
 def test_surprise_meter_tracks_the_chosen_tokens_neg_log_prob():
-    meter = SurpriseMeter(window=1)  # no averaging
+    meter = SurenessMeter(window=1)  # no averaging
     logits = torch.log(torch.tensor([[0.5, 0.25, 0.25]]))
     assert meter.update(logits, torch.tensor([0])) == pytest.approx(math.log(2))
     assert meter.update(logits, torch.tensor([1])) == pytest.approx(math.log(4))
 
 
 def test_surprise_meter_averages_over_its_window():
-    meter = SurpriseMeter(window=10)
+    meter = SurenessMeter(window=10)
     logits = torch.log(torch.tensor([[0.5, 0.5]]))
     for _ in range(200):
         meter.update(logits, torch.tensor([0]))

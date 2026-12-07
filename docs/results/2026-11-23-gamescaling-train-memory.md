@@ -4,7 +4,7 @@ Run on the P40 with fp32, the text path, batch 1, one forward + backward with
 a next-token loss. transformers falls back to its pure-PyTorch *chunked*
 gated delta rule (`torch_chunk_gated_delta_rule`, 64-token chunks), because
 flash-linear-attention is not installed. The fallback applies in training,
-not only in inference. Script: `examples/train_memory_breakdown.py`.
+not only in inference. Script: `history/examples/train_memory_breakdown.py` (was `examples/`).
 
 The weights take 2870 MiB (tied embeddings).
 

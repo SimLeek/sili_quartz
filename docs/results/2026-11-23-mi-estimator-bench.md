@@ -7,7 +7,7 @@ neural network or faster, and research others if none survive.
 ## Setup
 
 - **Hardware:** Tesla P40 on the sandbox, under gpu_guard. Scripts:
-  `examples/mi_estimator_bench.py` and `examples/mi_estimator_bench_followup.py`.
+  `history/examples/mi_estimator_bench.py` and `history/examples/mi_estimator_bench_followup.py` (were in `examples/`).
 - **Data:** x ~ N(0, I_d), with y_i = ρ x_i + √(1−ρ²) n_i, so the true MI is
   −(d/2) log(1−ρ²). ρ is set to give 2 or 8 nats.
 - **"Cubic":** the same data with y → y³. MI is unchanged by an invertible

@@ -16,7 +16,7 @@ controller starts at P0c's dose. Starting values are measured, not tuned:
 delta = P0c's mean effect KL on the real prompts; tau = the model's mean
 surprise on WikiText-2 *train* text (Mirostat gets the same tau in bits).
 
-    python examples/loop_test.py --device cuda:0 --out loop_test.jsonl
+    python examples/proven/loop_test.py --device cuda:0 --out loop_test.jsonl
 """
 
 from __future__ import annotations
@@ -34,10 +34,10 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer, Qwen3_5Config, Qwen3_5ForCausalLM
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # examples/ (model_collapse)
 import model_collapse as mc  # noqa: E402
 
-from sili_quartz.energy.controllers import EffectMeter, Mirostat, SurpriseMeter, make_controller  # noqa: E402
+from sili_quartz.energy.controllers import EffectMeter, Mirostat, SurenessMeter, make_controller  # noqa: E402
 from sili_quartz.energy.energy_hooks import NeuronEnergy  # noqa: E402
 
 WARM, TAIL = 128, 256
@@ -97,7 +97,7 @@ class Harness:
         gen = torch.Generator(self.dev).manual_seed(seed)
         out = self.model(input_ids=torch.tensor([prompt], device=self.dev), use_cache=True)
         effect = EffectMeter(every=self.args.effect_every) if energy is not None else None
-        surprise = SurpriseMeter(window=self.args.surprise_window)
+        surprise = SurenessMeter(window=self.args.surprise_window)
         made, log = [], []
         for i in range(self.args.free):
             logits = out.logits[0, -1].float()

@@ -14,7 +14,7 @@ LEVEL_LIMIT] as a guard rail.
 
 | Name | Holds | Moved by |
 |---|---|---|
-| P1 | effect KL at a target delta | delta by surprise against tau (Mirostat-style integral) |
+| P1 | effect KL at a target delta | delta by output surprisal (sureness, SurenessMeter) against tau (Mirostat-style integral) |
 | P1a | effect KL at a fixed delta | nothing |
 | P1b | surprise at tau, no effect meter | the dose directly |
 | P2 | effect KL at delta | delta by LC engagement (two-timescale learning progress) |
@@ -80,9 +80,11 @@ class EffectMeter:
         return self.value
 
 
-class SurpriseMeter:
-    """Running mean of -log p (nats) of the tokens the model itself chose,
-    over about `window` tokens (exponential average)."""
+class SurenessMeter:
+    """Output sureness: running mean of -log p (nats) of the tokens the model
+    itself chose, over about `window` tokens (exponential average). Low = sure.
+    This is LLM token-output surprisal, not input surprise (the predictor's error
+    on the next frame); the controllers' `surprise` arguments take this number."""
 
     def __init__(self, window: int = 64):
         self.alpha = 1.0 / window
