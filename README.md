@@ -56,7 +56,8 @@ seeds. `docs/results/` has the tables.
   hangs. The actor (`examples/gamescaling_actor.py`) and trainer
   (`examples/gamescaling_trainer.py`) run against it.
 - **`tools/run_queue.py`**: the GPU job queue (order, GPUs, dependencies).
-- **`tools/probes/`**: the checkpoint probes; **`tools/scoreboard.py`**: the standard table.
+- **`tools/report.py`**: evaluate a group of runs (every applicable probe in `tools/probes/` on
+  every checkpoint, the standard table with noise-floor marks, figures, time left).
 - **`examples/train_recall.py`**: the memory-family recall task.
 - Intrinsic RL work: [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md); write-up in
   [docs/energy-controller/](docs/energy-controller/README.md).

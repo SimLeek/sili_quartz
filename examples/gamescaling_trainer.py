@@ -8,42 +8,24 @@ on another GPU (the P40). Each step:
    action, ...), runs the fp32 model with continual LoRA on every Linear and
    direct training of every other parameter (sili_quartz/continual.py), with
    energy at the actor's dose (sili_quartz/energy_scan.py);
-3. loss = - w_rep * I(past; future)          (representation term, gaussian_bc)
+3. loss = - w_rep * I(past; future)          (representation term, gaussian_bc; 0 in current runs)
           + w_pg * PPO clipped surrogate        (behaviour term: per-token ratio
                                                to the actor's sampling log-prob,
-                                               clipped to 1 +- eps; reward = the
-                                               pointwise MI, normalized)
+                                               clipped to 1 +- eps; reward below)
           + lambda * relu(floor - PR) / floor (health; PR of the centre block)
-          [+ lambda_act * relu(floor_act - H) / floor_act
-           + lambda_act_hi * relu(H - ceil_act) / ceil_act with --health pr+act:
-           H = entropy of the action tokens, held between 0.8x and 1/0.8x its
-           early value; dose = max(lambda, lambda_act), the ceiling adds no dose]
           [+ the self-prediction loss for A1+self]
-          [+ w_tether * the chunk tether (--tether chunks): per chunk of
-           --tether-chunk layers, the average of the layers' outputs after
-           acting on frame t matches the chunk's input at frame t+1]
-          [+ w_tether * the output tether (--tether-out): at each emitted action
-           token, the average of the last chunk's layer outputs matches the
-           emitted token's embedding (the head is tied to the embeddings)]
-          [+ lambda_in * the input-share band (--health pr+in, pr+act+in): how much of
+          [+ w_tether * the next-input predictor (--tether tokens): 1x1 x depth
+           columns; per image patch, the average of the first chunk's layer
+           outputs on frame t predicts the chunk's input at that patch on
+           frame t+1, raw, relative to copy; own lr with --lr-tether]
+          [+ lambda_in * the input-share band (--health pr+in): how much of
            each chunk's output still points along its input; below its floor
            the energy dose is scaled down by share / floor]
-          [--reward empower: the PPO reward is state empowerment instead of the
-           pointwise MI: K probe actions from recent play are run from the
-           window's last state, and the spread of the chunk tether's next-frame
-           predictions across them, against its own error, is the channel
-           capacity (sili_quartz/empowerment.py). It rewards the action that
-           led to that state. A poor world model has a large error and so
-           claims little control]
-          [--reward episodic: novelty of the next frame's layer --novelty-layer
-           representation against a rolling memory of earlier frames (k nearest
-           neighbours); --reward rnd: random network distillation on the same
-           representation (+ the predictor's own loss)]
-          [+ w_tether * the input tether (--tether head|col): the state after
-           acting on frame t predicts frame t+1's mean image-token embedding,
-           detached; head = a linear readout, col = each column of
-           --tether-col-size neurons averages to one value of the input;
-           a representation loss, never a reward];
+          [+ energy's setpoint error (--energy-reactivity), injected as a gradient]
+   reward (--reward): mi (the arm's pointwise MI), energy (--energy-reward share |
+          setpoint), episodic (novelty of layer --novelty-layer against a rolling
+          memory), rnd (random network distillation), or energy,episodic,rnd
+          combined; --critic adds a value head (scalar or vector);
    log pi is over the actor's own restricted action vocabulary;
 4. every `--merge-every` steps: merge the adapters into the weights, write a
    sync packet (exact fp16 diffs) and the dose for the actor (dose.json).
@@ -56,6 +38,10 @@ token), so the clip bounds how far each update moves from the policy that
 played.
 
     python examples/gamescaling_trainer.py --run ~/runs/a1_x --arm A1 --seconds 7200
+
+Options of methods that lost (global/head/column/chunk tethers, MLP-unit or bank-normed
+columns, the output tether, split layers, Clip-Cov / KL-Cov, the action-entropy guard,
+the empowerment reward) are in history/examples/gamescaling_trainer.py, for old nodes.
 """
 
 from __future__ import annotations
@@ -71,16 +57,14 @@ import torch
 from PIL import Image
 
 from sili_quartz.rl.actor_objective import (
-    Boredom, CovControl, Dual, EpisodicNovelty, RNDNovelty, RewardMix, OutputTether, PerTokenTether, energy_drive,
-    setpoint_site_weights, choice_columns, image_means, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
+    Boredom, Dual, EpisodicNovelty, RNDNovelty, RewardMix, PerTokenTether, energy_drive,
+    setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
-from sili_quartz.history.global_tethers import ChunkTether, InputTether
 from sili_quartz.history.predictive_info import PredictiveInfo
 from sili_quartz.rl.continual import (
     ContinualLoRA, RowNormBand, WeightSync, direct_params, load_checkpoint, reset_adam_state, sync_tensors, target_linears,
 )
-from sili_quartz.rl.empowerment import state_empowerment
 from sili_quartz.streaming.gamescaling import (
     ACTION_END, MINECRAFT_KEYS, MINECRAFT_RULES, NOOP_TEXT, USER_TEXT, ActionGrammar, action_prefix_state,
     action_vocab, masked_log_probs, build_system_prompt, reasoning_probe, thought_vocab,
@@ -188,7 +172,7 @@ def main() -> None:
     ap.add_argument("--energy-io", action="store_true",
                     help="energy also on the input neurons (token embeddings, vision merger) and the output "
                          "neurons (action-choice probabilities); the actor must run with --energy-io too")
-    ap.add_argument("--health", choices=("pr", "pr+in", "pr+act", "pr+act+in"), default="pr",
+    ap.add_argument("--health", choices=("pr", "pr+in"), default="pr",
                     help="pr+act: also hold the action entropy between 0.8x and 1/0.8x its early value "
                          "(second dual, two-sided; a direct loss on output randomness, superseded); "
                          "+in: the input-share band")
@@ -200,7 +184,7 @@ def main() -> None:
     ap.add_argument("--grammar", action="store_true",
                     help="the actor sampled under the action-format mask: apply the same mask to log pi and "
                          "the entropy")
-    ap.add_argument("--tether", choices=("none", "head", "col", "chunks", "tokens"), default="none",
+    ap.add_argument("--tether", choices=("none", "tokens"), default="none",
                     help="input tether: the centre state after acting predicts the next frame's input "
                          "(head: linear readout; col: neural columns, each column's average matches one value)")
     ap.add_argument("--w-tether", type=float, default=1.0)
@@ -214,33 +198,18 @@ def main() -> None:
                          "lr/5), stepped from the tether's own gradient; the policy's optimizer keeps --lr. "
                          "One optimizer cannot do this: Adam caps each parameter's step near its lr, so "
                          "weighting a loss only changes its share of that step. Costs a second backward")
-    ap.add_argument("--split-layers", action="store_true",
-                    help="with --lr-tether: the tethered chunks' layers (the predictor) get only the tether and "
-                         "energy setpoint gradients; every other parameter gets only the policy's")
-    ap.add_argument("--tether-precond", choices=("adam", "shared"), default="adam",
+    ap.add_argument("--tether-precond", choices=("adam", "shared"), default="shared",
                     help="with --lr-tether: adam = a second AdamW (its own m, v: one more optimizer state); "
                          "shared = no new state, step lr * g / (max(sqrt(v), |g|) + eps) with v the policy "
                          "optimizer's bias-corrected second moment: at most a sign step per element")
-    ap.add_argument("--tether-units", choices=("residual", "mlp"), default="residual",
-                    help="--tether tokens: columns of residual-stream coordinates, or of MLP hidden units "
-                         "(the neurons energy acts on)")
-    ap.add_argument("--tether-norm", choices=("bank", "none"), default="bank",
-                    help="--tether tokens: standardize columns and targets per dimension by banks of recent "
-                         "values, or compare the raw vectors (loss relative to copy's error)")
     ap.add_argument("--tether-weight", choices=("change", "uniform"), default="change",
                     help="--tether tokens: weight each token's error by how much it changed between frames "
                          "(plus a floor), or uniformly")
-    ap.add_argument("--tether-col-size", type=int, default=8, help="neurons per column for --tether col and --tether tokens (1 = every dimension tied)")
     ap.add_argument("--tether-chunk", type=int, default=4,
                     help="layers per chunk for --tether chunks and the input-share guard")
     ap.add_argument("--tether-chunks", type=int, default=None,
                     help="tether only the first N chunks, counting from the input side (default all); the "
                          "chunks nearest the output are left to the policy")
-    ap.add_argument("--tether-out", action="store_true",
-                    help="output tether: the last chunk's layer average matches each emitted action token")
-    ap.add_argument("--w-tether-out", type=float, default=None,
-                    help="weight of the output tether (default: --w-tether); the policy term should dominate "
-                         "the output side")
     ap.add_argument("--renorm", action="store_true",
                     help="amortized magnitude health: after each merge, rescale rows of 1/8 of the Linears "
                          "back into [0.8, 1.25] x their starting norms")
@@ -277,11 +246,6 @@ def main() -> None:
                     help="--energy-reward setpoint: layer weights (middle = the abstract middle layers most)")
     ap.add_argument("--reward-layers", type=int, default=12,
                     help="--reward energy: the first N layers' MLP and attention sites are the input side")
-    ap.add_argument("--probes", type=int, default=4, help="probe actions per empowerment estimate")
-    ap.add_argument("--cov", choices=("none", "kl", "clip"), default="none",
-                    help="entropy-collapse control on the PPO term (Cui et al. 2025): KL-Cov or Clip-Cov on the "
-                         "tokens whose log-prob/advantage covariance is in the top --cov-k of a rolling window")
-    ap.add_argument("--cov-k", type=float, default=2e-3)
     ap.add_argument("--init", type=Path, default=None,
                     help="start from a trainer checkpoint, e.g. a previous run's last; the actor needs the same "
                          "--init. The health anchors (row-norm band, floors) are measured from these weights")
@@ -334,24 +298,15 @@ def main() -> None:
         p.requires_grad_(True)
     pi = PredictiveInfo(a.arm).to(a.device)
     n_layers = len(model.model.language_model.layers)
-    if a.tether == "chunks":
-        tether = ChunkTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks).to(a.device)
-    elif a.tether == "tokens":
-        tether = PerTokenTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks,
-                                weight=a.tether_weight, col_size=a.tether_col_size,
-                                d_model=model.config.text_config.hidden_size, seed=a.seed,
-                                model=model if a.tether_units == "mlp" else None,
-                                norm=a.tether_norm).to(a.device)
-    elif a.tether != "none":
-        tether = InputTether(a.tether, col_size=a.tether_col_size, seed=a.seed).to(a.device)
-    else:
-        tether = None
+    # 1x1 x depth columns, raw (no standardization): the only tether in use; the others are in
+    # history/examples/gamescaling_trainer.py
+    tether = (PerTokenTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks, weight=a.tether_weight,
+                             col_size=1, d_model=model.config.text_config.hidden_size, seed=a.seed,
+                             norm="none").to(a.device) if a.tether == "tokens" else None)
     band = RowNormBand(linears) if a.renorm else None
-    tether_out = OutputTether(n_layers, chunk=a.tether_chunk) if a.tether_out else None
-    cov_ctl = CovControl(a.cov, k=a.cov_k, seed=a.seed) if a.cov != "none" else None
     drive_base: dict[int, tuple[int, float]] = {}  # frame position -> (count, sum of drive reductions)
     drives_set = set(a.reward.split(","))
-    assert drives_set <= {"mi", "empower", "energy", "episodic", "rnd"}, f"unknown --reward {a.reward}"
+    assert drives_set <= {"mi", "energy", "episodic", "rnd"}, f"unknown --reward {a.reward}"
     assert len(drives_set) == 1 or drives_set <= {"energy", "episodic", "rnd"}, "combine only energy, episodic, rnd"
     mix = RewardMix()
     episodic = EpisodicNovelty() if "episodic" in drives_set else None
@@ -370,22 +325,6 @@ def main() -> None:
     ])
     opt_t = None
     tether_params = (list(lora.parameters()) + list(direct.values())) if a.lr_tether is not None else []
-    predictor_ids: set[int] = set()  # --split-layers: parameters of the tethered chunks' layers
-    if a.split_layers:
-        assert a.lr_tether is not None and a.tether == "tokens", "--split-layers needs --lr-tether and --tether tokens"
-        n_pred = (a.tether_chunks or 1) * a.tether_chunk
-        import re as _re
-
-        def _layer(name: str) -> int | None:
-            # module names use "." and LoRA keys "_" (A.model_language_model_layers_3_mlp_up_proj)
-            m = _re.search(r"language_model[._]layers[._](\d+)[._]", name)
-            return int(m.group(1)) if m else None
-
-        named = dict(model.named_parameters()) | {f"lora.{k}": v for k, v in lora.named_parameters()}
-        for name, prm in named.items():
-            li = _layer(name)
-            if li is not None and li < n_pred:
-                predictor_ids.add(id(prm))
     tether_lr = {id(p): a.lr_tether for p in lora.parameters()} | {id(p): (a.lr_tether or 0) / 5 for p in direct.values()}
     if a.lr_tether is not None and a.tether_precond == "adam":
         opt_t = torch.optim.AdamW([
@@ -395,8 +334,7 @@ def main() -> None:
     sync = WeightSync(sync_tensors(linears, direct), run / "sync")
     dual = Dual(enabled=a.arm != "A1-lam")
     bored = Boredom() if a.arm == "A1+bored" else None
-    dual_act = Dual(enabled=a.health in ("pr+act", "pr+act+in") and a.arm != "A1-lam", two_sided=True)
-    dual_in = Dual(enabled=a.health in ("pr+in", "pr+act+in") and a.arm != "A1-lam", two_sided=True)
+    dual_in = Dual(enabled=a.health == "pr+in" and a.arm != "A1-lam", two_sided=True)
     share_now = [1.0]
 
     def dose_now() -> float:
@@ -404,7 +342,7 @@ def main() -> None:
             return 0.0
         if a.dose.startswith("fixed:"):
             return float(a.dose.split(":")[1])
-        d = max(dual.lam, dual_act.lam) + (bored.extra if bored else 0.0)
+        d = dual.lam + (bored.extra if bored else 0.0)
         if dual_in.enabled and dual_in.floor:
             d *= min(1.0, share_now[0] / dual_in.floor)  # less dreaming while the input share is low
         return d
@@ -521,20 +459,6 @@ def main() -> None:
             turns = turn_positions(ids.tolist(), tok, prefill="<|action_start|")
         if len(turns) < 3:
             continue
-        emp, emp_st = None, None
-        if a.reward == "empower" and isinstance(tether, ChunkTether) and len(turns) == len(win):
-            emp_st = tether.chunk0_stats()
-            pool = list(dict.fromkeys(r["raw"] for r in recent if r.get("parsed")
-                                      and (r.get("raw") or "").rstrip().endswith(ACTION_END)))
-            # no gate on emp_st["ready"]: a poor world model has a large sigma2 and so claims little control
-            if emp_st is not None and len(pool) >= a.probes:
-                hist = [(Image.open(replay / f"{r['n']:06d}.jpg").convert("RGB"), assistant_content(r)) for r in win[:-1]]
-                frame = Image.open(replay / f"{win[-1]['n']:06d}.jpg").convert("RGB")
-                energy.enabled = False  # the probe measures the world model's channel, not energy's noise
-                model.eval()  # gradient checkpointing turns the cache off in train mode
-                emp, _ = state_empowerment(model, proc, system, hist, frame, random.sample(pool, a.probes),
-                                           a.tether_chunk, emp_st)
-                model.train()
         d = dose_now()
         energy.enabled = d > 0
         energy.set_dose(cost_scale=d, noise_scale=d)
@@ -574,17 +498,6 @@ def main() -> None:
             tres = None
             if isinstance(tether, PerTokenTether):
                 tres = tether(hs, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]))
-            elif isinstance(tether, ChunkTether):
-                tres = tether(hs, [t["action"][-1] for t in turns],
-                              image_runs(ids.tolist(), image_token, [t["state"] for t in turns]))
-            elif tether is not None:
-                after = hs[CENTRE][0, torch.tensor([t["action"][-1] for t in turns], device=a.device)]
-                tres = tether(after, image_means(ids.tolist(), hs[0][0], image_token, [t["state"] for t in turns]))
-            ores = None
-            if tether_out is not None:
-                qs = [q for t in turns for q in t["action"]]
-                emitted = model.get_input_embeddings().weight[tids[qs]]
-                ores = tether_out(hs, qs, emitted)
         # log pi of each turn's sampled action tokens, over the restricted vocabulary
         logits = out.logits[0]
         del out
@@ -637,8 +550,6 @@ def main() -> None:
         rewards = {}
         if a.reward == "mi":
             rewards = {k: float(v) for k, v in enumerate(res["reward"])} if res["mi"] is not None else {}
-        elif a.reward == "empower":
-            rewards = {len(turns) - 2: emp} if emp is not None and not warm else {}
         if "energy" in drives_set:
             rewards = {}
             if drives and not warm:
@@ -707,14 +618,6 @@ def main() -> None:
                 ratio = torch.exp(new_lp - old_lp)
                 pg = -torch.min(ratio * adv[k], ratio.clamp(1 - a.ppo_eps, 1 + a.ppo_eps) * adv[k])
                 per_turn.append((pg, new_lp, old_lp, torch.full_like(new_lp, adv[k])))
-            cov_sel = cov_thr = None
-            if cov_ctl is not None and per_turn:
-                lens = [len(x[0]) for x in per_turn]
-                pg_all, lp_all_t, old_all, adv_all = (torch.cat([x[i] for x in per_turn]) for i in range(4))
-                mask, cov_thr = cov_ctl.select(lp_all_t, adv_all)
-                cov_sel = int(mask.sum())
-                pg_all = cov_ctl.apply(pg_all, lp_all_t, old_all, mask)
-                per_turn = [(chunk,) for chunk in pg_all.split(lens)]
             terms = [x[0].mean() for x in per_turn]
             loss_pg = torch.stack(terms).mean() if terms else torch.zeros((), device=a.device)
         pr = participation_ratio(hs[CENTRE][0])
@@ -722,8 +625,6 @@ def main() -> None:
         floor = dual.floor or float(pr)
         loss_h = (lam * torch.relu(floor - pr) / floor) if dual.floor else torch.zeros((), device=a.device)
         ent = torch.stack(ents).mean()  # entropy of the action tokens, restricted vocabulary (nats)
-        if dual_act.enabled and dual_act.floor:
-            loss_h = loss_h + dual_act.penalty(ent)
         share = None
         if dual_in.enabled:
             shares = input_share(hs, a.tether_chunk)
@@ -749,8 +650,6 @@ def main() -> None:
 
         if loss_nov is not None and not warm:
             loss = loss + loss_nov  # trains the RND predictor only (its input is detached)
-        if ores is not None and not warm:
-            loss = loss + (a.w_tether if a.w_tether_out is None else a.w_tether_out) * ores["tether_out_loss"]
         opt.zero_grad(set_to_none=True)
         grad_norm_t = None
         if loss_t is not None:
@@ -759,13 +658,6 @@ def main() -> None:
             g_t = torch.autograd.grad(loss_t, shared, retain_graph=loss.requires_grad, allow_unused=True)
             if loss.requires_grad:
                 loss.backward()
-            if predictor_ids:
-                # the policy does not train the predictor's layers
-                for p in tether_params:
-                    if id(p) in predictor_ids and p.grad is not None:
-                        p.grad = None
-                # and the tether / energy setpoint error trains only the predictor's layers
-                g_t = tuple(g if (g is not None and id(p) in predictor_ids) else None for p, g in zip(shared, g_t))
             grad_norm = float(torch.nn.utils.clip_grad_norm_(
                 [p for g in opt.param_groups for p in g["params"]], a.clip)) if loss.requires_grad else 0.0
             if loss.requires_grad:
@@ -805,7 +697,6 @@ def main() -> None:
         energy.end_step()
         step += 1
         dual.update(float(pr))
-        dual_act.update(float(ent))
         if share is not None:
             share_now[0] = float(share)
             dual_in.update(float(share))
@@ -834,9 +725,9 @@ def main() -> None:
                "newest_decision": rows[-1]["n"], "mi": None if res["mi"] is None else round(float(res["mi"]), 4),
                "reward_mean": round(r_mean, 4), "logp_mean": round(float(lps.mean()), 3),
                "loss_pg": round(float(loss_pg), 4), "ppo_turns": matched, "think_turns": think_matched, "think_missed": think_missed, "pr": round(float(pr), 3), "floor": dual.floor,
-               "lam": round(lam, 4), "ent": round(float(ent), 4), "floor_act": dual_act.floor,
+               "lam": round(lam, 4), "ent": round(float(ent), 4),
                "energy_snapshot": None if snap is None else int(snap.stem.split("_")[1]),
-               "lam_act": round(dual_act.lam, 4), "ceil_act": dual_act.ceiling, "lam_act_hi": round(dual_act.lam_hi, 4), "dose": round(d, 4), "energy_changed": energy.changed_count() if d > 0 else 0,
+               "dose": round(d, 4), "energy_changed": energy.changed_count() if d > 0 else 0,
                "energy_intervened": energy.intervened_count() if d > 0 else 0,
                **({"energy_aux": round(float(energy_aux), 3)} if energy_aux is not None else {}),
                **({"critic_loss": round(float(loss_critic), 4)} if loss_critic is not None else {}),
@@ -853,16 +744,8 @@ def main() -> None:
                 row["tether_top_mse"], row["tether_top_copy_mse"] = tres["tether_top_mse"], tres["tether_top_copy_mse"]
             if "tether_raw_copy_mse" in tres:
                 row["tether_raw_copy_mse"] = tres["tether_raw_copy_mse"]
-        if ores is not None:
-            row["tether_out_mse"] = round(ores["tether_out_mse"], 4)
         if drives is not None:
             row["drive"] = [round(x, 4) for x in drives]
-        if cov_ctl is not None:
-            row["cov_selected"] = cov_sel if rewards else None
-            row["cov_threshold"] = None if not rewards or cov_thr is None else round(cov_thr, 5)
-        if emp_st is not None:
-            row.update({"emp": None if emp is None else round(emp, 4), "emp_ready": emp_st["ready"],
-                        "chunk0_mse": round(emp_st["mse"], 4), "chunk0_copy_mse": round(emp_st["copy_mse"], 4)})
         if share is not None:
             row.update({"share": round(float(share), 4), "share_chunks": [round(float(x), 4) for x in shares],
                         "floor_in": dual_in.floor, "ceil_in": dual_in.ceiling, "lam_in": round(dual_in.lam, 4),

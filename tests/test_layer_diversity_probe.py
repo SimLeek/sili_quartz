@@ -1,0 +1,29 @@
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+
+
+def _probe():
+    path = Path(__file__).resolve().parents[1] / "tools" / "probes" / "layer_diversity_probe.py"
+    spec = importlib.util.spec_from_file_location("layer_diversity_probe", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_effective_directions_counts_the_spread_directions():
+    m = _probe()
+    rng = np.random.default_rng(0)
+    one = rng.normal(size=(50, 1)) * rng.normal(size=(1, 32))          # every frame on one line
+    assert m.effective_directions(one) < 1.01
+    four = rng.normal(size=(400, 4)) @ np.linalg.qr(rng.normal(size=(32, 4)))[0].T  # 4 equal directions
+    assert 3.8 < m.effective_directions(four) < 4.01
+
+
+def test_parse_layers_is_one_based_and_defaults_to_the_middle_third():
+    m = _probe()
+    assert m.parse_layers(None, 24) == list(range(8, 16))
+    assert m.parse_layers("9-16", 24) == list(range(8, 16))
+    assert m.parse_layers("12", 24) == [11]
+    assert m.parse_layers("1,24,30", 24) == [0, 23]

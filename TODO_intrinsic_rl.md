@@ -171,7 +171,7 @@ the model's own tokens), e.g. OutputUncertaintyMeter.
 
 ## Evaluation methods
 
-- The standard table (`tools/scoreboard.py`, to become `tools/report.py`): effective
+- The standard table (`tools/report.py`, which replaced `tools/scoreboard.py`): effective
   scenes ~, skill vs copy ▲, coverage ▲, held-out all/top ▲, deep change ▲, energy
   objective trend ▼, scroll ~, mouse ~ (▲ higher better, ▼ lower better, ~ a signal
   that does not rank runs by itself).

@@ -31,7 +31,7 @@ Feature: Repository layout                                                  # co
     When recurrence, repertoire, world_model, coverage, self_critic, spectrum,
          thought_influence, empowerment_check, noise_floor and randinit_report move to tools/probes/
     Then every import and script path that names them is updated and the tests pass
-  Scenario: Finished or superseded things go to history/                     # doing: files moved; the trainer's historical options next
+  Scenario: Finished or superseded things go to history/                     # done (trainer: 3-step replay identical to the old one)
     When fanin_active, fanin_consolidate, queue24e/25/25c/26, and the trainer's historical
          options (into history/examples/gamescaling_trainer.py) move under history/
     Then the working trainer keeps only the options in current use
@@ -66,11 +66,11 @@ Feature: Code changes                                                       # co
     Then a copy of that world (e.g. the user's test chamber) is started instead of World 1
 
 Feature: Evaluation: one report                                             # comments 16, 22-24, 35-38, 41
-  Scenario: Diversity also measured inside the model                         # todo
+  Scenario: Diversity also measured inside the model                         # done (tools/probes/layer_diversity_probe.py, --layers)
     When a probe measures each transformer block's mean output change between frames (all blocks, a graph)
     Then the report has a specific-layer diversity, not only pixel scenes,
          and that specific layer or layers can be chosen on method usage or script launch
-  Scenario: One eval-and-report script                                       # todo
+  Scenario: One eval-and-report script                                       # doing: built, unit-tested, dry run OK; first real report queued
     When run_scorecard.py and scoreboard.py merge into tools/report.py
     Then after a group of runs it runs every applicable probe on every checkpoint
     And prints N/A without running a probe that does not apply (e.g. thought_influence without thoughts)
@@ -80,7 +80,7 @@ Feature: Evaluation: one report                                             # co
     And it shows a continuous estimate of the time left, in a terminal window opened on
         the training machine's screen, so the user can watch it
         (hours or days are fine; weeks or months mean the suite must be narrowed)
-  Scenario: eval_node runs the suite                                         # todo
+  Scenario: eval_node runs the suite                                         # doing: wired; checked with the first real report
     Then tools/lineage/eval_node.sh calls tools/report.py's probe suite, with the
          prediction / empowerment / curiosity probes for this work plus general-capability probes
 ```

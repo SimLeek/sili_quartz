@@ -1,6 +1,6 @@
 #!/bin/bash
 # Evaluate one lineage node after its session: scorecard vs the root (Root_g), repertoire and recurrence probes on its
-# last checkpoint. Writes ~/runs/eval/<TAG>_{scorecard,repertoire,recurrence}.jsonl. usage: eval_node.sh TAG
+# last checkpoint, then tools/report.py's probe suite. Writes ~/runs/eval/<TAG>_*.jsonl and ~/runs/report/. usage: eval_node.sh TAG
 T=$1; R=~/runs; E=$R/eval
 [ -s $R/t_$T/actor.jsonl ] || { echo "EVAL_SKIP $T (no run)"; exit 0; }
 rm -f $E/${T}_scorecard.jsonl $E/${T}_repertoire.jsonl
@@ -16,4 +16,9 @@ if [ -n "$CK" ]; then
   rm -f $E/${T}_recurrence.jsonl
   timeout 3600 python tools/probes/recurrence_probe.py --run $R/t_$T --points 8 ${KVT:+--kv-turns $KVT} --out $E/${T}_recurrence.jsonl $CK $PCK base >> $E/${T}_probe.log 2>&1
 fi
+# the report's probe suite on the node's last checkpoint (prediction / curiosity: coverage, held-out
+# prediction, per-layer diversity, the critic; general: scorecard, repertoire, recurrence, spectrum);
+# results are kept per checkpoint in ~/runs/report/results, so later reports reuse them
+cd ~/sq_dev && . ~/venv_quartz/bin/activate && PYTHONPATH=$PWD timeout 7200 python tools/report.py $T --last-only --no-open \
+  --probes coverage,held_out,layer_diversity,self_critic,spectrum >> $E/${T}_probe.log 2>&1
 echo "EVAL_DONE $T"
