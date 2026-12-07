@@ -35,7 +35,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from sili_quartz.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
+from sili_quartz.energy.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
 
 BLOCK = 64  # prompt tokens, and continuation tokens
 BATCH = 8

@@ -23,7 +23,7 @@ def _tiny():
 
 
 def test_window_from_a_snapshot_matches_the_stream_and_trains_under_checkpointing():
-    from sili_quartz.stream_state import allow_checkpointed_cache, frozen_cache, snapshot
+    from sili_quartz.streaming.stream_state import allow_checkpointed_cache, frozen_cache, snapshot
 
     model, cfg = _tiny()
     a, b = torch.randint(0, 128, (1, 40), device=DEV), torch.randint(0, 128, (1, 24), device=DEV)
@@ -65,11 +65,11 @@ def test_stream_window_reproduces_the_actors_sampled_log_probs_on_the_real_model
     from PIL import Image
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
-    from sili_quartz.gamescaling import (
+    from sili_quartz.streaming.gamescaling import (
         MINECRAFT_KEYS, MINECRAFT_RULES, PREFILL_REASONING, THINK_AFTER_END, THINK_CLOSE, THINK_OPEN, USER_TEXT,
         StreamingPolicy, action_vocab, build_system_prompt, thought_vocab,
     )
-    from sili_quartz.stream_state import snapshot, stream_window, turn_text
+    from sili_quartz.streaming.stream_state import snapshot, stream_window, turn_text
 
     proc = AutoProcessor.from_pretrained(model_dir)
     tok = proc.tokenizer
@@ -96,7 +96,7 @@ def test_stream_window_reproduces_the_actors_sampled_log_probs_on_the_real_model
     with torch.no_grad():
         logits = model(**inp).logits[0].float()
         unmasked = {k: v for k, v in inp.items() if k != "attention_mask"}
-        unmasked["past_key_values"] = __import__("sili_quartz.stream_state", fromlist=["x"]).frozen_cache(
+        unmasked["past_key_values"] = __import__("sili_quartz.streaming.stream_state", fromlist=["x"]).frozen_cache(
             snap["layers"], model.config.get_text_config(), device=DEV)
         logits_unmasked = model(**unmasked).logits[0].float()
     vocab = torch.tensor(action_vocab(tok), device=DEV)

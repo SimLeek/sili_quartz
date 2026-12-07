@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from sili_quartz.history.predictive_info import PredictiveInfo, gaussian_bc, pointwise_mi
-from sili_quartz.actor_objective import (
+from sili_quartz.rl.actor_objective import (
     Dual, participation_ratio, turn_positions,
 )
 
@@ -98,7 +98,7 @@ def test_turn_positions_on_rendered_conversation():
 
 
 def _out_energy(n_choice: int):
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     energy = ScanEnergy([ScanSite(torch.nn.Identity(), 1.0, 1.0 / n_choice, 0.0009)])
     energy.out_index = 0
@@ -106,7 +106,7 @@ def _out_energy(n_choice: int):
 
 
 def test_output_energy_passes_at_dose_zero_and_keeps_gradient():
-    from sili_quartz.actor_objective import output_energy
+    from sili_quartz.rl.actor_objective import output_energy
 
     energy = _out_energy(4)
     energy.set_dose(cost_scale=0.0, noise_scale=0.0)
@@ -121,7 +121,7 @@ def test_output_energy_passes_at_dose_zero_and_keeps_gradient():
 def test_output_energy_shuts_off_an_always_chosen_token():
     """A collapsed policy (one choice token at p ~ 1 every step) loses that token
     once its energy is drained; format columns outside `cols` are untouched."""
-    from sili_quartz.actor_objective import output_energy
+    from sili_quartz.rl.actor_objective import output_energy
 
     energy = _out_energy(4)
     energy.set_dose(cost_scale=50.0, noise_scale=0.0)
@@ -137,7 +137,7 @@ def test_output_energy_shuts_off_an_always_chosen_token():
 
 
 def test_flat_token_site_steps_over_tokens_not_rows():
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     mod = torch.nn.Identity()
     energy = ScanEnergy([ScanSite(mod, 1.0, 1.0, 0.03, flat_tokens=True)])
@@ -182,7 +182,7 @@ def test_input_tether_col_mode_matches_column_averages_and_leaves_the_rest_free(
 
 
 def test_image_means_takes_each_turns_own_image_run():
-    from sili_quartz.actor_objective import image_means
+    from sili_quartz.rl.actor_objective import image_means
 
     IMG = 99
     ids = [1, IMG, IMG, 2, 5, 3, IMG, IMG, IMG, 2, 5]
@@ -247,7 +247,7 @@ def test_chunk_tether_trains_the_layers_and_never_the_chunk_input():
 
 
 def test_input_share_is_one_for_a_copying_chunk_and_lower_otherwise():
-    from sili_quartz.actor_objective import input_share
+    from sili_quartz.rl.actor_objective import input_share
 
     x = torch.randn(1, 10, 8)
     assert torch.allclose(input_share([x, x, x], chunk=2), torch.ones(1))
@@ -256,7 +256,7 @@ def test_input_share_is_one_for_a_copying_chunk_and_lower_otherwise():
 
 
 def test_row_norm_band_pulls_rows_back_into_the_band_and_cycles_layers():
-    from sili_quartz.continual import RowNormBand
+    from sili_quartz.rl.continual import RowNormBand
 
     torch.manual_seed(0)
     lins = {f"l{i}": torch.nn.Linear(4, 3) for i in range(4)}
@@ -275,7 +275,7 @@ def test_row_norm_band_pulls_rows_back_into_the_band_and_cycles_layers():
 
 
 def test_output_tether_matches_the_last_chunks_layer_average_to_the_emitted_tokens():
-    from sili_quartz.actor_objective import OutputTether
+    from sili_quartz.rl.actor_objective import OutputTether
 
     g = torch.Generator().manual_seed(0)
     n_layers, chunk, L, d = 4, 2, 40, 6
@@ -298,7 +298,7 @@ def test_output_tether_matches_the_last_chunks_layer_average_to_the_emitted_toke
 
 
 def test_gaussian_capacity_is_zero_when_every_probe_predicts_the_same_and_grows_with_spread():
-    from sili_quartz.empowerment import gaussian_capacity
+    from sili_quartz.rl.empowerment import gaussian_capacity
 
     sigma2 = torch.ones(8)
     same = torch.randn(1, 8).repeat(4, 1)
@@ -340,8 +340,8 @@ def test_chunk_tether_can_leave_the_chunks_nearest_the_output_untouched():
 
 
 def test_energy_trace_records_the_share_of_intervened_neurons_per_position_and_drive_averages_frames():
-    from sili_quartz.actor_objective import energy_drive
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.rl.actor_objective import energy_drive
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     lin = torch.nn.Identity()
     en = ScanEnergy([ScanSite(lin, mean=1.0, cost=0.5)], decay_div=40.0)
@@ -360,7 +360,7 @@ def test_energy_trace_records_the_share_of_intervened_neurons_per_position_and_d
 
 
 def test_energy_states_round_trip_so_a_replay_starts_where_the_actor_was():
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     def fresh():
         en = ScanEnergy([ScanSite(torch.nn.Identity(), mean=1.0, cost=0.5)], decay_div=40.0)
@@ -381,7 +381,7 @@ def test_energy_states_round_trip_so_a_replay_starts_where_the_actor_was():
 
 
 def test_intervened_counts_held_shut_offs_too():
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     en = ScanEnergy([ScanSite(torch.nn.Identity(), mean=1.0, cost=0.5)], decay_div=40.0)
     en.trace_sites = {0}
@@ -394,7 +394,7 @@ def test_intervened_counts_held_shut_offs_too():
 
 
 def test_cov_control_selects_about_k_of_tokens_over_the_window_and_targets_confident_rewarded_tokens():
-    from sili_quartz.actor_objective import CovControl
+    from sili_quartz.rl.actor_objective import CovControl
 
     g = torch.Generator().manual_seed(0)
     ctl = CovControl("kl", k=0.01, window=20000)
@@ -411,7 +411,7 @@ def test_cov_control_selects_about_k_of_tokens_over_the_window_and_targets_confi
 
 
 def test_kl_cov_penalizes_only_selected_tokens_and_clip_cov_only_drops_their_gradient():
-    from sili_quartz.actor_objective import CovControl
+    from sili_quartz.rl.actor_objective import CovControl
 
     lp = torch.tensor([-0.1, -1.0, -2.0], requires_grad=True)
     old = torch.tensor([-0.5, -1.0, -1.5])
@@ -426,7 +426,7 @@ def test_kl_cov_penalizes_only_selected_tokens_and_clip_cov_only_drops_their_gra
 
 
 def test_column_averaged_energy_spreads_one_neurons_change_over_its_column():
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     def run(col):
         en = ScanEnergy([ScanSite(torch.nn.Identity(), mean=1.0, cost=0.5)], decay_div=40.0, col=col)
@@ -447,7 +447,7 @@ def test_column_averaged_energy_spreads_one_neurons_change_over_its_column():
 
 
 def test_episodic_novelty_is_low_for_a_repeated_frame_high_for_a_new_one_and_causal():
-    from sili_quartz.actor_objective import EpisodicNovelty
+    from sili_quartz.rl.actor_objective import EpisodicNovelty
 
     g = torch.Generator().manual_seed(0)
     nov = EpisodicNovelty(k=3, memory=100)
@@ -464,7 +464,7 @@ def test_episodic_novelty_is_low_for_a_repeated_frame_high_for_a_new_one_and_cau
 
 
 def test_rnd_novelty_falls_for_a_frame_the_predictor_has_trained_on():
-    from sili_quartz.actor_objective import RNDNovelty
+    from sili_quartz.rl.actor_objective import RNDNovelty
 
     torch.manual_seed(0)
     rnd = RNDNovelty(d=16, hidden=32, out=8)
@@ -481,7 +481,7 @@ def test_rnd_novelty_falls_for_a_frame_the_predictor_has_trained_on():
 
 
 def test_reward_mix_puts_drives_on_one_scale_and_passes_a_single_drive_through():
-    from sili_quartz.actor_objective import RewardMix
+    from sili_quartz.rl.actor_objective import RewardMix
 
     mix = RewardMix()
     single = {0: 5.0, 1: -2.0}
@@ -501,7 +501,7 @@ def test_reward_mix_puts_drives_on_one_scale_and_passes_a_single_drive_through()
 def test_per_token_tether_scores_columns_per_patch_against_copy():
     """Columns that equal the next frame's chunk input at each patch score ~0; the
     copy baseline is the change between frames; gradient reaches only the columns."""
-    from sili_quartz.actor_objective import PerTokenTether
+    from sili_quartz.rl.actor_objective import PerTokenTether
 
     torch.manual_seed(0)
     n_layers, chunk, d, P = 4, 2, 6, 5
@@ -529,7 +529,7 @@ def test_per_token_tether_scores_columns_per_patch_against_copy():
 def test_per_token_tether_width_columns_tie_only_group_averages():
     """col_size 8: one value per 8-neuron group; changing neurons inside a group while
     keeping its average leaves the error unchanged."""
-    from sili_quartz.actor_objective import PerTokenTether
+    from sili_quartz.rl.actor_objective import PerTokenTether
 
     torch.manual_seed(1)
     n_layers, chunk, d, P = 2, 2, 16, 4
@@ -553,7 +553,7 @@ def test_per_token_tether_mlp_units_hooks_feed_the_columns():
 
     from torch import nn
 
-    from sili_quartz.actor_objective import PerTokenTether
+    from sili_quartz.rl.actor_objective import PerTokenTether
 
     torch.manual_seed(2)
     d, width, n_layers, P = 8, 16, 2, 3
@@ -584,7 +584,7 @@ def test_per_token_tether_mlp_units_hooks_feed_the_columns():
 
 def test_per_token_tether_raw_norm_reads_relative_to_copy():
     """norm none: raw token vectors; copy's error reads 1.0 and perfect columns 0."""
-    from sili_quartz.actor_objective import PerTokenTether
+    from sili_quartz.rl.actor_objective import PerTokenTether
 
     torch.manual_seed(3)
     n_layers, chunk, d, P = 2, 2, 6, 4

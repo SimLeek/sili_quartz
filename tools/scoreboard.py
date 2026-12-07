@@ -3,7 +3,7 @@
     python tools/scoreboard.py [--runs-dir ~/runs] [RUN ...]     (default: every run with a coverage or probe row)
 
 Columns:
-  effective scenes   DIVERSITY: exp(entropy of time per scene), from tools/coverage_probe.py
+  effective scenes   DIVERSITY: exp(entropy of time per scene), from tools/probes/coverage_probe.py
                      (computed here on the CPU and cached in RUNS/diversity_cache.json when the
                      probe has not run yet)
   skill own          PREDICTION on the run's own scenes: 1 - column error / copy error,
@@ -50,7 +50,7 @@ def diversity(run_dir: Path, cache: dict, radius: float = 12.0) -> float | None:
     import numpy as np
     from PIL import Image
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "probes"))
     from coverage_probe import scenes
 
     small = np.stack([np.asarray(Image.open(f).convert("L").resize((16, 9)), dtype=np.float32).ravel()

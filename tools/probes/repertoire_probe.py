@@ -1,6 +1,6 @@
 """How collapsed is a checkpoint's policy? (evaluation only, energy off)
 
-    python tools/repertoire_probe.py --set world:RUN:0:10 --states 30 --k 4 --out r.jsonl base CK1 CK2 ...
+    python tools/probes/repertoire_probe.py --set world:RUN:0:10 --states 30 --k 4 --out r.jsonl base CK1 CK2 ...
 
 For each model (the base, or a trainer checkpoint loaded into it), on the same
 states (each with its 5 preceding decisions as history, as the actor plays),
@@ -32,17 +32,17 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
-from sili_quartz.continual import load_checkpoint  # noqa: E402
-from sili_quartz.gamescaling import (  # noqa: E402
+from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
+from sili_quartz.streaming.gamescaling import (  # noqa: E402
     ActionGrammar, GameScalingPolicy, MINECRAFT_KEYS, MINECRAFT_RULES, PREFILL_DIRECT, PREFILL_REASONING,
     THINK_AFTER_END, THINK_CLOSE, THINK_OPEN, USER_TEXT, StreamingPolicy, build_system_prompt,
 )
-from sili_quartz.stream_state import Replayer  # noqa: E402
+from sili_quartz.streaming.stream_state import Replayer  # noqa: E402
 
 
 def parse(text: str):

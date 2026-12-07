@@ -1,5 +1,5 @@
 """Plan the combination siblings from the single-drive siblings' evaluations.
-usage: python3 plan_combos.py TAG...  -> one line per combination: "COMBO <tag>|<reward>|<trainer extra>|<actor extra>".
+usage: python3 tools/lineage/planning/plan_combos.py TAG...  -> one line per combination: "COMBO <tag>|<reward>|<trainer extra>|<actor extra>".
 Only healthy singles are combined (same health gate as select_sibling.py). Energy settings cannot be combined with
 each other (one energy module), so the pool is {best healthy energy setting by coherence, episodic_int, rnd_int}:
 every pair, plus all three when all are healthy. Rewards are combined by RewardMix (standardized, equal weight)."""

@@ -3,7 +3,7 @@
 Question (2026-11-27): is episodic novelty just input-neuron energy tuned a
 certain way, and is RND a subset of energy on an internal model?
 
-**What energy computes.** From `sili_quartz/energy_scan.py` (no noise, before
+**What energy computes.** From `sili_quartz/energy/energy_scan.py` (no noise, before
 thresholds): e(t+1) = (1 − d) e(t) + C (μ − |x(t)|). Unrolled, each neuron's
 state is C Σ_{s<t} (1 − d)^{t−1−s} (μ − |x(s)|): a leaky sum of its *own*
 activity against a fixed set point. The state is per neuron. A reward

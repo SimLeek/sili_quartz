@@ -80,7 +80,7 @@ last chunk to the emitted tokens.
 probing one layer's full vector with a fitted linear readout. If a single
 layer in full carried the next frame it would both fail as a transformer
 and ignore the previous layers. Grade the columns directly
-(`tools/world_model_probe.py --events`).
+(`tools/probes/world_model_probe.py --events`).
 
 **Next-input prediction is graded on hard transitions** (planned metric).
 Sparse short events, oversampling the biggest frame changes, scored against

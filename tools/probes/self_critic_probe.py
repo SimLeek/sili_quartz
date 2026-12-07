@@ -1,6 +1,6 @@
 """Can the model itself be the energy critic? Compared with a fitted value head (GPU).
 
-    python tools/self_critic_probe.py --ref RUN --windows 200 --out sc.jsonl [CHECKPOINT]
+    python tools/probes/self_critic_probe.py --ref RUN --windows 200 --out sc.jsonl [CHECKPOINT]
 
 For W-turn windows of a recorded run (frames and the actor's actions, replayed):
 1. energy at --dose with the setpoint trace gives, per turn, the 8 layer-group
@@ -30,16 +30,16 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
-from sili_quartz.actor_objective import (  # noqa: E402
+from sili_quartz.rl.actor_objective import (  # noqa: E402
     energy_drive, image_runs, make_energy, measure_site_means, setpoint_site_weights, turn_positions,
 )
-from sili_quartz.continual import load_checkpoint  # noqa: E402
-from sili_quartz.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt, intero_text  # noqa: E402
+from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
+from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt, intero_text  # noqa: E402
 
 # a critic question: the state (frames, actions, energy reading with both ends of the scale) is in the
 # context; the answer is the expected future score on a fixed scale (0 best ... 9 worst)

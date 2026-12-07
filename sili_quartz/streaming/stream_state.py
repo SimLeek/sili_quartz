@@ -1,4 +1,8 @@
-"""Start a training window from the actor's streaming state, not from zero.
+"""Replay the streaming actor's stream: its saved state and its logged turns.
+
+Used by training (a window starts from the actor's state, not from zero) and by
+the probes (Replayer feeds a run's logged decisions through a checkpoint exactly
+as the actor fed them). Nothing here is training-only.
 
 The streaming actor carries Qwen3.5's state across every decision: the
 Gated DeltaNet layers' recurrent and conv states, and the full-attention
@@ -205,8 +209,8 @@ class Replayer:
     the Gated DeltaNet layers' state."""
 
     def __init__(self, model, processor, system: str, user_text: str, prefill: str, vocab,
-                 kv_turns: int = 5, think_ids: dict | None = None):
-        from sili_quartz.gamescaling import torch_cat_keep  # noqa: F401  (same trim as the actor)
+                 kv_turns: int | None = None, think_ids: dict | None = None, max_len: int = 8192):
+        from sili_quartz.streaming.gamescaling import torch_cat_keep  # noqa: F401  (same trim as the actor)
 
         self.model, self.proc, self.tok = model, processor, processor.tokenizer
         self.first = first_text(processor, system, user_text, prefill)
@@ -214,7 +218,8 @@ class Replayer:
         self.sink = len(self.tok(self.first.split("<|im_start|>user", 1)[0], add_special_tokens=False).input_ids)
         self.vocab = torch.as_tensor(vocab, device=model.device)
         self.vocab_index = {int(t): i for i, t in enumerate(self.vocab.tolist())}
-        self.kv_turns, self.think_ids = kv_turns, think_ids
+        # the actor's window: kv_turns turns if given, else its whole KV buffer (StreamingPolicy.window_tokens)
+        self.kv_turns, self.think_ids, self.max_len = kv_turns, think_ids, max_len
         self.types = model.config.get_text_config().layer_types
         self.reset()
 
@@ -223,7 +228,7 @@ class Replayer:
 
     @torch.no_grad()
     def step(self, row: dict, frame) -> "torch.Tensor":
-        from sili_quartz.gamescaling import torch_cat_keep
+        from sili_quartz.streaming.gamescaling import torch_cat_keep
 
         dev = self.model.device
         text = self.first if self.cache is None else self.owed + self.turn
@@ -252,7 +257,8 @@ class Replayer:
         self.turns += 1
         if self.turns == 2:
             self.per_turn = n
-        window = self.kv_turns * (self.per_turn or 300)
+        window = (self.kv_turns * (self.per_turn or 300) if self.kv_turns is not None
+                  else max(0, self.max_len - self.sink - 512))
         if self.kv_len > self.sink + window:
             for i, kind in enumerate(self.types):
                 if kind != "linear_attention":

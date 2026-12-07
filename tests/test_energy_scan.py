@@ -2,8 +2,8 @@ import pytest
 import torch
 from torch import nn
 
-from sili_quartz.energy import _apply_energy_dynamics
-from sili_quartz.energy_scan import ScanEnergy, ScanSite, energy_scan, energy_scan_reference
+from sili_quartz.energy.energy import _apply_energy_dynamics
+from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite, energy_scan, energy_scan_reference
 
 
 def _inputs(T=7, M=50, seed=0, device="cpu"):
@@ -91,7 +91,7 @@ def test_setpoint_error_pushes_quiet_neurons_up_and_busy_ones_down():
     import torch
     from torch import nn
 
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     torch.manual_seed(0)
     site = nn.Identity()
@@ -116,7 +116,7 @@ def test_kernel_c_matches_reference():
     import pytest
     import torch
 
-    from sili_quartz import energy_scan as es
+    from sili_quartz.energy import energy_scan as es
 
     if es.triton is None or not torch.cuda.is_available():
         pytest.skip("needs CUDA + triton")
@@ -137,7 +137,7 @@ def test_setpoint_trace_is_the_mean_distance_from_the_setpoint():
     import torch
     from torch import nn
 
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     site = nn.Identity()
     en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=0.0)
@@ -156,7 +156,7 @@ def test_setpoint_trace_is_the_mean_distance_from_the_setpoint():
 
 
 def test_setpoint_site_weights_peak_in_the_middle():
-    from sili_quartz.actor_objective import setpoint_site_weights
+    from sili_quartz.rl.actor_objective import setpoint_site_weights
 
     w = setpoint_site_weights(24, "middle")
     assert len(w) == 48 and w[11] > w[0] and w[11] > w[23] and w[11] == w[24 + 11]
@@ -167,7 +167,7 @@ def test_effects_off_accumulates_without_changing_outputs():
     import torch
     from torch import nn
 
-    from sili_quartz.energy_scan import ScanEnergy, ScanSite
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     site = nn.Identity()
     en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)

@@ -40,14 +40,14 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
-from sili_quartz.actor_objective import turn_positions  # noqa: E402
-from sili_quartz.continual import load_checkpoint  # noqa: E402
-from sili_quartz.gamescaling import (  # noqa: E402
+from sili_quartz.rl.actor_objective import turn_positions  # noqa: E402
+from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
+from sili_quartz.streaming.gamescaling import (  # noqa: E402
     KEY_VOCAB, MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, action_vocab, build_system_prompt,
 )
 

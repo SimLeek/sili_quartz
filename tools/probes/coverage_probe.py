@@ -1,6 +1,6 @@
 """Coverage: how many different scenes a run saw, how well its predictor predicts them, and the product.
 
-    python tools/coverage_probe.py --run RUN [--checkpoint CK|base|auto] --out cov.jsonl
+    python tools/probes/coverage_probe.py --run RUN [--checkpoint CK|base|auto] --out cov.jsonl
 
 The goal is a next-input predictor that is good across many situations (usable later
 for other RL such as empowerment), so "played normally" is not the score:
@@ -37,14 +37,14 @@ import numpy as np
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
-from sili_quartz.actor_objective import image_runs, turn_positions  # noqa: E402
-from sili_quartz.continual import load_checkpoint  # noqa: E402
-from sili_quartz.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
+from sili_quartz.rl.actor_objective import image_runs, turn_positions  # noqa: E402
+from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
+from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
 
 
 def scenes(small: np.ndarray, radius: float) -> list[int]:

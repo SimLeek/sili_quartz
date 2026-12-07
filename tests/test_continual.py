@@ -3,7 +3,7 @@ import time
 import torch
 from torch import nn
 
-from sili_quartz.continual import ContinualLoRA, SyncApplier, WeightSync, direct_params, sync_tensors, target_linears
+from sili_quartz.rl.continual import ContinualLoRA, SyncApplier, WeightSync, direct_params, sync_tensors, target_linears
 
 
 def _model(seed=0):
@@ -110,7 +110,7 @@ def test_load_checkpoint_round_trips_the_trainers_saved_tensors(tmp_path):
     import torch
     from torch import nn
 
-    from sili_quartz.continual import load_checkpoint
+    from sili_quartz.rl.continual import load_checkpoint
 
     src, dst = nn.Sequential(nn.Linear(3, 4), nn.LayerNorm(4)), nn.Sequential(nn.Linear(3, 4), nn.LayerNorm(4))
     with torch.no_grad():

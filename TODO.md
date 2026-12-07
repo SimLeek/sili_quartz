@@ -117,7 +117,7 @@ even a small dose of neuron energy RL in the model that *generates* the data
 (per-neuron temperature, not token temperature) stops the collapse.
 Not stochastic annealing: that rescues the optimizer state in self-training.
 
-1. **Torch energy: done (PR #6, `sili_quartz/energy.py`, parity-tested).** Port sili's `EnergyDynamics` (sili__new `sili/energy.py`;
+1. **Torch energy: done (PR #6, `sili_quartz/energy/energy.py`, parity-tested).** Port sili's `EnergyDynamics` (sili__new `sili/energy.py`;
    the older torch version is behind it). Mostly a library rename sili → torch.
    The one real difference: sili's `abs` backward has slope 1 at exactly 0
    (`sili/cpu.py` `abs_backward`, so neurons can wake from zero), torch's has 0.
@@ -201,7 +201,7 @@ auxiliary-loss-free MoE load balancing (a per-expert bias, nudged by load).
   deferred. Plain top-k + penalty is still biased: each row learns at a rate
   set by how often it is picked, which the penalty only evens out.
 - **The same mechanism as energy:** it is EnergyDynamics' activation cost applied
-  to *being selected*. The torch port (`sili_quartz/energy.py`) may drive it as is.
+  to *being selected*. The torch port (`sili_quartz/energy/energy.py`) may drive it as is.
 
 **Test:** the e-BPTT credit sweep with two added arms, (1) |G| top-k + penalty
 and (2) penalty-shaped sampling divided by p, against noise p = .25, |G| top-k
@@ -216,7 +216,7 @@ small MQAR recurrent transformer models.
    writes small bursts all day, which on a laptop drive's default APM 128
    means a head unload/load per burst. Bee's ST2000LM007 hit 617,787 load
    cycles (rated ~600k) and threw a device fault on a cache flush (root fs
-   went read-only, queue 26 lost a run). `sudo bash tools/disk_no_park.sh`
+   went read-only, queue 26 lost a run). `sudo bash tools/setup/hdd/disk_no_park.sh`
    sets APM 254 now and at every boot (udev rule); applied on Bee
    2026-12-01 (load cycles 617,787 at 02:32 UTC: check it stays flat).
    An SSD for `~/runs` is still the better fix when there is one.
@@ -460,6 +460,8 @@ reflex add-on is viable; if not, a latency-reduction plan: better hardware,
 and FPGA accelerators with direct IO access (owned), which can also hold a
 large supermimic model (many trained fast responses). Size the supermimic
 model first.
+The supermimic replaces `PipelinedExecutor`'s action queue
+(`sili_quartz/streaming/gamescaling.py`), which stands in for it today.
 
 ## Backlog (not blockers)
 

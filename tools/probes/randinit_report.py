@@ -1,5 +1,5 @@
 """Random-init checks: each trained node against the same random start with no training.
-usage: python3 randinit_report.py CONTROL TRAINED [TRAINED...] -> the scorecard trend, coherence, keys, k80 and game
+usage: python3 tools/probes/randinit_report.py CONTROL TRAINED [TRAINED...] -> the scorecard trend, coherence, keys, k80 and game
 rates of each, so improvement *from the random start* is visible (the base model is behaviour-cloned and near optimal,
 so beating it is not the test here)."""
 import json, os, sys

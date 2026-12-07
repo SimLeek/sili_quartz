@@ -1,6 +1,6 @@
 """Does LoRA training concentrate the weight change in a few directions? (evaluation, weights only, CPU)
 
-    python tools/spectrum_probe.py --out s.jsonl CK1 CK2 ...
+    python tools/probes/spectrum_probe.py --out s.jsonl CK1 CK2 ...
 
 For every Linear in the language model's layers, against the base weights W0:
 - rel_change = ||W - W0|| / ||W0||;
@@ -26,9 +26,9 @@ from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from sili_quartz.continual import load_checkpoint  # noqa: E402
+from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
 
 PAT = re.compile(r"language_model\.layers\.\d+\..*\.weight$")
 

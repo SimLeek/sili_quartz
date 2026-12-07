@@ -31,7 +31,7 @@ Before designing a controller, this pass asks three things:
 ## 1.2 What our energy is, in plain mechanism terms
 
 Each neuron keeps a scalar energy *e*, updated every step from its output *h*
-(`sili_quartz/energy.py`, a port of sili `EnergyDynamics`):
+(`sili_quartz/energy/energy.py`, a port of sili `EnergyDynamics`):
 
     e ← e·(1 − decay) + drive + noise − activation_cost·|h|
 
@@ -669,7 +669,7 @@ Two tracks, set by what extrinsic signal exists:
 
 | Part | What it computes | Used by |
 |---|---|---|
-| Energy | fixed: `sili_quartz/energy.py` with `energy_hooks.py` | all |
+| Energy | fixed: `sili_quartz/energy/energy.py` with `energy_hooks.py` | all |
 | Effect meter | KL(p_energy ‖ p_clean) on next-step outputs, on sampled steps | P1, P2 |
 | Surprise meter | running −log p of the model's own output | P0b, P1 |
 | Learning-progress meter | short- and long-window drop in loss | P2 |

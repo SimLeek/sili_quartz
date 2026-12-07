@@ -28,7 +28,7 @@ import copy
 import torch
 from torch import Tensor
 
-from sili_quartz.gamescaling import PREFILL_DIRECT, USER_TEXT
+from sili_quartz.streaming.gamescaling import PREFILL_DIRECT, USER_TEXT
 
 
 def gaussian_capacity(preds: Tensor, sigma2: Tensor) -> Tensor:

@@ -1,9 +1,0 @@
-// The agent plays on this desktop as user Bee; nothing it does there may power off, reboot,
-// suspend or hibernate the machine (it powered Bee off through the logout dialog on 2026-11-29).
-// Root (sudo poweroff, system services) is not affected: polkit is not consulted for root.
-polkit.addRule(function(action, subject) {
-    if (subject.user == "Bee" &&
-        /^org\.freedesktop\.login1\.(power-off|reboot|halt|suspend|hibernate|hybrid-sleep|suspend-then-hibernate)/.test(action.id)) {
-        return polkit.Result.NO;
-    }
-});

@@ -8,11 +8,11 @@ import pytest
 import torch
 from torch import nn
 
-from sili_quartz.controllers import (
+from sili_quartz.energy.controllers import (
     ENGAGEMENT_AT_ZERO, ENGAGEMENT_NEUTRAL, LEVEL_LIMIT, EffectMeter, Mirostat, ProgressMeter, SurpriseMeter,
     effect_kl, engagement, make_controller,
 )
-from sili_quartz.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
+from sili_quartz.energy.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
 
 DEVICE = os.environ.get("SQ_DEVICE", "cpu")
 DIM, VOCAB = 24, 50

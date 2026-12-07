@@ -37,8 +37,8 @@ from transformers import AutoTokenizer, Qwen3_5Config, Qwen3_5ForCausalLM
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import model_collapse as mc  # noqa: E402
 
-from sili_quartz.controllers import EffectMeter, Mirostat, SurpriseMeter, make_controller  # noqa: E402
-from sili_quartz.energy_hooks import NeuronEnergy  # noqa: E402
+from sili_quartz.energy.controllers import EffectMeter, Mirostat, SurpriseMeter, make_controller  # noqa: E402
+from sili_quartz.energy.energy_hooks import NeuronEnergy  # noqa: E402
 
 WARM, TAIL = 128, 256
 P0C_SITES, P0C_COSTS, DECAY_DIV = ("mlp", "attn"), (0.03, 0.01), 40

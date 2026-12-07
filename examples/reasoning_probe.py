@@ -21,7 +21,7 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-from sili_quartz.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, build_system_prompt, reasoning_probe
+from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, build_system_prompt, reasoning_probe
 
 
 def main() -> None:

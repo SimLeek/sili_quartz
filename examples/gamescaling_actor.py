@@ -41,8 +41,8 @@ import numpy as np
 import torch
 from PIL import Image
 
-from sili_quartz.stream_state import snapshot as stream_snapshot
-from sili_quartz.gamescaling import (
+from sili_quartz.streaming.stream_state import snapshot as stream_snapshot
+from sili_quartz.streaming.gamescaling import (
     MINECRAFT_KEYS, MINECRAFT_RULES, GameScalingPolicy, PipelinedExecutor, RobonetExecutor, StreamingPolicy,
     build_system_prompt, intero_text, parse_action,
 )
@@ -77,14 +77,14 @@ def save_stream(snap: dict, path: Path, old: Path) -> None:
 
 
 def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, temperature: float,
-                fast: bool = True, session_turns: int = 30, init: Path | None = None, think_tokens: int = 0,
+                fast: bool = True, init: Path | None = None, think_tokens: int = 0,
                 kv_turns: int | None = None, intero: bool = False):
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     processor = AutoProcessor.from_pretrained(model_dir)
     model = Qwen3_5ForConditionalGeneration.from_pretrained(model_dir, dtype=dtype).to(device).eval()
     if init is not None:
-        from sili_quartz.continual import load_checkpoint
+        from sili_quartz.rl.continual import load_checkpoint
 
         print(f"init: {load_checkpoint(model, init)} tensors from {init}", flush=True)
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
@@ -196,10 +196,10 @@ def main():
         policy = ReplayRandomPolicy(a.random_from, a.seed)
     else:
         policy = load_policy(a.model, a.device, getattr(torch, a.dtype), a.history, a.temperature,
-                             fast=not a.slow, session_turns=0 if a.slow else 30, init=a.init,
+                             fast=not a.slow, init=a.init,
                              think_tokens=a.think_tokens, kv_turns=a.kv_turns, intero=a.intero)
     if a.grammar and not a.random_from:
-        from sili_quartz.gamescaling import ActionGrammar
+        from sili_quartz.streaming.gamescaling import ActionGrammar
 
         policy.grammar = ActionGrammar(policy.tok, policy.vocab, policy.max_new_tokens)
     client = make_client()
@@ -210,7 +210,7 @@ def main():
         time.sleep(0.05)
     energy = applier = saver = None
     if a.energy:
-        from sili_quartz.actor_objective import (choice_columns, decoder_attn_post, make_energy,
+        from sili_quartz.rl.actor_objective import (choice_columns, decoder_attn_post, make_energy,
                                                  measure_io_means, measure_site_means, output_energy)
 
         frame0 = Image.fromarray(client.frame)
@@ -235,7 +235,7 @@ def main():
             means_path = a.dose_file.parent / "energy_means.json"
             means_path.write_text(json.dumps({"mlp": mlp_means, "attn": attn_means, "io": io_means}))
     if a.sync_dir:
-        from sili_quartz.continual import SyncApplier
+        from sili_quartz.rl.continual import SyncApplier
 
         tied = {"lm_head.weight", "model.language_model.embed_tokens.weight"}
         applier = SyncApplier(policy.model, a.sync_dir, per_call=16, delete_applied=True,

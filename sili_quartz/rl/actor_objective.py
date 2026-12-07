@@ -39,8 +39,8 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from sili_quartz.energy_hooks import mean_abs_outputs
-from sili_quartz.energy_scan import ScanEnergy, ScanSite
+from sili_quartz.energy.energy_hooks import mean_abs_outputs
+from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
 # --- energy sites (same as the P0c runs: MLP activation and attention output per layer) ---
 

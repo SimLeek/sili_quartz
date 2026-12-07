@@ -7,7 +7,7 @@ import torch
 
 
 def _probe():
-    path = Path(__file__).resolve().parents[1] / "tools" / "world_model_probe.py"
+    path = Path(__file__).resolve().parents[1] / "tools" / "probes" / "world_model_probe.py"
     spec = importlib.util.spec_from_file_location("world_model_probe", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

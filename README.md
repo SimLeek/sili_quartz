@@ -49,6 +49,18 @@ no arm is ruled out, and all are being ported to sili. poly2 was dropped: with o
 stalls at full size and at rank 16, and rank 16 alone fails to start on 1 of 2
 seeds. `docs/results/` has the tables.
 
+## Entry points
+
+- **`tools/minecraft.py`**: the entry point for every track that plays a game: stops,
+  resets and launches Minecraft (`launch`, `session`, `stop`), and watches robonet for
+  hangs. The actor (`examples/gamescaling_actor.py`) and trainer
+  (`examples/gamescaling_trainer.py`) run against it.
+- **`tools/run_queue.py`**: the GPU job queue (order, GPUs, dependencies).
+- **`tools/probes/`**: the checkpoint probes; **`tools/scoreboard.py`**: the standard table.
+- **`examples/train_recall.py`**: the memory-family recall task.
+- Intrinsic RL work: [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md); write-up in
+  [docs/energy-controller/](docs/energy-controller/README.md).
+
 ## Layout
 
 ```
@@ -61,6 +73,15 @@ sili_quartz/models/
   common.py        shared Block + one segment mask
   *_sili.py        (planned) the same models on sili kernels, same tests
 sili_quartz/tasks/recall.py    key-value recall with a gap; honest baseline; leak check
+sili_quartz/energy/            per-neuron energy (dynamics, scan version, hooks), dose controllers
+sili_quartz/rl/                actor objectives (input prediction, rewards), empowerment, continual LoRA
+sili_quartz/streaming/         the streaming GameScaling policy; replay of its stream
+sili_quartz/utils/             support libraries (fast decoding)
+sili_quartz/history/           methods that lost a tournament, still importable for old runs
+history/                       finished scripts (old queues, retired probes)
+tools/probes/                  checkpoint probes (prediction, repertoire, recurrence, critic, ...)
+tools/lineage/                 track A evolution: eval_node.sh, selection, planning/
+tools/setup/, tools/gpu/, tools/agent_safety/   machine setup for a training box
 examples/                      train_recall.py --family …, capacity_sweep.py
 tools/run_batches.py           integration batches across the 3 GPUs under tools/gpu_guard.sh
 docs/PROPERTIES.md             what a working model must do, sourced, mapped to tests

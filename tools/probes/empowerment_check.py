@@ -4,7 +4,7 @@ higher, and only once the tether has trained: on an untrained tether the
 probe predictions also carry the probe's own action text, so every screen
 reads as spurious control.
 
-    python tools/empowerment_check.py --calib RUN --first 600 \
+    python tools/probes/empowerment_check.py --calib RUN --first 600 \
         --set world:RUN_A:0:10 --set pause:RUN_B:40:100 [--checkpoint CK] --out e.jsonl
 
 1. Calibration: the chunk tether's banks are filled by running the model over
@@ -28,16 +28,16 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
-from sili_quartz.actor_objective import image_runs, turn_positions  # noqa: E402
+from sili_quartz.rl.actor_objective import image_runs, turn_positions  # noqa: E402
 from sili_quartz.history.global_tethers import ChunkTether  # noqa: E402
-from sili_quartz.continual import load_checkpoint  # noqa: E402
-from sili_quartz.empowerment import state_empowerment  # noqa: E402
-from sili_quartz.gamescaling import (  # noqa: E402
+from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
+from sili_quartz.rl.empowerment import state_empowerment  # noqa: E402
+from sili_quartz.streaming.gamescaling import (  # noqa: E402
     ACTION_END, MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt,
 )
 

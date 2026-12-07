@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from sili_quartz.energy import EnergyDynamics, abs_slope1_at_zero
+from sili_quartz.energy.energy import EnergyDynamics, abs_slope1_at_zero
 
 DEVICE = os.environ.get("SQ_DEVICE", "cpu")
 N = 128

@@ -1,6 +1,6 @@
 """Do the model's thoughts change its actions? (evaluation only)
 
-    python tools/thought_influence.py --set world:RUN:0:10 --set pause:RUN:40:100 --states 16 --out t.jsonl
+    python tools/probes/thought_influence.py --set world:RUN:0:10 --set pause:RUN:40:100 --states 16 --out t.jsonl
 
 Per state (one frame from a run's replay, no history: with past turns the
 model copies their empty thought blocks):
@@ -27,12 +27,12 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 
 from gamescaling_trainer import read_rows  # noqa: E402
 
-from sili_quartz.gamescaling import (  # noqa: E402
+from sili_quartz.streaming.gamescaling import (  # noqa: E402
     ACTION_END, MINECRAFT_KEYS, MINECRAFT_RULES, PREFILL_DIRECT, PREFILL_REASONING, USER_TEXT, build_system_prompt,
 )
 

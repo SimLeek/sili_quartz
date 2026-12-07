@@ -339,7 +339,7 @@ smallest controller that sets the dose, working before 3 and 4.
     persistent intent. **The thought length is a knob to test** (user: 5-8
     tokens, "maybe a few more"): sweep it, e.g. 8 / 16 / 32 tokens, and report
     worst-case regret across the range rather than one tuned value.
-    First: `tools/thought_influence.py` measures whether the
+    First: `tools/probes/thought_influence.py` measures whether the
     base model's thoughts change its actions at all.
   - Keeping the output repertoire under RL (user, 2026-11-27; A2c collapsed to
     one key): Clip-Cov / KL-Cov built (`--cov`). Next ideas, all knowing the
@@ -357,7 +357,7 @@ smallest controller that sets the dose, working before 3 and 4.
       fan-in overlaps the other tokens' (and the shared non-token neurons'),
       and consolidate the exclusive part. Related: lateral inhibition, and the
       channel-orthogonality penalty from sili_peridot's rank control.
-  - Every arm is scored by `tools/world_model_probe.py`: ridge from the
+  - Every arm is scored by `tools/probes/world_model_probe.py`: ridge from the
     trained state to the untouched model's next-frame input on one fixed
     reference replay, against copy and current-frame baselines.
 
@@ -408,7 +408,7 @@ thoughts + state + long KV}; Root_g is the probe's control (`svd_select.py
       `--stream-state` (latency added, snapshot copy cost, disk ring)
 - [ ] queue 26 script, smoke-gated, auto-start
 
-### Grading recurrence (`tools/recurrence_probe.py`, to build)
+### Grading recurrence (`tools/probes/recurrence_probe.py`, to build)
 
 Offline replay of a run's frames through a checkpoint on the streaming policy,
 on the trained checkpoint and the base (control):

@@ -27,7 +27,7 @@ why.
 
 | Part | Choice | Status |
 |---|---|---|
-| Energy | `sili_quartz/energy.py`, `energy_hooks.py` (MLP and attention sites, decay = drive/40) | built |
+| Energy | `sili_quartz/energy/energy.py`, `energy_hooks.py` (MLP and attention sites, decay = drive/40) | built |
 | Effect meter | KL(p_energy ‖ p_clean) on next-step outputs, from a clean pass on a sampled subset of steps | to build |
 | Surprise meter | running −log p of the model's own output | to build |
 | Learning-progress meter | drop in loss over a short and a long window | to build |
@@ -255,7 +255,7 @@ the single P40; staged, below).
      Plan2Explore models stay separate (architecture 2).
 
 **Which arms combine (user, 2026-11-26: ask this after the screen).** The
-arms are not all alternatives. As built (`sili_quartz/actor_objective.py`,
+arms are not all alternatives. As built (`sili_quartz/rl/actor_objective.py`,
 `examples/gamescaling_trainer.py`) they fall into three groups:
 - *The information term:* A1 (past = state + action), A1−act (state only),
   A2 (action only), A3 (region A → region B). They can be summed, and two are
@@ -417,7 +417,7 @@ the user can do (account, internet window, review).
 
 | Step | Owner | What | Done when |
 |---|---|---|---|
-| P.1 | me | **Effect meter**: KL(p_energy ‖ p_clean) on a sampled subset of steps, with a clean pass sharing the same cache | **done** (`sili_quartz/controllers.py`, `NeuronEnergy.disabled()`/`set_dose()`): KL is 0 with energy off, rises with cost, clean-pass time logged |
+| P.1 | me | **Effect meter**: KL(p_energy ‖ p_clean) on a sampled subset of steps, with a clean pass sharing the same cache | **done** (`sili_quartz/energy/controllers.py`, `NeuronEnergy.disabled()`/`set_dose()`): KL is 0 with energy off, rises with cost, clean-pass time logged |
 | P.2 | me | **Surprise meter** (running −log p of own output) and **learning-progress meter** (short- and long-window drop in loss) | **done**: progress is in noise units (noise from first differences, so a trend is not noise) |
 | P.3 | me | **Controllers**: P1, P1a, P1b, P2, P2a, P2+A, and the ×R/D variants, each a small class that reads the meters and sets energy's cost, noise and drive | **done**: two-sided, bounded, NaN-safe; P2 lowers δ while the loss falls and re-melts on a floor. Engagement's short-term utility is taken *relative to the long-term trend* (read literally, steady progress would read as disengaged), and the neutral engagement is its value at 2 noise units of long-term progress (≈0.44), so a loss floor (0.25) re-melts |
 | P.4 | me | **Mirostat baseline** (P0b), from the paper's algorithm 1 | test: observed surprise tracks τ on GameScaling's text head |

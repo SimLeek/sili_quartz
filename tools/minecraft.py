@@ -6,6 +6,8 @@
     python tools/minecraft.py reset             # world back to its seed, fresh player
     python tools/minecraft.py launch [--windowed] [--wait 240]
     python tools/minecraft.py session           # stop, reset world, restore settings, launch
+    python tools/minecraft.py session --world-template "Test Chamber"
+                                                # same, but play a fresh full copy of a built world
     python tools/minecraft.py save-settings     # once: options + mod settings as the template
     python tools/minecraft.py restore-settings  # put them back (game stopped)
     python tools/minecraft.py stats             # evaluation only: per-player statistics
@@ -21,6 +23,13 @@ A reset never keeps anything the game wrote: the template is level.dat with
 the player removed and the clock at 0, plus datapacks/ and serverconfig/;
 Minecraft regenerates terrain from the seed and spawns a new player at the
 world spawn.
+
+--world-template NAME (launch, session, watch) plays a built world instead, e.g. a
+test chamber: the first use copies saves/NAME whole (terrain, builds, player) to
+MC_TEMPLATE_DIR/worlds/NAME; every launch or session then copies that template to
+saves/"NAME (agent copy)" and plays the copy, so the original is never touched and
+each session starts from the same state. watch needs the same flag to relaunch the
+copy (it does not re-copy).
 """
 
 from __future__ import annotations
@@ -43,6 +52,7 @@ WORLD = os.environ.get("MC_WORLD", "World 1")
 GAME = PRISM / "instances" / INSTANCE / "minecraft"
 TEMPLATE = Path(os.environ.get("MC_TEMPLATE_DIR", Path.home() / "mc_templates")) / WORLD
 KEEP = ("level.dat", "datapacks", "serverconfig", "icon.png")
+WORLD_TEMPLATES = Path(os.environ.get("MC_TEMPLATE_DIR", Path.home() / "mc_templates")) / "worlds"
 SETTINGS_TEMPLATE = Path(os.environ.get("MC_SETTINGS_DIR", Path.home() / "mc_templates" / "settings"))
 # Game options and mod settings the agent can change from inside the game.
 SETTINGS = ("options.txt", "optionsof.txt", "optionsshaders.txt", "config", "defaultconfigs", "xaero")
@@ -136,6 +146,30 @@ def reset() -> None:
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(TEMPLATE, dst)
+
+
+def use_world_template(name: str, fresh: bool = True) -> str:
+    """Play a full copy of the built world `name`: template it on first use, then (fresh) copy the
+    template to saves/"<name> (agent copy)". Sets WORLD to the copy and returns its name."""
+    global WORLD
+    tpl = WORLD_TEMPLATES / name
+    if not tpl.exists():
+        src = GAME / "saves" / name
+        if not src.is_dir():
+            sys.exit(f"no world {src} and no template {tpl}")
+        if game_pids():
+            sys.exit("stop the game first (the template is copied from a closed world)")
+        tpl.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, tpl, ignore=shutil.ignore_patterns("session.lock"))
+    WORLD = f"{name} (agent copy)"
+    dst = GAME / "saves" / WORLD
+    if fresh:
+        if game_pids():
+            sys.exit("stop the game first")
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(tpl, dst, ignore=shutil.ignore_patterns("session.lock"))
+    return WORLD
 
 
 def _per_world(path: Path) -> bool:
@@ -484,7 +518,11 @@ def main() -> None:
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--windowed", action="store_true")
     ap.add_argument("--wait", type=float, default=240.0)
+    ap.add_argument("--world-template", default=None, metavar="NAME",
+                    help="launch/session/watch: play a fresh full copy of the built world NAME (see above)")
     a = ap.parse_args()
+    if a.world_template and a.cmd not in ("launch", "session", "watch"):
+        sys.exit("--world-template applies to launch, session and watch")
     if a.cmd == "status":
         print(json.dumps(status()))
     elif a.cmd == "stop":
@@ -495,10 +533,15 @@ def main() -> None:
         reset()
         print(json.dumps({"reset": WORLD}))
     elif a.cmd == "launch":
+        if a.world_template:
+            use_world_template(a.world_template)
         print(json.dumps(launch(a.windowed, a.wait)))
     elif a.cmd == "session":
         stop()
-        reset()
+        if a.world_template:
+            use_world_template(a.world_template)
+        else:
+            reset()
         if SETTINGS_TEMPLATE.exists():
             restore_settings()
         print(json.dumps(launch(a.windowed, a.wait)))
@@ -510,6 +553,8 @@ def main() -> None:
     elif a.cmd == "stats":
         print(json.dumps(stats()))
     elif a.cmd == "watch":
+        if a.world_template:
+            use_world_template(a.world_template, fresh=False)
         watch(wait_s=a.wait)
 
 

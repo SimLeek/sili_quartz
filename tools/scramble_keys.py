@@ -23,7 +23,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sili_quartz.gamescaling import KEY_VOCAB, action_vocab  # noqa: E402
+from sili_quartz.streaming.gamescaling import KEY_VOCAB, action_vocab  # noqa: E402
 
 
 def main() -> None:
@@ -39,7 +39,7 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(a.model)
     model = Qwen3_5ForConditionalGeneration.from_pretrained(a.model, dtype=torch.float32)
     if a.init is not None:
-        from sili_quartz.continual import load_checkpoint
+        from sili_quartz.rl.continual import load_checkpoint
 
         load_checkpoint(model, a.init)
     vocab = action_vocab(tok)

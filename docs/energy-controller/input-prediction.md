@@ -71,7 +71,7 @@ Pass: the bar above on chunk 1, copy stable; chunks 2-3 not drifting.
 the best predictor, the predictor on its own learning rate. Track column vs
 copy error per patch over the session, plus the game scorecard.
 
-**C. Score it in evaluation**: `tools/world_model_probe.py --events --tokens`
+**C. Score it in evaluation**: `tools/probes/world_model_probe.py --events --tokens`
 scores the per-patch columns (built, being tested); next: add it to `eval_node.sh` and as a metric
 in `svd_select.py` (copy-relative error on the most-changed patches, per
 chunk), and rescore the existing nodes.

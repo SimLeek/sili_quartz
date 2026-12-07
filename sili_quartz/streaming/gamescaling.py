@@ -335,18 +335,15 @@ class GameScalingPolicy:
     Qwen3_5ForConditionalGeneration and its processor (the checkpoint's own
     chat template).
 
-    session_turns > 0 keeps the KV cache across decisions: each turn only the
-    new user turn (one frame) is run through the model, at the positions it
-    has in the full conversation. The conversation then grows past
-    history_len; after session_turns decisions (or whenever the cache no
-    longer matches the rendered conversation) it starts over from the last
-    history_len turns. session_turns = 0: every call re-reads the last
-    history_len turns (the model card's setup).
+    Every call re-reads the last history_len turns (the model card's setup).
+    There is no chunked session cache: rebuilding a cache part-way through
+    play would put PPO's log-probs across a rebuilt cache. StreamingPolicy
+    carries the state across decisions instead.
     """
 
     def __init__(self, model, processor, system_prompt: str, history_len: int = 5,
                  reasoning: bool = False, temperature: float = 1.0, max_new_tokens: int | None = None,
-                 session_turns: int = 0, generator=None, fast_decode: bool = False, max_len: int = 16384,
+                 generator=None, fast_decode: bool = False, max_len: int = 16384,
                  think_tokens: int = 0):
         self.model, self.processor, self.system = model, processor, system_prompt
         self.history_len = history_len
@@ -357,12 +354,11 @@ class GameScalingPolicy:
         self.logit_post = None  # callable(logits) -> logits before sampling, e.g. output energy
         self.grammar = None  # ActionGrammar: sample only completions that parse
         self.max_new_tokens = max_new_tokens or (2048 if reasoning else 64)
-        self.session_turns = session_turns
         self.generator = generator
         self.tok = processor.tokenizer
         self.decoder = None
         if fast_decode:
-            from sili_quartz.fast_decode import GraphDecoder
+            from sili_quartz.utils.fast_decode import GraphDecoder
 
             self.vocab = action_vocab(self.tok)
             ids = list(self.vocab)  # the decoder's head: the action vocabulary first, then thought words
@@ -405,7 +401,6 @@ class GameScalingPolicy:
         self.cache_ids: list[int] = []
         self.grids: list = []  # image_grid_thw rows of the images in the cache
         self.mm_types: list[int] = []
-        self.session_count = 0
 
     def messages(self, frame, turns=None) -> list[dict]:
         turns = self.history if turns is None else turns
@@ -439,19 +434,10 @@ class GameScalingPolicy:
         """Feed the model whatever the cache lacks. Returns the last logits."""
         import torch
 
-        session_turns = self.turns if self.session_turns else self.history
-        full_text = self._render(self.messages(frame, session_turns))
-        reuse = (self.session_turns and self.cache is not None and self.session_count < self.session_turns
-                 and full_text.startswith(self.cache_text))
-        if not reuse:
-            self._reset_session()
-            session_turns = self.history
-            full_text = self._render(self.messages(frame, session_turns))
-            frames = [f for f, _ in session_turns] + [frame]
-            suffix_text = full_text
-        else:
-            frames = [frame]
-            suffix_text = full_text[len(self.cache_text):]
+        self._reset_session()
+        full_text = self._render(self.messages(frame, self.history))
+        frames = [f for f, _ in self.history] + [frame]
+        suffix_text = full_text
         inputs = self.processor(text=[suffix_text], images=frames, return_tensors="pt").to(self.model.device)
         new_ids = inputs["input_ids"][0].tolist()
         start = len(self.cache_ids)
@@ -466,7 +452,7 @@ class GameScalingPolicy:
         )
         self.cache = out.past_key_values
         self.cache_text = full_text
-        self.last_reused, self.last_new_tokens = bool(reuse), len(new_ids)
+        self.last_reused, self.last_new_tokens = False, len(new_ids)
         self.last_prompt_tokens = len(self.cache_ids)
         return out.logits[:, -1]
 
@@ -574,9 +560,7 @@ class GameScalingPolicy:
         else:
             content = NOOP_TEXT
         self.turns.append((frame, content))
-        self.session_count += 1
-        if not self.session_turns:
-            self.turns = self.turns[-self.history_len:]
+        self.turns = self.turns[-self.history_len:]
         self.last_seconds = time.perf_counter() - t0
         return action, completion
 
@@ -604,7 +588,7 @@ class StreamingPolicy(GameScalingPolicy):
         self.intero = intero  # put the energy reading (intero_text) after each frame; set before rendering
         self.intero_text = intero_text([1.0] * 8)
         super().__init__(model, processor, system_prompt, history_len=history_len, temperature=temperature,
-                         max_new_tokens=max_new_tokens, session_turns=0, generator=generator,
+                         max_new_tokens=max_new_tokens, generator=generator,
                          fast_decode=True, max_len=max_len, think_tokens=think_tokens)
         from PIL import Image
 
@@ -633,8 +617,18 @@ class StreamingPolicy(GameScalingPolicy):
         return [i for i, t in enumerate(self.decoder.types) if t != "linear_attention"]
 
     def window_tokens(self) -> int:
-        """The attention KV kept after each decision, besides the sink (tokens)."""
-        return self.kv_window or ((self.kv_turns or self.history_len) * (self.per_turn or 300))
+        """The attention KV kept after each decision, besides the sink (tokens).
+
+        kv_window (tokens) or kv_turns (turns) override it; otherwise the window
+        fills the decoder's whole KV buffer (max_len minus the sink and the
+        decoder's 512-token decoding margin), so the memory the GPU already holds
+        for it is used instead of clipping early.
+        """
+        if self.kv_window is not None:
+            return self.kv_window
+        if self.kv_turns is not None:
+            return self.kv_turns * (self.per_turn or 300)
+        return max(0, self.decoder.max_len - self.sink - 512)
 
     def _trim(self) -> None:
         window = self.window_tokens()
@@ -825,7 +819,12 @@ class PipelinedExecutor(RobonetExecutor):
     """Plays chunks on its own thread, back to back, while the caller
     computes the next one. If the next chunk is late, the last step's keys
     stay held (a step lasts until the next one begins). Records, per chunk,
-    when its frame was captured and when its first step ran."""
+    when its frame was captured and when its first step ran.
+
+    Queuing actions suits a model that takes 0.2 s or more per decision. It is
+    the stand-in for a fast reflex model such as SuperMimic (many trained fast
+    responses between the slow model's decisions), which should replace it
+    (TODO.md, Latency)."""
 
     def __init__(self, client, step_s: float = 1.0 / 30.0):
         super().__init__(client, step_s)

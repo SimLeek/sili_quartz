@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
-from sili_quartz.energy import EnergyDynamics
+from sili_quartz.energy.energy import EnergyDynamics
 
 
 @dataclass(frozen=True)

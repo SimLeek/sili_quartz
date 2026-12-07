@@ -48,7 +48,7 @@ the required set only if it is shown to help in practically all cases.
      - Run the same test on the base model's own rows as the control: the
        method must not erase a repertoire that is already there.
    - **Measured meanwhile:** key repertoire in play, and
-     `tools/repertoire_probe.py` against the base model's 11–25 keys per
+     `tools/probes/repertoire_probe.py` against the base model's 11–25 keys per
      10 minutes.
 2. **Coherent, input-driven action choice.** The output side has a drive that
    makes its actions depend coherently on the world input (any input-coherent
@@ -477,12 +477,12 @@ An offline track; it does not need the game.
 
 | tool | measures |
 |---|---|
-| `tools/world_model_probe.py` | how well each checkpoint's state predicts the untouched model's next-frame input |
-| `tools/empowerment_check.py` | the state-empowerment estimate on static screens against the open world |
+| `tools/probes/world_model_probe.py` | how well each checkpoint's state predicts the untouched model's next-frame input |
+| `tools/probes/empowerment_check.py` | the state-empowerment estimate on static screens against the open world |
 | `tools/policy_drift.py` | base model against a checkpoint on the same frames: actions and per-layer state cosine |
-| `tools/repertoire_probe.py` | sampled-action repertoire per checkpoint with energy off: keys, entropy, LB share |
-| `tools/fanin_probe.py` / `tools/fanin_active.py` | static and activation-weighted fan-in per action key: strength or drive, spread, overlap |
-| `tools/spectrum_probe.py` | weight-change rank, top-8 share, intruder dimensions |
+| `tools/probes/repertoire_probe.py` | sampled-action repertoire per checkpoint with energy off: keys, entropy, LB share |
+| `tools/fanin_probe.py` / `history/tools/fanin_active.py` | static and activation-weighted fan-in per action key: strength or drive, spread, overlap |
+| `tools/probes/spectrum_probe.py` | weight-change rank, top-8 share, intruder dimensions |
 | `tools/run_scorecard.py` | one scorecard per run: per-window repertoire, distinct keys per decision, mouse, certainty, flags against the reference, game rates |
-| `tools/thought_influence.py` | whether thoughts change actions |
+| `tools/probes/thought_influence.py` | whether thoughts change actions |
 | key repertoire per 10 min | distinct keys used in play, from the actor logs |

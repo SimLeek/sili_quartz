@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from sili_quartz.gamescaling import (
+from sili_quartz.streaming.gamescaling import (
     KEY_VOCAB, MINECRAFT_KEYS, MINECRAFT_RULES, NOOP_TEXT, TO_ROBONET, RobonetExecutor,
     build_system_prompt, parse_action,
 )
@@ -128,11 +128,11 @@ def test_action_vocab_covers_every_token_of_valid_actions():
         pytest.skip(f"no tokenizer at {MODEL_DIR}")
     from transformers import AutoTokenizer
 
-    from sili_quartz.gamescaling import action_vocab
+    from sili_quartz.streaming.gamescaling import action_vocab
 
     tok = AutoTokenizer.from_pretrained(MODEL_DIR)
     vocab = set(action_vocab(tok))
-    from sili_quartz.gamescaling import PREFILL_DIRECT
+    from sili_quartz.streaming.gamescaling import PREFILL_DIRECT
 
     # what follows the prefill, tokenized in context: a negative X merges with ">"
     for tail in (">-37 -3 0 ; W ; ; ; ; ;<|action_end|>", ">37 3 0 ; W ; ; ; ; ;<|action_end|>"):
@@ -147,7 +147,7 @@ def test_action_vocab_covers_every_token_of_valid_actions():
 
 
 def test_action_prefix_state_accepts_valid_actions_and_rejects_the_logged_breakages():
-    from sili_quartz.gamescaling import action_prefix_state
+    from sili_quartz.streaming.gamescaling import action_prefix_state
 
     for done in (">0 2 0 ;  ;  ;  ;  ;  ; <", ">-37 -3 0 ; LB S ; LB ; LB ; LB ; LB ; LB<",
                  ">1 16 0 ; W<", ">0 0 0 ; ; ; ; ; ; <|action_end|>"):
@@ -174,7 +174,7 @@ class _CharTok:
 def test_grammar_sampling_always_parses_within_the_token_budget():
     import random
 
-    from sili_quartz.gamescaling import ActionGrammar, action_prefix_state
+    from sili_quartz.streaming.gamescaling import ActionGrammar, action_prefix_state
 
     strings = [">", ">-", "0", "1", "16", "-", " ", "  ", " ;", ";", " ; ", "LB", "W", "A", "S", "Space",
                "X", "MB", "Lb", " <", "<", "<|action_end|>", "<|im_end|>", "1000", ".", "9"]
@@ -198,7 +198,7 @@ def test_grammar_masks_the_real_action_vocab_and_keeps_the_noop_reachable():
 
     from transformers import AutoTokenizer
 
-    from sili_quartz.gamescaling import ActionGrammar, action_prefix_state, action_vocab
+    from sili_quartz.streaming.gamescaling import ActionGrammar, action_prefix_state, action_vocab
 
     tok = AutoTokenizer.from_pretrained(MODEL_DIR)
     vocab = action_vocab(tok)
@@ -224,7 +224,7 @@ def test_grammar_masks_the_real_action_vocab_and_keeps_the_noop_reachable():
 
 def test_masked_log_probs_entropy_and_target_have_finite_gradients():
     torch = pytest.importorskip("torch")
-    from sili_quartz.gamescaling import masked_log_probs
+    from sili_quartz.streaming.gamescaling import masked_log_probs
 
     logits = torch.randn(5, 7, requires_grad=True)
     allowed = torch.rand(5, 7) > 0.5
@@ -249,8 +249,8 @@ def test_trainer_finds_the_sampled_thought_tokens_in_the_rerendered_window():
 
     from transformers import AutoTokenizer
 
-    from sili_quartz.actor_objective import turn_positions
-    from sili_quartz.gamescaling import THINK_AFTER_END, THINK_CLOSE, thought_vocab
+    from sili_quartz.rl.actor_objective import turn_positions
+    from sili_quartz.streaming.gamescaling import THINK_AFTER_END, THINK_CLOSE, thought_vocab
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
     from gamescaling_trainer import assistant_content, thought_positions
@@ -282,7 +282,7 @@ def test_trainer_finds_the_sampled_thought_tokens_in_the_rerendered_window():
 
 
 def test_intero_text_and_mark():
-    from sili_quartz.gamescaling import INTERO_MARK, intero_text
+    from sili_quartz.streaming.gamescaling import INTERO_MARK, intero_text
 
     t = intero_text([0.4213, 0.3, 1.0])
     assert t == "energy 0.42 0.30 1.00 (best 0.00, worst 3.00)"

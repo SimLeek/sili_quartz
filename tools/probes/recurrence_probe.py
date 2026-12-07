@@ -1,6 +1,6 @@
 """Does a checkpoint carry and use state across decisions? (evaluation only, energy off)
 
-    python tools/recurrence_probe.py --run RUN --points 8 --out r.jsonl base CK1 CK2 ...
+    python tools/probes/recurrence_probe.py --run RUN --points 8 --out r.jsonl base CK1 CK2 ...
 
 Logged decisions of RUN (frames and the actor's sampled tokens, teacher forced)
 are replayed through each model exactly as the streaming actor fed them
@@ -36,17 +36,17 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 
 from gamescaling_trainer import read_rows  # noqa: E402
 
-from sili_quartz.continual import load_checkpoint  # noqa: E402
-from sili_quartz.gamescaling import (  # noqa: E402
+from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
+from sili_quartz.streaming.gamescaling import (  # noqa: E402
     MINECRAFT_KEYS, MINECRAFT_RULES, PREFILL_DIRECT, PREFILL_REASONING, THINK_AFTER_END, THINK_CLOSE, THINK_OPEN,
     USER_TEXT, action_vocab, build_system_prompt,
 )
-from sili_quartz.stream_state import Replayer  # noqa: E402
+from sili_quartz.streaming.stream_state import Replayer  # noqa: E402
 
 
 def frame_change(f0, f1) -> float:
@@ -74,7 +74,9 @@ def main() -> None:
     ap.add_argument("--points", type=int, default=8)
     ap.add_argument("--k", type=int, default=10, help="decisions before the cut / swap")
     ap.add_argument("--m", type=int, default=6, help="decisions after it")
-    ap.add_argument("--kv-turns", type=int, default=5, help="as the run's actor (--kv-turns, default --history 5)")
+    ap.add_argument("--kv-turns", type=int, default=None,
+                    help="as the run's actor (--kv-turns); unset = the whole KV buffer, the actor's default "
+                         "(runs before 2026-12-06 used 5 turns: pass --kv-turns 5)")
     ap.add_argument("--model", default=os.path.expanduser("~/models/GameScaling-0.8B-work"))
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)

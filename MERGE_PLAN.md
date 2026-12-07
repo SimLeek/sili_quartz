@@ -27,41 +27,41 @@ Feature: One merge plan, and a separate intrinsic-RL todo                  # use
     And TODO.md links to it
 
 Feature: Repository layout                                                  # comments 8,9,13-15,17-20,24-31,33,35,39,42
-  Scenario: Probes live in tools/probes/                                     # todo
+  Scenario: Probes live in tools/probes/                                     # done
     When recurrence, repertoire, world_model, coverage, self_critic, spectrum,
          thought_influence, empowerment_check, noise_floor and randinit_report move to tools/probes/
     Then every import and script path that names them is updated and the tests pass
-  Scenario: Finished or superseded things go to history/                     # todo
+  Scenario: Finished or superseded things go to history/                     # doing: files moved; the trainer's historical options next
     When fanin_active, fanin_consolidate, queue24e/25/25c/26, and the trainer's historical
          options (into history/examples/gamescaling_trainer.py) move under history/
     Then the working trainer keeps only the options in current use
-  Scenario: Machine setup is generic, not Bee-specific                       # todo
+  Scenario: Machine setup is generic, not Bee-specific                       # done
     When tools/bee/50-agent-no-poweroff.rules -> tools/agent_safety/ (with the review comment as its header)
     And tools/bee/gpu-power-limits.service -> tools/gpu/p40-blower-fan-power-limit.service (P40 only)
     And tools/disk_no_park.sh -> tools/setup/hdd/
     And tools/lineage/plan_combos.py -> tools/lineage/planning/
     Then no file or folder name refers to Bee
-  Scenario: The library folder gets sub-packages                             # todo
+  Scenario: The library folder gets sub-packages                             # done
     Given sili_quartz/ is one flat list of modules
     When it is split into the sub-packages energy/, rl/, streaming/, utils/
     Then fast_decode.py and similar support libraries sit under utils/
-  Scenario: Entry points are discoverable                                    # todo
+  Scenario: Entry points are discoverable                                    # done
     Then README.md links tools/minecraft.py as the entry point for all tracks
 
 Feature: Code changes                                                       # comments 10-13, 34
-  Scenario: No chunked session KV                                            # todo
+  Scenario: No chunked session KV                                            # doing: built, tests pass; training check W1 queued
     When session_turns is removed from GameScalingPolicy and the actor
     Then PPO log-probs are never taken across a rebuilt cache
     And the tests pass, and training results are within the noise floor of B1c or better
-  Scenario: The attention window fills the GPU by default                    # todo
+  Scenario: The attention window fills the GPU by default                    # doing: built, tests pass; training check W1 queued
     When window_tokens() falls back to decoder.max_len - sink
     Then kv_window / kv_turns still override it, and max_len is sized from the P40's memory,
          minus room for backprop
     And the tests pass, and training results are within the noise floor of B1c or better
-  Scenario: Docstrings say what the code is                                  # todo
+  Scenario: Docstrings say what the code is                                  # done
     Then PipelinedExecutor's docstring notes it is the stand-in for something like SuperMimic (also a TODO item)
     And stream_state.py's docstring says it replays the actor's stream (probes and training), not training-only
-  Scenario: Launch a copy of a chosen world                                  # todo
+  Scenario: Launch a copy of a chosen world                                  # done
     When tools/minecraft.py launch/session gets --world-template <name>
     Then a copy of that world (e.g. the user's test chamber) is started instead of World 1
 

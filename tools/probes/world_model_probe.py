@@ -1,7 +1,7 @@
 """World-model probe: how well the trained state predicts the next frame's input
 (evaluation only; same frames and targets for every checkpoint).
 
-    python tools/world_model_probe.py --ref RUN --first 3000 --out probe.jsonl \
+    python tools/probes/world_model_probe.py --ref RUN --first 3000 --out probe.jsonl \
         base RUN_A/checkpoints/step_000689.pt RUN_B/checkpoints/...
 
 Frames and actions come from one reference run (RUN/actor.jsonl, RUN/replay),
@@ -45,13 +45,13 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 
 from gamescaling_trainer import CENTRE, assistant_content, read_rows  # noqa: E402
 
-from sili_quartz.actor_objective import image_means, image_runs, turn_positions  # noqa: E402
-from sili_quartz.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
+from sili_quartz.rl.actor_objective import image_means, image_runs, turn_positions  # noqa: E402
+from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
 
 
 def ridge_r2(xtr, ytr, xte, yte, alphas=(1.0, 10.0, 100.0, 1000.0, 10000.0)) -> float:

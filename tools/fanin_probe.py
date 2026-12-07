@@ -33,8 +33,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sili_quartz.continual import load_checkpoint  # noqa: E402
-from sili_quartz.gamescaling import KEY_VOCAB, action_vocab  # noqa: E402
+from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
+from sili_quartz.streaming.gamescaling import KEY_VOCAB, action_vocab  # noqa: E402
 
 
 def write_matrices(model) -> list[torch.Tensor]:

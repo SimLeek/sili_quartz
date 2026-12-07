@@ -70,23 +70,23 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-from sili_quartz.actor_objective import (
+from sili_quartz.rl.actor_objective import (
     Boredom, CovControl, Dual, EpisodicNovelty, RNDNovelty, RewardMix, OutputTether, PerTokenTether, energy_drive,
     setpoint_site_weights, choice_columns, image_means, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
 from sili_quartz.history.global_tethers import ChunkTether, InputTether
 from sili_quartz.history.predictive_info import PredictiveInfo
-from sili_quartz.continual import (
+from sili_quartz.rl.continual import (
     ContinualLoRA, RowNormBand, WeightSync, direct_params, load_checkpoint, reset_adam_state, sync_tensors, target_linears,
 )
-from sili_quartz.empowerment import state_empowerment
-from sili_quartz.gamescaling import (
+from sili_quartz.rl.empowerment import state_empowerment
+from sili_quartz.streaming.gamescaling import (
     ACTION_END, MINECRAFT_KEYS, MINECRAFT_RULES, NOOP_TEXT, USER_TEXT, ActionGrammar, action_prefix_state,
     action_vocab, masked_log_probs, build_system_prompt, reasoning_probe, thought_vocab,
     PREFILL_DIRECT, PREFILL_REASONING, THINK_AFTER_END, THINK_CLOSE, THINK_OPEN,
 )
-from sili_quartz.stream_state import allow_checkpointed_cache, stream_window, turn_text
+from sili_quartz.streaming.stream_state import allow_checkpointed_cache, stream_window, turn_text
 
 THINK_ID, NEWLINE_ID = 248068, 198  # "<think>", "\n" (GameScaling / Qwen3.5 tokenizer)
 
