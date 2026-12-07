@@ -13,9 +13,11 @@ summary is over --layers (default: the middle third), choosable at launch or thr
 Per sampled pair of consecutive frames (t, t+1), each frame read alone after the system prompt:
 - change[l]: block l's output at each image patch, mean ||h(t+1) - h(t)|| / ||h(t)|| over patches
   and pairs (0 = the block ignores the frame change);
-- diversity[l]: block l's patch-mean output over all sampled frames; the effective number of
-  directions they span, exp(entropy of the covariance's normalized eigenvalues) (1 = every frame
-  the same direction; up to the number of frames); participation[l] is the order-2 version,
+- diversity[l]: block l's patch-mean output over all sampled frames (both frames of every pair,
+  each distinct frame once; 'frames' in the output; until 2026-12-07 only the first frame of
+  each pair was used, so older rows are capped at --pairs); the effective number of directions
+  they span, exp(entropy of the covariance's normalized eigenvalues) (1 = every frame the same
+  direction; up to the number of frames); participation[l] is the order-2 version,
   tr(C)^2 / tr(C^2). No clustering radius to tune. Both depend only on the spectrum's shape, so
   spreading the same content over more neurons (duplicated units) does not raise them; only
   new content does.
@@ -144,22 +146,33 @@ def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | 
 
 
 def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.Image]]) -> dict:
-    """change[l] and diversity[l] for every block over (frame t, frame t+1) pairs."""
-    change, pooled, usage, signed = None, [], [], []
+    """change[l] over (frame t, frame t+1) pairs; diversity and the neuron statistics over every
+    distinct frame in the pairs (both sides; a frame shared by two pairs, i.e. the same Image
+    object, counts once: a duplicated row would up-weight its direction in the spectrum)."""
+    change, pooled, usage, signed, seen = None, [], [], [], set()
+
+    def keep(frame, h, m) -> None:
+        if id(frame) in seen:
+            return
+        seen.add(id(frame))
+        usage.append(np.stack([x.abs().mean(0).cpu().numpy() for x in m]))  # (layers, d): mean |h| per neuron
+        signed.append(np.stack([x.mean(0).cpu().numpy() for x in m]))
+        pooled.append(np.stack([x.mean(0).cpu().numpy() for x in h]))
+
     for f0, f1 in pairs:
         m0: list = []
-        h0, h1 = block_outputs(model, proc, system, f0, m0), block_outputs(model, proc, system, f1)
-        usage.append(np.stack([m.abs().mean(0).cpu().numpy() for m in m0]))  # (layers, d): mean |h| per neuron
-        signed.append(np.stack([m.mean(0).cpu().numpy() for m in m0]))
+        m1: list = []
+        h0, h1 = block_outputs(model, proc, system, f0, m0), block_outputs(model, proc, system, f1, m1)
+        keep(f0, h0, m0)
+        keep(f1, h1, m1)
         c = [float(((y - x).norm(dim=1) / (x.norm(dim=1) + 1e-6)).mean()) for x, y in zip(h0, h1)]
         change = c if change is None else [u + v for u, v in zip(change, c)]
-        pooled.append(np.stack([x.mean(0).cpu().numpy() for x in h0]))
     n = len(pairs)
     pooled = np.stack(pooled)  # (frames, layers, d)
     usage = np.stack(usage)  # (frames, layers, d)
-    signed = np.stack(signed)
+    signed = np.stack(signed)  # (frames, layers, d)
     red = [neuron_redundancy(signed[:, l]) for l in range(signed.shape[1])]
-    return {"change": [round(v / n, 4) for v in change],
+    return {"frames": len(pooled), "change": [round(v / n, 4) for v in change],
             "diversity": [round(effective_directions(pooled[:, l]), 2) for l in range(pooled.shape[1])],
             "participation": [round(participation_ratio(pooled[:, l]), 2) for l in range(pooled.shape[1])],
             "neuron_spread": [round(float(np.mean([neuron_spread(u) for u in usage[:, l]])), 4)
@@ -207,7 +220,10 @@ def main() -> None:
     if ck != "base":
         load_checkpoint(model, ck)
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
-    imgs = [(Image.open(x).convert("RGB"), Image.open(y).convert("RGB")) for x, y in pairs]
+    opened: dict[Path, Image.Image] = {}  # one Image per path, so layer_stats counts a shared frame once
+    for p in {p for pr in pairs for p in pr}:
+        opened[p] = Image.open(p).convert("RGB")
+    imgs = [(opened[x], opened[y]) for x, y in pairs]
     st = layer_stats(model, proc, system, imgs)
     sel = parse_layers(a.layers, len(st["change"]))
     row = {"run": a.run.name, "checkpoint": ck if ck == "base" else Path(ck).name, "frames_from": src.name,

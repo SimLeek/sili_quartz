@@ -82,13 +82,16 @@ Also:
 
 ## 3.4 What we agree these show (user, 2026-12-06)
 
-- **A column predictor of the next input can be learned, and it is necessary.** The
-  transformer does not predict its input this way on its own. Without it (R4), skill
-  is the worst (−0.37) and held-out skill drops below copy.
-- **Energy setpoint RL is necessary.** Without the setpoint error (R5), the energy
-  objective got worse over the run, the only run where it did. The bucket reward
-  trains the energy objective less well than the setpoint distance, and it gives no
-  gradient inside its band.
+- **A column predictor of the next input can be learned, and it is a prerequisite.**
+  Curiosity and most other intrinsic-RL methods need a prediction of the next input, and the
+  transformer does not predict its input this way on its own: without the predictor (R4),
+  skill is the worst (−0.37) and held-out skill drops below copy. It also reads the model's
+  states without changing the model.
+- **Energy setpoint RL is kept over the bucket reward.** Energy-curiosity scored best on the
+  earlier metrics, so we keep it. The question is which form of its energy term to use. The bucket reward
+  gives no gradient inside its band, so training on it eventually stops. The setpoint distance
+  has no such limit. Without the setpoint error (R5), the energy objective got worse over the
+  run, the only run where it did.
 - **The predictor at the policy's learning rate is kept.** Too slow for a 4-hour test,
   but these models train far longer. 1e-4 stays the default for 2-hour runs.
 - **Splitting the layers did not help (B4).** Each layer needs all the signals.

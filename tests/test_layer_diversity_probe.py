@@ -56,3 +56,26 @@ def test_neuron_redundancy_finds_planted_duplicates():
     y = np.concatenate([x, x[:, :5]], 1)  # 5 duplicated neurons
     mean_dup, dup_dup = m.neuron_redundancy(y)
     assert dup_free == 0.0 and dup_dup > 0.0 and mean_dup > mean_free
+
+
+def test_layer_stats_uses_both_frames_of_each_pair_once():
+    import torch
+
+    m = _probe()
+    rng = np.random.default_rng(1)
+    vec = {}
+
+    class Frame:  # stands in for a PIL image; identity is what layer_stats dedupes on
+        pass
+
+    def fake_block_outputs(_model, _proc, _system, frame, mlp_out=None):
+        v = vec.setdefault(id(frame), torch.tensor(rng.normal(size=(3, 8)), dtype=torch.float32))
+        if mlp_out is not None:
+            mlp_out.extend([v, v])
+        return [v, v * 2]
+
+    m.block_outputs = fake_block_outputs
+    a, b, c, d = Frame(), Frame(), Frame(), Frame()
+    st = m.layer_stats(None, None, "", [(a, b), (b, c), (c, d)])
+    assert st["frames"] == 4  # a, b, c, d; b and c shared by two pairs count once
+    assert len(st["change"]) == 2 and len(st["diversity"]) == 2

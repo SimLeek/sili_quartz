@@ -17,6 +17,11 @@ import Base
 # H1 (laws 4-7): with ONE fixed encoder, frames can be farther apart in pixels and closer in the
 # encoder's features, or the other way round. Pixel diversity and layer diversity can move in
 # opposite directions with nothing about the encoder changing.
+# Any depth (user): a layer's input is the previous layer's output, i.e. "pixels" with a different
+# number of channels. So "pixels" above can be the input to any layer and "encoder" any one layer,
+# and by induction over layers both results hold at every depth. Laws 1-3: duplicating the units at
+# any layer leaves that layer's PR unchanged. Laws 4-7: each layer can reverse the diversity order
+# of its input, and so can any stack of layers (a stack is itself one fixed encoder).
 
 def Div.dot3(x1: Nat, x2: Nat, x3: Nat, y1: Nat, y2: Nat, y3: Nat) -> Nat:
   Nat.add(Nat.mul(x1, y1), Nat.add(Nat.mul(x2, y2), Nat.mul(x3, y3)))
