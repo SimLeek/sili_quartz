@@ -35,7 +35,8 @@ KL values are compared exactly through exp(m KL) as whole-number fractions (no l
    over many tokens. The per-unit rate signal does not shrink with n.
 3. "Duplicates die out with probability → 1" needs the task gradient plus noise, on top of the
    prior (case 3). That claim is stochastic, so it is tested by simulation, not by a closed
-   proof (TODO_intrinsic_rl.md).
+   proof: [simulation results](../../docs/results/2026-12-06-kl-duplicates-sim.md): with either
+   prior the planted duplicates die out (both priors: 0-5 % survive), against 38-59 % without.
 4. In track A nothing applies either prior today. Turning one on means a differentiable KL in the
    scan energy (a soft count) and p < 1 or a density target.
 

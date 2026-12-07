@@ -107,7 +107,9 @@ noted, so read the size of each gap against the noise floor once it is measured.
         behavior exactly; each neuron's running rate vs density), beside the population KL.
   - [ ] Differentiable KL in the scan energy: a soft count (sigmoid of |h| around the
         activation threshold) so the KL has a gradient; population and per-unit forms.
-  - [ ] Simulation of the stochastic claim (`tools/sims/kl_duplicates.py`, running; Bee CPU): a small sparse autoencoder on known
+  - [x] Simulation of the stochastic claim ([results](docs/results/2026-12-06-kl-duplicates-sim.md):
+        duplicates die out with a prior, 0.38-0.59 survive without; both priors best in every cell)
+        (`tools/sims/kl_duplicates.py`; Bee CPU): a small sparse autoencoder on known
         independent features, planted duplicate units; arms no prior / population KL + p /
         per-unit KL / both; over seeds, the fraction of planted pairs still correlated > 0.9
         after T steps. Prediction: falls toward 0 with a prior, flat without.
