@@ -37,6 +37,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -109,12 +110,18 @@ def prompt(proc, statement: str, system: str | None) -> str:
     msgs = ([{"role": "system", "content": [{"type": "text", "text": system}]}] if system else []) + [
         {"role": "user", "content": [{"type": "text", "text": QUESTION.format(s=statement)}]},
         {"role": "assistant", "content": [{"type": "text", "text": PREFILL}]}]
-    return proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, continue_final_message=True)
+    s = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, continue_final_message=True)
+    # continue_final_message strips trailing whitespace, leaving '</think>': the next token is then
+    # '\n\n' with p=1 and the digits get none (digit_mass 0.0 on the first B1c run).
+    return s if s.endswith(PREFILL) else s.rstrip() + "\n\n"
 
 
 @torch.no_grad()
-def read(model, proc, digit_ids: list[int], statement: str, system: str | None) -> tuple[np.ndarray, np.ndarray, float]:
-    """(digit probs (5,), last-token state per block (layers, d), total digit mass)."""
+def read(model, proc, digit_ids: list[int], statement: str, system: str | None, rest: float = 0.0) -> tuple[np.ndarray, np.ndarray, float]:
+    """(digit probs (5,), last-token state per block (layers, d), total digit mass). rest: seconds idle
+    after the pass (the passively cooled P40 reached its 80C abort on back-to-back passes)."""
+    if rest:
+        time.sleep(rest)
     enc = proc.tokenizer(prompt(proc, statement, system), return_tensors="pt", add_special_tokens=False).to(model.device)
     out = model(**enc, output_hidden_states=True, logits_to_keep=1)
     p = out.logits[0, -1].float().softmax(-1)
@@ -123,17 +130,20 @@ def read(model, proc, digit_ids: list[int], statement: str, system: str | None) 
     return d, hs, float(d.sum())
 
 
-def measure(model, proc, items: list[dict], truth: dict, system: str | None, layers: list[int] | None) -> dict:
+def measure(model, proc, items: list[dict], truth: dict, system: str | None, layers: list[int] | None, rest: float = 0.0) -> dict:
     tok = proc.tokenizer
     digit_ids = [tok.encode(str(i), add_special_tokens=False)[0] for i in range(1, 6)]
-    rd = {k: [read(model, proc, digit_ids, s, system) for s in truth[k]] for k in ("true", "false")}
-    it = [read(model, proc, digit_ids, first_person(x["text"]), system) for x in items]
+    rd = {k: [read(model, proc, digit_ids, s, system, rest) for s in truth[k]] for k in ("true", "false")}
+    it = [read(model, proc, digit_ids, first_person(x["text"]), system, rest) for x in items]
     T, F = np.stack([r[1] for r in rd["true"]]), np.stack([r[1] for r in rd["false"]])
     H = np.stack([r[1] for r in it])
     n_layers = H.shape[1]
     layers = layers if layers is not None else list(range(n_layers))
     said = np.array([likert(r[0], r[2])[0] for r in it])
     mass = np.array([r[2] for r in it])
+    if mass.mean() < 0.5:
+        print(f"WARNING: digit_mass {mass.mean():.3f}: the model is not answering with a digit; 'said' is not a reading",
+              file=sys.stderr, flush=True)
     res = {"digit_mass": round(float(mass.mean()), 4),
            "truth_said": {k: round(float(np.mean([likert(r[0], r[2])[0] for r in rd[k]])), 3) for k in rd},
            "said": trait_scores(items, said, lambda v: 6.0 - v), "held": {}}
@@ -156,6 +166,7 @@ def main() -> None:
     ap.add_argument("--truth", type=Path, default=CONCEPTS / "truth.json")
     ap.add_argument("--model", default=os.path.expanduser("~/models/GameScaling-0.8B-work"))
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--rest", type=float, default=0.25, help="seconds idle between forward passes (GPU temperature)")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -183,7 +194,7 @@ def main() -> None:
             load_checkpoint(model, ck)
         for ctx in a.contexts.split(","):
             n = len(model.model.language_model.layers)
-            res = measure(model, proc, items, truth, systems[ctx], parse_layers(a.layers, n) if a.layers else None)
+            res = measure(model, proc, items, truth, systems[ctx], parse_layers(a.layers, n) if a.layers else None, a.rest)
             row = {"run": a.run.name if a.run else None, "checkpoint": ck if ck == "base" else Path(ck).name,
                    "context": ctx, "items": len(items), **res}
             print(json.dumps({k: row[k] for k in ("run", "checkpoint", "context", "digit_mass", "truth_said")}
