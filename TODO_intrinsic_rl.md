@@ -105,8 +105,14 @@ noted, so read the size of each gap against the noise floor once it is measured.
   the task gradient can). To do, in order:
   - [x] Per-unit rate KL in the torch port (`energy.py`, `unit_precision`, default 0 = the old
         behavior exactly; each neuron's running rate vs density), beside the population KL.
-  - [ ] Differentiable KL in the scan energy: a soft count (sigmoid of |h| around the
-        activation threshold) so the KL has a gradient; population and per-unit forms.
+  - [x] Differentiable KL in the torch port (2026-12-07, PR #8 review): `kl_bernoulli`,
+        `soft_active`, `population_kl`, `unit_kl` in `energy.py`, shared with the sim (the sim
+        imports them, so its result is a claim about this code); the sim's "energy" arm runs
+        both priors from inside EnergyDynamics. energy_hooks keeps precision 0 (dense
+        pretrained sites; the old hard-count KL had no gradient, so that is the old training).
+  - [ ] The same in the scan energy (`energy_scan.py`, what training runs), from the shared
+        functions.
+  - [ ] Port the differentiable KL back to sili__new (its KL is still a hard-count value).
   - [x] Simulation of the stochastic claim ([results](docs/results/2026-12-06-kl-duplicates-sim.md):
         duplicates die out with a prior, 0.38-0.59 survive without; both priors best in every cell)
         (`tools/sims/kl_duplicates.py`; Bee CPU): a small sparse autoencoder on known
@@ -126,6 +132,16 @@ noted, so read the size of each gap against the noise floor once it is measured.
 - **How much energy is required.** The chunk-2 input is still dampened in every
   predictor run (change/power 0.11-0.16 vs 0.32 without the predictor): energy is
   required, the amount is open.
+
+- **KV window: memory against decision rate (2026-12-07).** W2 (`--max-len auto`, 39,936 tokens on
+  the actor's GPU) ran without OOM, but at 1.40 then 1.16 decisions/s against B1c's 2.41 then 2.30 at
+  8192 (median reaction 0.66-0.79 s vs 0.38-0.40 s). A full-window decision attends over the whole
+  window, so a bigger window costs time on every decision. `tools/probes/kv_bench.py` measures peak
+  memory and seconds per decision per max_len on both GPUs and fits auto_max_len's `copies`
+  (queued: KVB_2060, KVB_P40). For a control loop the binding limit is latency: choose the window
+  by how much history the policy uses and the decision period, not by free memory. Batching
+  (several frames or action samples at once) would need a sweep over (batch, max_len), with the
+  vision prefill as a per-batch cost, and prefix sharing if the batch shares an observation.
 
 ## Input prediction for curiosity
 
@@ -190,8 +206,25 @@ Tracker (methods, status, results):
 Not merge-blocking; Gherkin below. Controllers were only tested on text so far.
 Map each method in [1-introduction.md](docs/energy-controller/1-introduction.md) to a
 controller or a controller part; Meta-SAC is an offline-trained controller (a sleep
-item). Rename `controllers.SurpriseMeter` (it measures output uncertainty, -log p of
-the model's own tokens), e.g. OutputUncertaintyMeter.
+item). (`controllers.SurpriseMeter` is now `SurenessMeter`, 7adbc3f.)
+
+The three the user wants (2026-12-07): Plappert-like, Mirostat-like, Meta-SAC-like. Proposed
+mapping onto C1-C3 (to confirm):
+- **C1 = Mirostat-like.** Mirostat holds the surprise of sampled tokens at a target with an
+  integral controller. C1 holds output (action) sureness, -log p of the model's own tokens, at a
+  target by moving the dose. Same law, same signal.
+- **C3 = Plappert-like.** Plappert et al. (2018, parameter-space noise) scale the noise σ by a
+  constant factor up or down so the distance between the perturbed and the clean policy stays
+  at δ: a two-sided multiplicative band rule. For energy, the dose is the noise and the measured
+  distance is energy's effect on the action distribution (the clean pass of the effect meter
+  against the dosed pass, KL), held in a band. C3's engagement-set tolerance band uses the
+  same rule on a slower timescale; which measured quantity C3 uses (action effect or
+  engagement) is the open choice, possibly both as two arms.
+- **C2 = Meta-SAC-like.** SAC tunes its temperature α by a dual step toward a target entropy;
+  Meta-SAC instead tunes α by a meta-gradient of a performance objective. C2's dose from input
+  surprise and learning progress fits the meta form: move the dose in the direction that
+  raised learning progress (the column error beyond copy falling faster). The meta-gradient
+  version is offline (sleep). Online, use a finite-difference or bandit estimate of d(progress)/d(dose).
 
 ## Training methods
 
@@ -218,6 +251,42 @@ the model's own tokens), e.g. OutputUncertaintyMeter.
   direction from true vs false statements). Base and every checkpoint, against the repeat
   runs' noise floor. **Prediction, registered before any reading (user): curiosity-only
   training raises openness and lowers conscientiousness.**
+  The first B1c reading (2026-12-07) was invalid: the chat template stripped the newline after
+  `</think>`, digit mass was 0.0 and every said score was noise (f00e847 fixes it; rerun queued).
+- Validity of the trait and thought readings, to put in the report beside the numbers (user,
+  2026-12-07, PR #8). What each value means:
+  - trait_probe: truth_said (true facts must score well above false; both near 3 = the
+    format is broken), digit_mass (falls = the language head drifted, said not comparable),
+    keying_r across the 24 facets (≳ 0.3 = a trait; ≈ 0 or negative = acquiescence or format),
+    acquiescence (drifting = response style changed, not traits), held text_acc (≳ 0.7, ≈ 0.5 =
+    that block's agree direction is noise), said vs held (diverge = report both).
+  - thought_influence: kl_d_t and kl_t_d both ≈ 0 = the thought does not move the action; large =
+    it does; asymmetry = narrowing vs widening, a shape, not a direction. jaccard_across ≈
+    jaccard_within_D = no key change. Fraction finished and thought length (truncated or very
+    short thoughts make the sample invalid).
+  - Combined: a trait counts as enacted only where the trait is valid (keying_r), thoughts move
+    actions (KL), and the actions go the way the thought says (below). Trait valid but no action
+    effect = held in the self-model, not enacted.
+- **thought_influence needs two more checks to tell in-line from opposite or perpendicular.** KL is
+  a magnitude, not a direction.
+  - [ ] Intent-key coding: parse the thought for named actions ("jump", "dig", "attack", "open
+        inventory") and score +1 / 0 / -1 by whether those keys rise, stay or fall under T vs D.
+  - [ ] Thought swap: put state A's thought on frame B. If B's actions move toward A's, the
+        content does the work; if any thought gives the same shift, it is a thinking-mode effect.
+  - [ ] Count empty parses (jaccard is 1.0 on two empty key sets, which looks like no effect), and
+        raise K above 4 or report the spread across states.
+  - Episode follow-through (replay the state with T and D and see whether the stated goal is
+    reached) is the real behavioral test, later.
+- Behavioral HEXACO in the report: from play, for the domains Minecraft alone shows (openness:
+  novelty seeking, coverage; conscientiousness: finishing what is started, tidy inventory,
+  persistence; emotionality: avoidance after damage; agreeableness only weakly). Extraversion
+  and honesty-humility are not of interest for a single agent in Minecraft (user). Report the
+  coverage beside the scores.
+- Later (resources permitting): social deduction games (Town of Salem, Among Us style) with
+  several copies of the model playing together, for the domains single-agent play cannot show
+  (extraversion, honesty-humility, agreeableness), in and out of game. We can run several 0.8B
+  copies but not train them all. First check whether GameScaling still writes coherent text (the
+  original Qwen model may, GameScaling may have lost it); if not, wait until it can.
 
 ## Evolution selection
 

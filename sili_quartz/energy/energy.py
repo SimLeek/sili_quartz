@@ -8,13 +8,16 @@ parameter is in sili__new `docs/research/energy.rst`. What had to change:
 - `rng` is a torch.Generator, and `noise` can be passed in (the parity tests
   give sili and torch the same draw).
 - Top-p ties can resolve differently: numpy argpartition vs torch.topk.
+- The KL priors (2026-12-07): sili computes the population KL from a hard count (a logged value
+  with no gradient). Here both KLs (population and per-unit) use a soft count and have a
+  gradient, as in tools/sims/kl_duplicates.py; `kl_bernoulli`, `soft_active`, `population_kl`,
+  `unit_kl` are shared with it. For the per-token and per-unit forms, all leading dims of h count
+  as tokens and the last dim as the units. Porting this back to sili__new is a TODO.
 
 As in sili there is no batch dimension: the caller iterates batches and time.
 """
 
 from __future__ import annotations
-
-import math
 
 import numpy as np
 import torch
@@ -24,6 +27,48 @@ from torch import Tensor, nn
 def abs_slope1_at_zero(x: Tensor) -> Tensor:
     """|x| with gradient 1 at exactly 0, as in sili `cpu.py` abs_backward."""
     return torch.where(x == 0, x, x.abs())
+
+
+# -- sparsity priors (shared with tools/sims/kl_duplicates.py, whose results they reproduce) -------
+
+
+def kl_bernoulli(r: Tensor, d: float) -> Tensor:
+    """KL(Bernoulli(r) || Bernoulli(d)) elementwise, r clamped to (1e-5, 1 - 1e-5)."""
+    r = r.clamp(1e-5, 1 - 1e-5)
+    return r * torch.log(r / d) + (1 - r) * torch.log((1 - r) / (1 - d))
+
+
+def soft_active(x: Tensor, threshold: float = 0.1, width: float = 0.05) -> Tensor:
+    """Differentiable 'is active': sigmoid((x - threshold) / width). The sim passes the
+    pre-activation (negative when off); energy passes |h|, where a silent unit sits at 0, so it uses
+    width = threshold / 5 (a silent unit counts 0.007)."""
+    return torch.sigmoid((x - threshold) / width)
+
+
+def _masked_mean(act: Tensor, mask: Tensor | None, dim: int) -> tuple[Tensor, Tensor]:
+    if mask is None:
+        return act.mean(dim), torch.ones(act.shape[1 - dim], dtype=torch.bool, device=act.device)
+    m = mask.to(act.dtype)
+    cnt = m.sum(dim)
+    return (act * m).sum(dim) / cnt.clamp_min(1), cnt > 0
+
+
+def population_kl(act: Tensor, density: float, mask: Tensor | None = None) -> Tensor:
+    """act: (rows = tokens, units). Per token, the share of active units vs density; mean over
+    tokens. mask (same shape, bool): units that count (energy's stale units); rows with none skip."""
+    share, ok = _masked_mean(act, mask, 1)
+    return kl_bernoulli(share[ok], density).mean() if bool(ok.any()) else act.sum() * 0
+
+
+def unit_rates(act: Tensor, mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
+    """Per unit, its firing rate over the rows (tokens) of this call; (rates, units with any row)."""
+    return _masked_mean(act, mask, 0)
+
+
+def unit_kl(act: Tensor, density: float, mask: Tensor | None = None) -> Tensor:
+    """Per unit, its firing rate over the tokens vs density; mean over units."""
+    rate, ok = unit_rates(act, mask)
+    return kl_bernoulli(rate[ok], density).mean() if bool(ok.any()) else act.sum() * 0
 
 
 def _apply_energy_dynamics(
@@ -50,6 +95,8 @@ def _apply_energy_dynamics(
     unit_precision: float = 0.0,
     unit_rate: Tensor | None = None,
     rate_decay: float = 0.01,
+    kl_threshold: float = 0.1,
+    kl_width: float = 0.02,
 ) -> tuple[Tensor, Tensor, Tensor, float, Tensor, Tensor]:
     """Returns h_out, new_energy, aux_loss, actual_p, kept_indices, new_steps_since_fired."""
     n = h.numel()
@@ -132,21 +179,30 @@ def _apply_energy_dynamics(
         + (shutoff_in_kept & (const.abs() > activation_threshold)).sum()
     )
     actual_p = n_active / n_stale if n_stale > 0 else 0.0
-    rho = min(max(actual_p, 1e-5), 1.0 - 1e-5)
-    off = (1.0 - rho) * math.log((1.0 - rho) / (1.0 - density))
-    kl_val = precision * (rho * math.log(rho / density) + off)
-    # Two KLs, both needed (bend_proofs/kl_duplicates): population (above: share per call vs
-    # density) and per-unit (below: each neuron's running rate vs density). Each catches
-    # duplicate neurons the other can't: co-firing copies swing the per-call count (population);
-    # copies of a frequent feature both sit above density (per-unit). unit_precision 0 = off,
-    # the old behavior exactly. unit_rate (EMA of firing) is updated in place.
-    if unit_precision > 0.0 and unit_rate is not None:
-        fired = (normal_kept | kept_fire_mask | (shutoff_in_kept & (const.abs() > activation_threshold))).float()
-        r = unit_rate.reshape(-1)
-        r.mul_(1.0 - rate_decay).add_(rate_decay * fired.to(r.device))
-        rc = r.clamp(1e-5, 1.0 - 1e-5)
-        unit_kl = (rc * torch.log(rc / density) + (1 - rc) * torch.log((1 - rc) / (1 - density))).mean()
-        kl_val = kl_val + unit_precision * float(unit_kl)
+    # Two KLs, both needed (bend_proofs/kl_duplicates): population (per token, the share of active
+    # units vs density) and per-unit (each unit's rate over the call's tokens vs density). Each
+    # catches duplicate neurons the other can't: co-firing copies swing the per-token count
+    # (population); copies of a frequent feature both sit above density (per-unit). Both on a soft
+    # count, so they have a gradient (as in tools/sims/kl_duplicates.py, which shows duplicates
+    # die out under them): the gate stays hard (which units are kept is energy's decision), the
+    # count of a kept unit is soft_active(|h|), fired and held shut-off units count 1 with no
+    # gradient (their output is a constant). Rows = tokens (all leading dims), units = last dim;
+    # only stale units count. unit_rate (EMA over calls of each unit's rate) is state for logging.
+    kl_val = h.new_zeros((), dtype=torch.float32)
+    if precision > 0.0 or (unit_precision > 0.0 and unit_rate is not None):
+        d_units = h.shape[-1] if h.dim() > 0 else 1
+        const_on = (kept_fire_mask | (shutoff_in_kept & (const.abs() > activation_threshold))).float()
+        soft = soft_active(abs_slope1_at_zero(h.reshape(-1).float()), kl_threshold, kl_width)
+        act = (soft * normal_kept.float() + const_on).reshape(-1, d_units)
+        mask = None if all_stale else stale.reshape(-1, d_units)
+        if precision > 0.0:
+            kl_val = kl_val + precision * population_kl(act, density, mask)
+        if unit_precision > 0.0 and unit_rate is not None:
+            kl_val = kl_val + unit_precision * unit_kl(act, density, mask)
+            with torch.no_grad():
+                rate, ok = unit_rates(act, mask)
+                r = unit_rate.reshape(-1)
+                r[ok] = r[ok] * (1.0 - rate_decay) + rate_decay * rate[ok].to(r.device)
 
     # indexing, not masking: an overflowed awake |h| would give inf * 0 = nan
     h_flat = h.reshape(-1).float()
@@ -206,6 +262,8 @@ class EnergyDynamics(nn.Module):
         decay: float = 0.0,
         unit_precision: float = 0.0,
         rate_decay: float = 0.01,
+        kl_threshold: float = 0.1,
+        kl_width: float = 0.02,
     ):
         super().__init__()
         assert np.finfo(np.float32).eps * 2 <= activation_cost <= 4.0, (
@@ -240,12 +298,14 @@ class EnergyDynamics(nn.Module):
         assert unit_precision >= 0.0 and 0.0 < rate_decay <= 1.0
         self.unit_precision = float(unit_precision)
         self.rate_decay = float(rate_decay)
+        assert kl_width > 0.0
+        self.kl_threshold, self.kl_width = float(kl_threshold), float(kl_width)
 
         # running state, shaped by the first h it sees
         self.energy: Tensor | None = None
         self.steps_since_fired: Tensor | None = None
         self._wake_sign: Tensor | None = None
-        self.unit_rate: Tensor | None = None  # each neuron's running firing rate (per-unit KL only)
+        self.unit_rate: Tensor | None = None  # each unit's (last dim) running rate (per-unit KL only)
 
         self.aux_loss: Tensor | None = None
         self.actual_p: float = 0.0
@@ -282,8 +342,9 @@ class EnergyDynamics(nn.Module):
             self._wake_sign = torch.as_tensor(signs, dtype=torch.float32, device=h.device)
 
         density = self.density if density_override is None else float(density_override)
-        if self.unit_precision > 0.0 and (self.unit_rate is None or self.unit_rate.shape != h.shape):
-            self.unit_rate = torch.full(h.shape, density, dtype=torch.float32, device=h.device)  # start at target
+        units = h.shape[-1] if h.dim() > 0 else 1
+        if self.unit_precision > 0.0 and (self.unit_rate is None or self.unit_rate.shape != (units,)):
+            self.unit_rate = torch.full((units,), density, dtype=torch.float32, device=h.device)  # start at target
         (h_out, self.energy, aux_loss, self.actual_p, self.kept_indices, self.steps_since_fired) = (
             _apply_energy_dynamics(
                 h,
@@ -309,6 +370,8 @@ class EnergyDynamics(nn.Module):
                 self.unit_precision,
                 self.unit_rate,
                 self.rate_decay,
+                self.kl_threshold,
+                self.kl_width,
             )
         )
         self.aux_loss = aux_loss.detach()  # for logging; holding the graph would leak it across steps

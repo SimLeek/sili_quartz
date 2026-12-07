@@ -122,7 +122,7 @@ class NeuronEnergy:
         ed = EnergyDynamics(
             drive,
             cost,
-            precision=0.04,
+            precision=0.0,  # the KL has a gradient since 2026-12-07; dense pretrained sites keep it off
             density=0.5,
             p=1.0,  # pretrained and dense: energy only fires and shuts off
             exploration=exploration,

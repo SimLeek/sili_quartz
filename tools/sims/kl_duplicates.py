@@ -9,7 +9,11 @@ apart: what separates them is the prior (and noise). Four pairs of units start a
 (same encoder row, same decoder column); energy-like noise on the pre-activations breaks the
 symmetry. Arms: no prior, population KL (per input: the share of active units vs the density),
 per-unit KL (per unit: its firing rate over the batch vs the density), both. Both priors use a
-soft active count (sigmoid around a threshold), so they have a gradient.
+soft active count (sigmoid around a threshold), so they have a gradient. The KL functions are
+energy.py's (population_kl, unit_kl, soft_active), so this tests the code the model runs.
+Arm "energy": both priors from inside EnergyDynamics (p = 1 as on the pretrained model, dead zone,
+fire / shut-off, energy noise; no setpoint error, see run()), wrapping the hidden layer: does the prior still kill
+duplicates inside the energy system, or do its gate and dead zone get in the way?
 
 Measured on a held-out batch at checkpoints, per seed:
 - planted_alive: share of the planted pairs whose activations still correlate > 0.9;
@@ -25,12 +29,16 @@ import argparse
 import json
 import statistics as st
 
+import sys
+from pathlib import Path
+
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-def kl(r: torch.Tensor, d: float) -> torch.Tensor:
-    r = r.clamp(1e-5, 1 - 1e-5)
-    return r * torch.log(r / d) + (1 - r) * torch.log((1 - r) / (1 - d))
+from sili_quartz.energy.energy import EnergyDynamics, population_kl, soft_active, unit_kl  # noqa: E402
+
+ARMS = ("none", "population", "unit", "both", "energy")
 
 
 def data(gen, n, dic, freq):
@@ -53,6 +61,20 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
             enc[j] = enc[i]
             dec[j] = dec[i]
     opt = torch.optim.Adam([enc, b, dec], lr=3e-3)
+    # energy arm: both priors at w_kl from inside EnergyDynamics, dosed as the model's sites are
+    # (energy_scan._dose_values): drive = cost * mean |h| (balanced, so a neuron at its mean neither
+    # climbs to fire nor drains to shut off), decay = drive / 40, fire resets to zero, p = 1. The
+    # mean |h| is tracked as the code trains. A fixed dose (the doctest's drive 0.15 against
+    # |h| ~ 0.04 here) forces ~95% of outputs to the constant 2: no gradient, and duplicates
+    # output the same constant, which tests the dose, not the prior. reactivity 0: the setpoint
+    # error is a sum over every entry (6144 here) against a mean reconstruction loss; at 0.01 it
+    # drove every activation to 0 within 500 steps (recon = data variance). The question here is
+    # the gate, dead zone and fire / shut-off around the same prior.
+    cost = 0.5
+    ed = EnergyDynamics(drive=1e-3, activation_cost=cost, precision=w_kl, density=density, p=1.0,
+                        unit_precision=w_kl, fire_reset_to_zero=True, reactivity=0.0,
+                        rng=torch.Generator().manual_seed(seed + 10_000))
+    mean_h = None
     test = data(g, 2048, dic, freq)
     out = []
     for step in range(steps + 1):
@@ -77,12 +99,21 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
         pre = x @ enc.T + b
         pre = pre + noise * torch.randn(pre.shape, generator=g)  # energy-like noise breaks symmetry
         h = torch.relu(pre)
+        if arm == "energy":
+            m = float(h.detach().abs().mean())
+            mean_h = m if mean_h is None else 0.99 * mean_h + 0.01 * m
+            ed.drive = max(cost * mean_h, 1e-6)
+            ed.decay = ed.drive / 40
+            ed.exploration = min(0.001, cost * mean_h / 4)
+            h, aux, _ = ed(h)
         loss = ((h @ dec - x) ** 2).mean()
-        act = torch.sigmoid((pre - 0.1) / 0.05)  # soft active count (differentiable)
+        act = soft_active(pre, 0.1, 0.05)  # soft active count (differentiable)
         if arm in ("population", "both"):
-            loss = loss + w_kl * kl(act.mean(1), density).mean()   # per input: share of active units
+            loss = loss + w_kl * population_kl(act, density)   # per input: share of active units
         if arm in ("unit", "both"):
-            loss = loss + w_kl * kl(act.mean(0), density).mean()   # per unit: firing rate
+            loss = loss + w_kl * unit_kl(act, density)         # per unit: firing rate
+        if arm == "energy":
+            loss = loss + aux
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -95,12 +126,13 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=3000)
     ap.add_argument("--w-kl", type=float, default=0.05)
     ap.add_argument("--noise", type=float, default=0.05)
+    ap.add_argument("--arms", default=",".join(ARMS))
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     torch.set_num_threads(1)
     cps = sorted(c for c in {0, 100, 300, 1000, a.steps // 2, a.steps} if c <= a.steps)
     res = {}
-    for arm in ("none", "population", "unit", "both"):
+    for arm in a.arms.split(","):
         rows = [run(arm, s, a.steps, cps, w_kl=a.w_kl, noise=a.noise) for s in range(a.seeds)]
         res[arm] = {}
         for k, cp in enumerate(cps):

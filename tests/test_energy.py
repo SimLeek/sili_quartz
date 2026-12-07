@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 import torch
 
-from sili_quartz.energy.energy import EnergyDynamics, abs_slope1_at_zero
+from sili_quartz.energy.energy import (EnergyDynamics, abs_slope1_at_zero, kl_bernoulli, population_kl,
+                                       soft_active, unit_kl)
 
 DEVICE = os.environ.get("SQ_DEVICE", "cpu")
 N = 128
@@ -63,7 +64,9 @@ def test_matches_sili_over_a_trajectory(name, kind):
     sili_energy = pytest.importorskip("sili.energy", reason="needs sili__new on PYTHONPATH")
     from sili.tensor import Tensor as SiliTensor
 
-    cfg = BASE | CONFIGS[name]
+    # precision 0: sili's KL is a hard-count value with no gradient, ours is differentiable (see the
+    # energy.py docstring); everything else must match
+    cfg = BASE | CONFIGS[name] | {"precision": 0.0}
     if kind == "zeros":
         cfg["p"] = 1.0  # all |h| tie, and ties may resolve differently
     fixed = _FixedNoise()
@@ -194,3 +197,40 @@ def test_per_unit_kl_penalizes_units_above_density_without_changing_outputs():
     ed2 = EnergyDynamics(**(cfg | {"unit_precision": 0.1}))
     ed2.set_extra_state(state)
     assert torch.equal(ed2.unit_rate, ed.unit_rate)
+
+
+def test_kl_helpers_match_the_sim_formulas():
+    g = torch.Generator().manual_seed(0)
+    pre = torch.randn(64, 24, generator=g)
+    act = soft_active(pre, 0.1, 0.05)
+    assert torch.allclose(act, torch.sigmoid((pre - 0.1) / 0.05))
+    r = act.mean(1).clamp(1e-5, 1 - 1e-5)
+    manual = (r * torch.log(r / 0.1) + (1 - r) * torch.log((1 - r) / 0.9)).mean()
+    assert torch.allclose(population_kl(act, 0.1), manual)
+    assert torch.allclose(unit_kl(act, 0.1), kl_bernoulli(act.mean(0), 0.1).mean())
+    assert float(kl_bernoulli(torch.tensor(0.1), 0.1)) == pytest.approx(0.0, abs=1e-7)
+
+
+def test_kl_masks_skip_units_that_do_not_count():
+    act = torch.tensor([[1.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+    mask = torch.tensor([[True, True, False], [True, True, False]])
+    assert torch.allclose(population_kl(act, 0.2, mask), kl_bernoulli(torch.tensor([0.5, 0.5]), 0.2).mean())
+    assert torch.allclose(unit_kl(act, 0.2, mask), kl_bernoulli(torch.tensor([1.0, 0.0]), 0.2).mean())
+
+
+def test_population_kl_has_a_gradient_that_quiets_a_busy_layer():
+    # p = 1, every unit loud: the active share (~1) sits far above density 0.05, so the KL's
+    # gradient lowers |h| (the old hard-count KL had no gradient at all)
+    cfg = BASE | {"p": 1.0, "precision": 1.0, "reactivity": 0.0}
+    h = torch.full((4, 32), 0.15, device=DEVICE, requires_grad=True)
+    _, aux, _ = EnergyDynamics(**cfg)(h)
+    aux.backward()
+    assert h.grad is not None and bool((h.grad > 0).all())  # descending lowers h
+
+
+def test_kl_off_gives_no_kl_gradient():
+    cfg = BASE | {"p": 1.0, "precision": 0.0, "reactivity": 0.0}
+    h = torch.full((4, 32), 0.15, device=DEVICE, requires_grad=True)
+    _, aux, _ = EnergyDynamics(**cfg)(h)
+    aux.backward()
+    assert h.grad is None or bool((h.grad == 0).all())
