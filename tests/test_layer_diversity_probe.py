@@ -36,3 +36,13 @@ def test_redundant_neurons_do_not_raise_diversity():
     dup = np.concatenate([x, x], 1)  # the same content on twice the neurons
     assert abs(m.participation_ratio(dup) - m.participation_ratio(x)) < 1e-9
     assert abs(m.effective_directions(dup) - m.effective_directions(x)) < 1e-9
+
+
+def test_neuron_spread_and_usage_overlap():
+    m = _probe()
+    assert abs(m.neuron_spread(np.ones(10)) - 1.0) < 1e-9
+    assert abs(m.neuron_spread(np.eye(10)[0]) - 0.1) < 1e-9
+    same = np.tile(np.arange(1.0, 6.0), (4, 1))
+    assert abs(m.usage_overlap(same) - 1.0) < 1e-9
+    disjoint = np.eye(4)
+    assert abs(m.usage_overlap(disjoint)) < 1e-9

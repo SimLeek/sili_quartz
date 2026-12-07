@@ -67,7 +67,8 @@ noted, so read the size of each gap against the noise floor once it is measured.
   tr(C) doubles and tr(C^2) quadruples, so tr(C)^2 / tr(C^2) (and the eigen-entropy) is
   unchanged. So the per-layer diversity probe (`tools/probes/layer_diversity_probe.py`)
   cannot rise from H2, only from new content: a rise in D(f_base, X_critic) is H1; a rise
-  in neuron usage with flat D(f_trained, X) is H2. Checked in Bend:
+  in neuron usage with flat D(f_trained, X) is H2 (the probe's neuron_spread and
+  usage_overlap measure the neuron side). Checked in Bend:
   [bend_proofs/critic_diversity/](bend_proofs/critic_diversity/README.md). To do: run the
   probe both ways on B3/R1. Pixel scenes may simply not be a good enough
   diversity metric.
@@ -96,6 +97,12 @@ noted, so read the size of each gap against the noise floor once it is measured.
   (`--world-template`), and scene -> action tests (show a scene, ask which actions to
   take, score them). Energy now helps generalize input prediction; the aim is that this
   also generalizes output competence, which scene compression does not measure.
+- **energy's p and KL are off in every track A run.** The scan energy runs at p = 1 (no top-p
+  ceiling) with no KL term; only the setpoint error is backpropagated. In the torch port
+  (`energy.py`) kl_val = precision * KL(active share || density) is computed from a count, so it
+  carries no gradient. So nothing here holds the active share at a density. Arm: p < 1 and a
+  differentiable KL (soft count, e.g. a sigmoid of |h| around the threshold) in the scan energy,
+  read with neuron_spread / usage_overlap next to the critic/diversity question.
 - **How much energy is required.** The chunk-2 input is still dampened in every
   predictor run (change/power 0.11-0.16 vs 0.32 without the predictor): energy is
   required, the amount is open.

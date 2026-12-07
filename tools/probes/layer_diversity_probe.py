@@ -19,6 +19,12 @@ Per sampled pair of consecutive frames (t, t+1), each frame read alone after the
   tr(C)^2 / tr(C^2). No clustering radius to tune. Both depend only on the spectrum's shape, so
   spreading the same content over more neurons (duplicated units) does not raise them; only
   new content does.
+- neuron_spread[l], usage_overlap[l]: the neuron side, on block l's MLP output (energy's MLP
+  neurons), per frame the mean |h| of each neuron over the patches. neuron_spread = the fraction
+  of neurons a frame effectively uses, (sum |h|)^2 / (n sum h^2); usage_overlap = mean cosine
+  between frames' usage profiles. The same content spread over more neurons (H2) raises
+  neuron_spread at flat diversity; scenes that recruit different neurons (H1) lower
+  usage_overlap. Threshold-free: energy runs at p = 1 here, so "active" has no gate to read.
 
 Separating "the data changed" from "the encoder changed" (TODO_intrinsic_rl.md): run the
 visited frames of two runs through the same encoder (--checkpoint base, --frames-from each run),
@@ -77,8 +83,26 @@ def effective_directions(x: np.ndarray) -> float:
 
 
 @torch.no_grad()
-def block_outputs(model, proc, system: str, frame: Image.Image) -> list[torch.Tensor]:
-    """Each block's output (n_layers tensors of (patches, d)) at the frame's image tokens."""
+def neuron_spread(u: np.ndarray) -> float:
+    """(sum |h|)^2 / (n sum h^2) of one frame's neuron magnitudes: the fraction of neurons
+    effectively used (1 = all equally, 1/n = one). Threshold-free."""
+    a = np.abs(u)
+    return float(a.sum() ** 2 / max(len(a) * float((a * a).sum()), 1e-30))
+
+
+def usage_overlap(us: np.ndarray) -> float:
+    """Mean cosine between frames' |h| profiles (rows = frames): 1 = every scene uses the same
+    neurons in the same proportions; lower = different scenes recruit different neurons."""
+    a = np.abs(us)
+    a = a / (np.linalg.norm(a, axis=1, keepdims=True) + 1e-12)
+    g = a @ a.T
+    n = len(a)
+    return float((g.sum() - np.trace(g)) / max(n * (n - 1), 1))
+
+
+def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | None = None) -> list[torch.Tensor]:
+    """Each block's output (n_layers tensors of (patches, d)) at the frame's image tokens; with
+    mlp_out (a list), also each block's MLP output there (energy's MLP neurons), appended to it."""
     msgs = [{"role": "system", "content": [{"type": "text", "text": system}]},
             {"role": "user", "content": [{"type": "text", "text": USER_TEXT}, {"type": "image", "image": frame}]}]
     inp = proc.apply_chat_template(msgs, tokenize=True, return_dict=True, return_tensors="pt",
@@ -89,23 +113,39 @@ def block_outputs(model, proc, system: str, frame: Image.Image) -> list[torch.Te
     b = a
     while b < len(ids) and ids[b] == img:
         b += 1
-    hs = model(**inp, output_hidden_states=True, logits_to_keep=1).hidden_states
+    hooks, caught = [], []
+    if mlp_out is not None:
+        for layer in model.model.language_model.layers:
+            hooks.append(layer.mlp.register_forward_hook(lambda _m, _i, o: caught.append(o)))
+    try:
+        hs = model(**inp, output_hidden_states=True, logits_to_keep=1).hidden_states
+    finally:
+        for h in hooks:
+            h.remove()
+    if mlp_out is not None:
+        mlp_out.extend(o[0, a:b].float() for o in caught)
     return [h[0, a:b].float() for h in hs[1:]]
 
 
 def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.Image]]) -> dict:
     """change[l] and diversity[l] for every block over (frame t, frame t+1) pairs."""
-    change, pooled = None, []
+    change, pooled, usage = None, [], []
     for f0, f1 in pairs:
-        h0, h1 = block_outputs(model, proc, system, f0), block_outputs(model, proc, system, f1)
+        m0: list = []
+        h0, h1 = block_outputs(model, proc, system, f0, m0), block_outputs(model, proc, system, f1)
+        usage.append(np.stack([m.abs().mean(0).cpu().numpy() for m in m0]))  # (layers, d): mean |h| per neuron
         c = [float(((y - x).norm(dim=1) / (x.norm(dim=1) + 1e-6)).mean()) for x, y in zip(h0, h1)]
         change = c if change is None else [u + v for u, v in zip(change, c)]
         pooled.append(np.stack([x.mean(0).cpu().numpy() for x in h0]))
     n = len(pairs)
     pooled = np.stack(pooled)  # (frames, layers, d)
+    usage = np.stack(usage)  # (frames, layers, d)
     return {"change": [round(v / n, 4) for v in change],
             "diversity": [round(effective_directions(pooled[:, l]), 2) for l in range(pooled.shape[1])],
-            "participation": [round(participation_ratio(pooled[:, l]), 2) for l in range(pooled.shape[1])]}
+            "participation": [round(participation_ratio(pooled[:, l]), 2) for l in range(pooled.shape[1])],
+            "neuron_spread": [round(float(np.mean([neuron_spread(u) for u in usage[:, l]])), 4)
+                              for l in range(usage.shape[1])],
+            "usage_overlap": [round(usage_overlap(usage[:, l]), 4) for l in range(usage.shape[1])]}
 
 
 def sample_pairs(run: Path, n: int) -> list[tuple[Path, Path]]:
