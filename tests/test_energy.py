@@ -161,3 +161,36 @@ def test_state_dict_round_trip():
         a(torch.randn(N, device=DEVICE))
     b.load_state_dict(a.state_dict())
     assert torch.equal(a.energy, b.energy) and torch.equal(a.steps_since_fired, b.steps_since_fired)
+
+
+def _run(ed, steps=20, seed=0):
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    outs, auxes = [], []
+    for _ in range(steps):
+        h = torch.randn(N, generator=g).to(DEVICE)
+        noise = 0.001 * torch.randn(N, generator=g)
+        out, aux, _ = ed(h, noise=noise)
+        outs.append(out)
+        auxes.append(float(aux))
+    return outs, auxes
+
+
+def test_per_unit_kl_off_by_default_is_the_old_behavior():
+    a_out, a_aux = _run(EnergyDynamics(**BASE))
+    b_out, b_aux = _run(EnergyDynamics(**(BASE | {"unit_precision": 0.0})))
+    assert all(torch.equal(x, y) for x, y in zip(a_out, b_out)) and a_aux == b_aux
+
+
+def test_per_unit_kl_penalizes_units_above_density_without_changing_outputs():
+    # p = 1: every loud neuron is kept on every call, so its rate climbs toward 1, far above
+    # density 0.05 (two copies of a frequent feature are such neurons: bend_proofs/kl_duplicates)
+    cfg = BASE | {"p": 1.0}
+    a_out, a_aux = _run(EnergyDynamics(**cfg))
+    ed = EnergyDynamics(**(cfg | {"unit_precision": 0.1, "rate_decay": 0.2}))
+    b_out, b_aux = _run(ed)
+    assert all(torch.equal(x, y) for x, y in zip(a_out, b_out))  # a loss term, not a forward change
+    assert b_aux[-1] > a_aux[-1] and float(ed.unit_rate.mean()) > 0.5
+    state = ed.get_extra_state()
+    ed2 = EnergyDynamics(**(cfg | {"unit_precision": 0.1}))
+    ed2.set_extra_state(state)
+    assert torch.equal(ed2.unit_rate, ed.unit_rate)

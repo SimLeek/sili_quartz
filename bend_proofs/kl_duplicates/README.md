@@ -39,4 +39,4 @@ KL values are compared exactly through exp(m KL) as whole-number fractions (no l
 4. In track A nothing applies either prior today. Turning one on means a differentiable KL in the
    scan energy (a soft count) and p < 1 or a density target.
 
-Not run: `--verdict` (the Lean-kernel recheck). It needs the Lean v4.34.0 toolchain.
+`bend PROOF.bend --verdict` (rechecked by the proven Lean 4.34.0 kernel): ALL PROOFS CHECK.

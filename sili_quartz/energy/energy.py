@@ -47,6 +47,9 @@ def _apply_energy_dynamics(
     steps_since_fired: Tensor | None = None,
     decay: float = 0.0,
     noise: Tensor | None = None,
+    unit_precision: float = 0.0,
+    unit_rate: Tensor | None = None,
+    rate_decay: float = 0.01,
 ) -> tuple[Tensor, Tensor, Tensor, float, Tensor, Tensor]:
     """Returns h_out, new_energy, aux_loss, actual_p, kept_indices, new_steps_since_fired."""
     n = h.numel()
@@ -132,6 +135,18 @@ def _apply_energy_dynamics(
     rho = min(max(actual_p, 1e-5), 1.0 - 1e-5)
     off = (1.0 - rho) * math.log((1.0 - rho) / (1.0 - density))
     kl_val = precision * (rho * math.log(rho / density) + off)
+    # Two KLs, both needed (bend_proofs/kl_duplicates): population (above: share per call vs
+    # density) and per-unit (below: each neuron's running rate vs density). Each catches
+    # duplicate neurons the other can't: co-firing copies swing the per-call count (population);
+    # copies of a frequent feature both sit above density (per-unit). unit_precision 0 = off,
+    # the old behavior exactly. unit_rate (EMA of firing) is updated in place.
+    if unit_precision > 0.0 and unit_rate is not None:
+        fired = (normal_kept | kept_fire_mask | (shutoff_in_kept & (const.abs() > activation_threshold))).float()
+        r = unit_rate.reshape(-1)
+        r.mul_(1.0 - rate_decay).add_(rate_decay * fired.to(r.device))
+        rc = r.clamp(1e-5, 1.0 - 1e-5)
+        unit_kl = (rc * torch.log(rc / density) + (1 - rc) * torch.log((1 - rc) / (1 - density))).mean()
+        kl_val = kl_val + unit_precision * float(unit_kl)
 
     # indexing, not masking: an overflowed awake |h| would give inf * 0 = nan
     h_flat = h.reshape(-1).float()
@@ -189,6 +204,8 @@ class EnergyDynamics(nn.Module):
         wake_gate_steps: int | None = None,
         stagger_wake_init: bool = False,
         decay: float = 0.0,
+        unit_precision: float = 0.0,
+        rate_decay: float = 0.01,
     ):
         super().__init__()
         assert np.finfo(np.float32).eps * 2 <= activation_cost <= 4.0, (
@@ -219,22 +236,28 @@ class EnergyDynamics(nn.Module):
         self.wake_gate_steps = None if wake_gate_steps is None else int(wake_gate_steps)
         self.stagger_wake_init = bool(stagger_wake_init)
         self.decay = float(decay)
+        # per-unit rate KL (0 = off; see _apply_energy_dynamics and bend_proofs/kl_duplicates)
+        assert unit_precision >= 0.0 and 0.0 < rate_decay <= 1.0
+        self.unit_precision = float(unit_precision)
+        self.rate_decay = float(rate_decay)
 
         # running state, shaped by the first h it sees
         self.energy: Tensor | None = None
         self.steps_since_fired: Tensor | None = None
         self._wake_sign: Tensor | None = None
+        self.unit_rate: Tensor | None = None  # each neuron's running firing rate (per-unit KL only)
 
         self.aux_loss: Tensor | None = None
         self.actual_p: float = 0.0
         self.kept_indices: Tensor | None = None
 
     def get_extra_state(self) -> dict:
-        return {"energy": self.energy, "steps_since_fired": self.steps_since_fired}
+        return {"energy": self.energy, "steps_since_fired": self.steps_since_fired, "unit_rate": self.unit_rate}
 
     def set_extra_state(self, state: dict) -> None:
         self.energy = state["energy"]
         self.steps_since_fired = state["steps_since_fired"]
+        self.unit_rate = state.get("unit_rate")
 
     def forward(
         self, h: Tensor, density_override: float | None = None, noise: Tensor | None = None
@@ -259,6 +282,8 @@ class EnergyDynamics(nn.Module):
             self._wake_sign = torch.as_tensor(signs, dtype=torch.float32, device=h.device)
 
         density = self.density if density_override is None else float(density_override)
+        if self.unit_precision > 0.0 and (self.unit_rate is None or self.unit_rate.shape != h.shape):
+            self.unit_rate = torch.full(h.shape, density, dtype=torch.float32, device=h.device)  # start at target
         (h_out, self.energy, aux_loss, self.actual_p, self.kept_indices, self.steps_since_fired) = (
             _apply_energy_dynamics(
                 h,
@@ -281,6 +306,9 @@ class EnergyDynamics(nn.Module):
                 self.steps_since_fired,
                 self.decay,
                 noise,
+                self.unit_precision,
+                self.unit_rate,
+                self.rate_decay,
             )
         )
         self.aux_loss = aux_loss.detach()  # for logging; holding the graph would leak it across steps

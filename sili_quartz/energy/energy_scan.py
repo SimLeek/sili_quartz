@@ -14,6 +14,8 @@ call's tokens, state kept on the GPU between calls.
   is h * gate + const, so gradients pass through kept neurons as in
   `energy.py` (fired and shut-off neurons output constants).
 - No aux loss: energy here is a perturbation of the forward pass, not trained.
+- No KL yet, of either kind (population or per-unit; both are needed, see
+  bend_proofs/kl_duplicates): adding them, with a gradient, is in TODO_intrinsic_rl.md.
 
 `energy_scan_reference` is the plain-torch loop the kernel is tested against.
 """

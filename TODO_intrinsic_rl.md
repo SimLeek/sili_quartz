@@ -103,6 +103,8 @@ noted, so read the size of each gap against the noise floor once it is measured.
   rate KL penalizes duplicates of frequent features and is blind to balanced ones. Neither
   dominates, and neither can see duplicates that fire exactly like two co-occurring features (only
   the task gradient can). To do, in order:
+  - [x] Per-unit rate KL in the torch port (`energy.py`, `unit_precision`, default 0 = the old
+        behavior exactly; each neuron's running rate vs density), beside the population KL.
   - [ ] Differentiable KL in the scan energy: a soft count (sigmoid of |h| around the
         activation threshold) so the KL has a gradient; population and per-unit forms.
   - [ ] Simulation of the stochastic claim (Bee CPU): a small sparse autoencoder on known
