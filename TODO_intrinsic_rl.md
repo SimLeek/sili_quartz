@@ -107,11 +107,11 @@ noted, so read the size of each gap against the noise floor once it is measured.
         behavior exactly; each neuron's running rate vs density), beside the population KL.
   - [ ] Differentiable KL in the scan energy: a soft count (sigmoid of |h| around the
         activation threshold) so the KL has a gradient; population and per-unit forms.
-  - [ ] Simulation of the stochastic claim (Bee CPU): a small sparse autoencoder on known
+  - [ ] Simulation of the stochastic claim (`tools/sims/kl_duplicates.py`, running; Bee CPU): a small sparse autoencoder on known
         independent features, planted duplicate units; arms no prior / population KL + p /
         per-unit KL / both; over seeds, the fraction of planted pairs still correlated > 0.9
         after T steps. Prediction: falls toward 0 with a prior, flat without.
-  - [ ] Neuron-redundancy column in the layer probe: mean and max pairwise correlation of MLP
+  - [x] Neuron-redundancy column in the layer probe (neuron_redundancy, duplicate_share): mean and max pairwise correlation of MLP
         units across frames (usage_overlap compares frames; this compares neurons).
   - [ ] Live arms on the B line: population KL, per-unit KL, both, against none, read with
         the redundancy column, neuron_spread and the critic/diversity question.

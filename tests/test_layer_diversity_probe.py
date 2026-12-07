@@ -46,3 +46,13 @@ def test_neuron_spread_and_usage_overlap():
     assert abs(m.usage_overlap(same) - 1.0) < 1e-9
     disjoint = np.eye(4)
     assert abs(m.usage_overlap(disjoint)) < 1e-9
+
+
+def test_neuron_redundancy_finds_planted_duplicates():
+    m = _probe()
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=(200, 20))
+    mean_free, dup_free = m.neuron_redundancy(x)
+    y = np.concatenate([x, x[:, :5]], 1)  # 5 duplicated neurons
+    mean_dup, dup_dup = m.neuron_redundancy(y)
+    assert dup_free == 0.0 and dup_dup > 0.0 and mean_dup > mean_free

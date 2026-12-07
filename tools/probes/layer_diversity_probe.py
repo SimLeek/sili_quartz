@@ -25,6 +25,10 @@ Per sampled pair of consecutive frames (t, t+1), each frame read alone after the
   between frames' usage profiles. The same content spread over more neurons (H2) raises
   neuron_spread at flat diversity; scenes that recruit different neurons (H1) lower
   usage_overlap. Threshold-free: energy runs at p = 1 here, so "active" has no gate to read.
+- neuron_redundancy[l], duplicate_share[l]: neuron against neuron (usage_overlap compares
+  frames): mean |correlation| between MLP units' signed outputs across frames, and the share of
+  pairs above 0.9 (near duplicates; what energy's KL priors act on, bend_proofs/kl_duplicates).
+  With few frames chance correlations are high: compare runs at the same --pairs.
 
 Separating "the data changed" from "the encoder changed" (TODO_intrinsic_rl.md): run the
 visited frames of two runs through the same encoder (--checkpoint base, --frames-from each run),
@@ -100,6 +104,18 @@ def usage_overlap(us: np.ndarray) -> float:
     return float((g.sum() - np.trace(g)) / max(n * (n - 1), 1))
 
 
+def neuron_redundancy(sig: np.ndarray, hi: float = 0.9) -> tuple[float, float]:
+    """Rows = frames, columns = neurons (signed mean output). Mean |correlation| between neuron
+    pairs across frames, and the share of pairs above `hi` (near-duplicate neurons)."""
+    x = sig[:, sig.std(0) > 1e-8]
+    if x.shape[1] < 2 or x.shape[0] < 3:
+        return float("nan"), float("nan")
+    c = np.abs(np.corrcoef(x.T))
+    iu = np.triu_indices(c.shape[0], 1)
+    v = c[iu]
+    return float(v.mean()), float((v > hi).mean())
+
+
 def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | None = None) -> list[torch.Tensor]:
     """Each block's output (n_layers tensors of (patches, d)) at the frame's image tokens; with
     mlp_out (a list), also each block's MLP output there (energy's MLP neurons), appended to it."""
@@ -129,23 +145,28 @@ def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | 
 
 def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.Image]]) -> dict:
     """change[l] and diversity[l] for every block over (frame t, frame t+1) pairs."""
-    change, pooled, usage = None, [], []
+    change, pooled, usage, signed = None, [], [], []
     for f0, f1 in pairs:
         m0: list = []
         h0, h1 = block_outputs(model, proc, system, f0, m0), block_outputs(model, proc, system, f1)
         usage.append(np.stack([m.abs().mean(0).cpu().numpy() for m in m0]))  # (layers, d): mean |h| per neuron
+        signed.append(np.stack([m.mean(0).cpu().numpy() for m in m0]))
         c = [float(((y - x).norm(dim=1) / (x.norm(dim=1) + 1e-6)).mean()) for x, y in zip(h0, h1)]
         change = c if change is None else [u + v for u, v in zip(change, c)]
         pooled.append(np.stack([x.mean(0).cpu().numpy() for x in h0]))
     n = len(pairs)
     pooled = np.stack(pooled)  # (frames, layers, d)
     usage = np.stack(usage)  # (frames, layers, d)
+    signed = np.stack(signed)
+    red = [neuron_redundancy(signed[:, l]) for l in range(signed.shape[1])]
     return {"change": [round(v / n, 4) for v in change],
             "diversity": [round(effective_directions(pooled[:, l]), 2) for l in range(pooled.shape[1])],
             "participation": [round(participation_ratio(pooled[:, l]), 2) for l in range(pooled.shape[1])],
             "neuron_spread": [round(float(np.mean([neuron_spread(u) for u in usage[:, l]])), 4)
                               for l in range(usage.shape[1])],
-            "usage_overlap": [round(usage_overlap(usage[:, l]), 4) for l in range(usage.shape[1])]}
+            "usage_overlap": [round(usage_overlap(usage[:, l]), 4) for l in range(usage.shape[1])],
+            "neuron_redundancy": [round(r[0], 4) for r in red],
+            "duplicate_share": [round(r[1], 5) for r in red]}
 
 
 def sample_pairs(run: Path, n: int) -> list[tuple[Path, Path]]:
