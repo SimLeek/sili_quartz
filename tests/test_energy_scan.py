@@ -181,3 +181,30 @@ def test_effects_off_accumulates_without_changing_outputs():
     d = en.layer_distances(n_layers=1, groups=1)
     assert len(d) == 1 and d[0] > 0
     en.remove()
+
+
+def test_setpoint_strength_is_checked_per_call():
+    """reactivity x tokens (energy.check_reactivity): a long window at a high reactivity raises, the
+    live setting (1e-5 over ~2,700 tokens = 0.027) does not; reactivity_limit None turns it off."""
+    import warnings
+
+    import pytest
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = nn.Identity()
+    en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)
+    en.begin_step(seed=1, at_rest=True)
+    en.reactivity = 1e-5
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        site(torch.zeros(1, 2700, 4, requires_grad=True))
+    en.reactivity = 1e-3
+    with pytest.raises(ValueError, match="ScanEnergy"):
+        site(torch.zeros(1, 2700, 4, requires_grad=True))
+    en.reactivity_limit = None
+    with pytest.warns(UserWarning):
+        site(torch.zeros(1, 2700, 4, requires_grad=True))
+    en.remove()

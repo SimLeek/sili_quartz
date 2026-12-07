@@ -75,6 +75,7 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
     cost = 0.5
     ed = EnergyDynamics(drive=1e-3, activation_cost=cost, precision=w_kl, density=density, p=1.0,
                         unit_precision=w_kl, fire_reset_to_zero=True, reactivity=reactivity, setpoint=setpoint,
+                        reactivity_limit=None,  # this sim measures the collapse on purpose
                         rng=torch.Generator().manual_seed(seed + 10_000))
     mean_h = None
     test = data(g, 2048, dic, freq)

@@ -27,6 +27,8 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
+from sili_quartz.energy.energy import REACTIVITY_TOKENS_MAX, REACTIVITY_TOKENS_WARN, check_reactivity
+
 try:
     import triton
     import triton.language as tl
@@ -153,6 +155,10 @@ class ScanEnergy:
         # activity cost (detached); its gradient raises |x| of a neuron whose energy sits above the
         # setpoint (too quiet) and lowers it below (too busy). Read with aux_loss() after the forward.
         self.reactivity, self.setpoint = 0.0, 1.0
+        # reactivity x tokens per call (energy.check_reactivity): warns above 0.1, raises above this
+        # (None = no limit, for ablations)
+        self.reactivity_limit: float | None = REACTIVITY_TOKENS_MAX
+        self._reactivity_warned = False
         self.aux_terms: list[Tensor] = []
         # trace_mode "share": trace[site] = share of each position's neurons forced or shut off;
         # "setpoint": mean over the position's neurons of |energy - setpoint| (energy after the
@@ -249,6 +255,10 @@ class ScanEnergy:
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32, generator=gen)
         tracing = self.trace_sites is not None and i in self.trace_sites and b == 1 and not one_step
         want_aux = self.reactivity > 0 and torch.is_grad_enabled() and x.requires_grad
+        if want_aux:
+            check_reactivity(self.reactivity, t * b, self.reactivity_limit, f"ScanEnergy site {i}",
+                             warn=not self._reactivity_warned)
+            self._reactivity_warned = self._reactivity_warned or self.reactivity * t * b > REACTIVITY_TOKENS_WARN
         want_c = want_aux or (tracing and self.trace_mode == "setpoint")
         c = None
         if want_c:

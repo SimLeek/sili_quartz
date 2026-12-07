@@ -29,3 +29,15 @@ def test_without_a_prior_duplicates_survive():
     m = _sim()
     rows = [m.run("none", seed, 1500, [1500], w_kl=0.05, noise=0.05)[-1] for seed in range(3)]
     assert sum(r["planted_alive"] for r in rows) / 3 >= 0.25
+
+
+def test_reactivity_times_tokens_is_the_rule():
+    # the same r x T (~0.026) is good at T = 64 and T = 256; r x T = 2 at T = 64 collapses the code
+    m = _sim()
+    for batch, r in ((64, 4e-4), (256, 1e-4)):
+        rows = [m.run("energy", s, 1500, [1500], w_kl=0.05, noise=0.05, reactivity=r, setpoint=0.25, batch=batch)[-1]
+                for s in range(3)]
+        assert sum(x["planted_alive"] for x in rows) / 3 <= 0.1 and min(x["recovered"] for x in rows) >= 12, (batch, rows)
+    rows = [m.run("energy", s, 1500, [1500], w_kl=0.05, noise=0.05, reactivity=2.0 / 64, setpoint=0.25, batch=64)[-1]
+            for s in range(3)]
+    assert max(x["recovered"] for x in rows) <= 6 and min(x["recon"] for x in rows) > 0.02, rows

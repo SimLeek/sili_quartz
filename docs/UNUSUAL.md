@@ -37,6 +37,12 @@ too-quiet neuron's activation and lowering a too-busy one's
 (`energy.NeuronEnergy` energy_loss; `ScanEnergy.reactivity`, trainer
 `--energy-reactivity`). The fast scan version used in track A had dropped it.
 *Trap:* a perturbation-only energy.
+Its strength scales as reactivity x tokens per call (the error is a sum
+over tokens, the task loss a mean): in the duplicates sim the best codes
+sat at r x T ~ 0.02-0.03 and the code collapsed above ~0.3 at every token
+count ([results](results/2026-12-08-setpoint-vs-kl.md)). `energy.check_reactivity`
+warns above 0.1 and raises above 1.0 (trainer `--energy-reactivity-limit`).
+*Trap:* keeping a reactivity while changing the window length.
 
 **Curiosity is predictive information, not prediction error** (working bet).
 The drive is a pointwise mutual-information estimate between the past

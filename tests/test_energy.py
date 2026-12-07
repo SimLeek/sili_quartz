@@ -10,8 +10,10 @@ import numpy as np
 import pytest
 import torch
 
-from sili_quartz.energy.energy import (EnergyDynamics, abs_slope1_at_zero, kl_bernoulli, population_kl,
-                                       soft_active, unit_kl)
+import warnings
+
+from sili_quartz.energy.energy import (REACTIVITY_TOKENS_MAX, REACTIVITY_TOKENS_WARN, EnergyDynamics, abs_slope1_at_zero,
+                                       check_reactivity, kl_bernoulli, population_kl, soft_active, unit_kl)
 
 DEVICE = os.environ.get("SQ_DEVICE", "cpu")
 N = 128
@@ -234,3 +236,53 @@ def test_kl_off_gives_no_kl_gradient():
     _, aux, _ = EnergyDynamics(**cfg)(h)
     aux.backward()
     assert h.grad is None or bool((h.grad == 0).all())
+
+
+# -- reactivity x tokens (docs/results/2026-12-08-setpoint-vs-kl.md) ----------------------------
+
+
+def test_check_reactivity_scales_with_tokens():
+    # the same reactivity is fine on a short call and too strong on a long one: the rule is r x T
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert check_reactivity(1e-4, 256) == pytest.approx(0.0256)  # the sim's good setting: silent
+    with pytest.warns(UserWarning, match="reactivity x tokens"):
+        check_reactivity(1e-4, 2048)  # 0.2: warns
+    with pytest.raises(ValueError, match="collapsed"):
+        check_reactivity(1e-4, 20_000)  # 2.0: raises
+    assert check_reactivity(1e-4, 20_000, limit=None, warn=False) == pytest.approx(2.0)  # ablations
+
+
+def test_check_reactivity_thresholds():
+    assert REACTIVITY_TOKENS_WARN < REACTIVITY_TOKENS_MAX
+    with pytest.raises(ValueError):
+        check_reactivity(REACTIVITY_TOKENS_MAX * 1.01, 1)
+    with pytest.warns(UserWarning):
+        check_reactivity(REACTIVITY_TOKENS_WARN * 1.01, 1)
+
+
+def test_energy_dynamics_counts_tokens_as_the_leading_dims():
+    cfg = BASE | {"p": 1.0, "reactivity": 1e-3}
+    with pytest.raises(ValueError, match="EnergyDynamics"):
+        EnergyDynamics(**cfg)(torch.randn(2000, 16, device=DEVICE, requires_grad=True))  # 2000 tokens: 2.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        EnergyDynamics(**cfg)(torch.randn(20, 16, device=DEVICE, requires_grad=True))  # 20 tokens: 0.02
+        with torch.no_grad():  # no gradient, no setpoint pull: not checked
+            EnergyDynamics(**cfg)(torch.randn(2000, 16, device=DEVICE))
+    EnergyDynamics(**(cfg | {"reactivity_limit": None}))(torch.randn(2000, 16, device=DEVICE, requires_grad=True))
+
+
+def test_good_settings_run_clean():
+    # both KLs + the setpoint error at r x T in the good band: no warning, finite, KL and setpoint
+    # gradients both present
+    cfg = BASE | {"p": 1.0, "precision": 0.05, "unit_precision": 0.05, "density": 0.1, "reactivity": 1e-4,
+                  "setpoint": 0.25}
+    ed = EnergyDynamics(**cfg)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for _ in range(5):
+            h = (0.2 * torch.randn(256, 24, device=DEVICE)).requires_grad_()
+            _, aux, _ = ed(h)
+            aux.backward()
+            assert torch.isfinite(aux) and torch.isfinite(h.grad).all() and bool((h.grad != 0).any())

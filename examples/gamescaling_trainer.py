@@ -193,6 +193,11 @@ def main() -> None:
                          "neuron's |activation| gets gradient toward keeping its energy at the setpoint (1.0): "
                          "up when it is too quiet, down when too busy. 0 = the forward perturbation only. With "
                          "--lr-tether it is stepped with the tether (a representation term), not the policy")
+    ap.add_argument("--energy-reactivity-limit", type=float, default=1.0,
+                    help="raise if --energy-reactivity x tokens per replayed window exceeds this (0 = no limit, "
+                         "for ablations); warns above 0.1. The setpoint error is a sum over tokens: in the "
+                         "duplicates sim it collapsed the code above ~0.3 at every token count, best ~0.03 "
+                         "(docs/results/2026-12-08-setpoint-vs-kl.md). B1c's 1e-5 x ~2,700 tokens = 0.027")
     ap.add_argument("--lr-tether", type=float, default=None,
                     help="give the tether its own AdamW over the same adapters at this lr (direct params at "
                          "lr/5), stepped from the tether's own gradient; the policy's optimizer keeps --lr. "
@@ -391,6 +396,7 @@ def main() -> None:
     energy = make_energy(model, mlp_means, attn_means, io_means=io_means if a.energy_io else None,
                          n_choice=len(cols), col=a.energy_col)
     energy.reactivity = a.energy_reactivity
+    energy.reactivity_limit = a.energy_reactivity_limit or None
     site_w = None  # per-site weights for the setpoint-distance reward
     if "energy" in drives_set:  # sites: MLP outputs per layer, then attention outputs per layer, then the input sites
         nl = len(mlp_means)

@@ -19,6 +19,8 @@ As in sili there is no batch dimension: the caller iterates batches and time.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import torch
 from torch import Tensor, nn
@@ -28,6 +30,37 @@ def abs_slope1_at_zero(x: Tensor) -> Tensor:
     """|x| with gradient 1 at exactly 0, as in sili `cpu.py` abs_backward."""
     return torch.where(x == 0, x, x.abs())
 
+
+
+# -- setpoint-error strength (docs/results/2026-12-08-setpoint-vs-kl.md) ---------------------------
+# The setpoint error is a SUM over the call's tokens (and units), the task loss usually a mean, so its
+# pull against the task grows with reactivity x tokens. Measured in the duplicates sim (T = 64, 256,
+# 1024 tokens per step; any decay / cost, energy sits clipped): the best codes at r x T ~ 0.02-0.03,
+# reconstruction worse from ~0.03, collapse (every activation driven to 0) between 0.2 and 1.0 at
+# every T. An approximate rule from one toy task: a different task-loss scale moves it, which is
+# why the trainer should also log the setpoint / task gradient-norm ratio (TODO).
+REACTIVITY_TOKENS_GOOD = 0.03
+REACTIVITY_TOKENS_WARN = 0.1
+REACTIVITY_TOKENS_MAX = 1.0
+
+
+def check_reactivity(reactivity: float, tokens: int, limit: float | None = REACTIVITY_TOKENS_MAX,
+                     where: str = "energy", warn: bool = True) -> float:
+    """reactivity x tokens (r x T) for one call. Warns above REACTIVITY_TOKENS_WARN (when warn), raises
+    ValueError above limit (None = no limit, for deliberate ablations). Returns r x T."""
+    rt = float(reactivity) * int(tokens)
+    if limit is not None and rt > limit:
+        raise ValueError(
+            f"{where}: reactivity {reactivity:g} x {tokens} tokens = {rt:.3g} > {limit:g}. The setpoint "
+            f"error (a sum over tokens) collapsed the code above ~0.3 in the duplicates sim at every token "
+            f"count (docs/results/2026-12-08-setpoint-vs-kl.md); good codes at ~{REACTIVITY_TOKENS_GOOD}. "
+            f"Lower the reactivity to ~{REACTIVITY_TOKENS_GOOD / max(int(tokens), 1):.2g} for {tokens} tokens, "
+            f"or pass limit None for an ablation.")
+    if warn and rt > REACTIVITY_TOKENS_WARN:
+        warnings.warn(f"{where}: reactivity x tokens = {rt:.3g} (> {REACTIVITY_TOKENS_WARN}): in the duplicates "
+                      f"sim the code degraded from ~0.03 and collapsed between 0.2 and 1.0 "
+                      f"(docs/results/2026-12-08-setpoint-vs-kl.md)", stacklevel=3)
+    return rt
 
 # -- sparsity priors (shared with tools/sims/kl_duplicates.py, whose results they reproduce) -------
 
@@ -264,6 +297,7 @@ class EnergyDynamics(nn.Module):
         rate_decay: float = 0.01,
         kl_threshold: float = 0.1,
         kl_width: float = 0.02,
+        reactivity_limit: float | None = REACTIVITY_TOKENS_MAX,
     ):
         super().__init__()
         assert np.finfo(np.float32).eps * 2 <= activation_cost <= 4.0, (
@@ -300,6 +334,9 @@ class EnergyDynamics(nn.Module):
         self.rate_decay = float(rate_decay)
         assert kl_width > 0.0
         self.kl_threshold, self.kl_width = float(kl_threshold), float(kl_width)
+        # reactivity x tokens per call above this raises, above REACTIVITY_TOKENS_WARN warns (once)
+        self.reactivity_limit = reactivity_limit
+        self._reactivity_warned = False
 
         # running state, shaped by the first h it sees
         self.energy: Tensor | None = None
@@ -342,6 +379,11 @@ class EnergyDynamics(nn.Module):
             self._wake_sign = torch.as_tensor(signs, dtype=torch.float32, device=h.device)
 
         density = self.density if density_override is None else float(density_override)
+        if self.reactivity > 0.0 and torch.is_grad_enabled() and h.requires_grad:
+            tokens = h.numel() // (h.shape[-1] if h.dim() > 0 else 1)
+            check_reactivity(self.reactivity, tokens, self.reactivity_limit, "EnergyDynamics",
+                             warn=not self._reactivity_warned)
+            self._reactivity_warned = self._reactivity_warned or self.reactivity * tokens > REACTIVITY_TOKENS_WARN
         units = h.shape[-1] if h.dim() > 0 else 1
         if self.unit_precision > 0.0 and (self.unit_rate is None or self.unit_rate.shape != (units,)):
             self.unit_rate = torch.full((units,), density, dtype=torch.float32, device=h.device)  # start at target
