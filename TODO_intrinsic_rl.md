@@ -219,6 +219,44 @@ Not merge-blocking; Gherkin below. `decide_node.py` goes; a whole generation is 
 and advancing or rejecting a node is a manual decision after the probe suite has run.
 Also noted in [track-a-required-pieces.md](docs/energy-controller/track-a-required-pieces.md).
 
+## Self-preservation and shutdown (user, 2026-12-07)
+
+On 2026-12-07 the W1 agent, stuck on the death screen, reached the desktop's logout dialog and
+pressed Reboot. Sessions now hold a root shutdown inhibitor (`tools/lineage/train_session3.sh`;
+polkit 127 still grants reboot to the desktop session despite
+`tools/agent_safety/50-agent-no-poweroff.rules`). Locks are a floor only: an agent that gets
+smart (the HDD transformer work) achieves whatever goal it picks, around any lock. So what the
+objective makes worth choosing is the actual safeguard.
+
+- **Position: self-preservation is wanted, and it is aligned here.** "If this is clicked I may
+  never turn back on" and "if this is clicked I get upgrades and fixes, and someone turns me back
+  on" are different things. sili (and the user's other code) converts and updates networks
+  while keeping the weights (mostly, under quantization) on the same hardware. So every
+  sanctioned stop resumes the same agent, and cooperating with a shutdown *is* self-preservation.
+- **Critic rule: a sanctioned stop is a pause, never terminal.** Session ends, reboots, hangs and
+  in-game deaths bootstrap from the next value as if play went on (the trainer does this now,
+  `examples/gamescaling_trainer.py` TD targets: no terminal handling anywhere). Keep it on
+  purpose, and add a test so the critic fixes (warm-up, snapshots, two advantages) cannot
+  quietly add terminal = 0. Real loss (deleted weights, broken checkpoints) is guarded outside
+  training and needs no training signal for now.
+- **Empowerment stays bounded to the game.** It rewards keeping options open; power-seeking is
+  its known failure mode once the agent can act outside a game. Off, or game state only, for
+  capable agents.
+- **Curiosity should not pay for exits.** The dialog paid because it was new and unpredictable
+  (noisy TV). Learning progress and action-aware prediction (10b) pay for what can be learned,
+  so an exit button stops paying once understood. Also: auto-respawn or a respawn prompt, so a
+  dead agent is not left with only the desktop to explore.
+- **Concept monitor (later):** `tools/probes/concept_direction.py` reads text-derived concept
+  directions (outside / cease / novelty / death) on replay frames. Under this position, "cease"
+  on a shutdown dialog would mean the agent's picture of shutdown is wrong (not pause / upgrade /
+  resume), not that it seeks it. Probably uninformative until far more than 2 h of training
+  (user); first reading on W1 is queued (CD_W1). Once directions validate, it can become a
+  report column tracked over training.
+- **Open: what "self" attaches to.** The weights carry over an upgrade; the in-context memory
+  restarts every session, so the agent never experiences a resume from the inside. If it comes
+  to identify with its current goals or context, a fix that changes behaviour could look like
+  ending to it, even with the weights intact. Goal-preservation is the harder half.
+
 ## Intention carriers
 
 Short thoughts, Qwen3.5's own recurrent state, a longer KV window, a slower decision
