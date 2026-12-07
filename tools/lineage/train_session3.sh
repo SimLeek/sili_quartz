@@ -4,6 +4,17 @@
 C=$1; ARM=$2; DOSE=$3; TAG=$4; SECS=${5:-7200}; TX=${6:-}; AX=${7:-}
 NAME=t_${TAG}; R=~/runs/$NAME; T0=$(date +%s)
 mkdir -p $R
+# The agent plays this desktop and has reached the logout dialog and pressed Reboot (2026-12-07,
+# after Shut down on 2026-11-29). polkit 127 still grants org.freedesktop.login1.reboot to the
+# active desktop session despite tools/agent_safety/50-agent-no-poweroff.rules (checked with
+# pkcheck: power-off, halt, suspend denied; reboot granted even by an exact-match deny rule), but it
+# denies *-ignore-inhibit. So a root-held block inhibitor for the whole session stops reboot,
+# power-off and sleep from the desktop. Root (sudo reboot) can still override it.
+sudo -n systemd-inhibit --what=shutdown:sleep:handle-power-key:handle-suspend-key:handle-hibernate-key:handle-reboot-key \
+  --mode=block --who="training session $NAME" --why="the agent plays this desktop" sleep $(( SECS + 3600 )) \
+  < /dev/null > /dev/null 2>&1 &
+INH=$!
+trap 'kill $INH 2>/dev/null' EXIT
 bash ~/runs/sandbox_mode.sh session >> $R/sandbox_mode.log 2>&1
 RUN=$NAME EXTRA="--replay-dir $R/replay --sync-dir $R/sync --energy --dose-file $R/dose.json $AX" bash ~/runs/a0_launch.sh $C $SECS
 until [ -s $R/actor.jsonl ] || ! kill -0 $(cat $R/guard.pid) 2>/dev/null; do sleep 5; done
