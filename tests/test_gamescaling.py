@@ -307,3 +307,17 @@ def test_auto_max_len_fits_free_memory_minus_reserve(monkeypatch):
     assert auto_max_len(model, reserve_gib=1.5, copies=3, cap=8192) == 8192
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (2**30, 6 * 2**30))  # less than the reserve
     assert auto_max_len(model, reserve_gib=1.5) == 2048
+
+
+def test_full_window_leaves_room_for_the_next_turn():
+    """After a trim to sink + window, the next turn's prefill plus the decoder's 512-token margin
+    must still fit max_len (FastDecoder.load raises otherwise; the W1/W2/R2e crash, 2026-12-07)."""
+    from sili_quartz.streaming.gamescaling import full_window
+
+    for max_len in (8192, 39936):
+        for sink in (900, 1500):
+            for per_turn in (None, 300, 450, 600):
+                w = full_window(max_len, sink, per_turn)
+                n_next = per_turn or 600
+                assert sink + w + n_next + 512 <= max_len
+                assert w >= max_len - sink - 512 - 2 * n_next  # still uses nearly all of the buffer

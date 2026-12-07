@@ -2,7 +2,7 @@
 # One training session: world reset, actor (2060) with replay/sync/energy, trainer (P40) for ARM.
 # usage: train_session3.sh COMMIT ARM DOSE TAG [SECS] [TRAINER_EXTRA] [ACTOR_EXTRA]
 C=$1; ARM=$2; DOSE=$3; TAG=$4; SECS=${5:-7200}; TX=${6:-}; AX=${7:-}
-NAME=t_${TAG}; R=~/runs/$NAME
+NAME=t_${TAG}; R=~/runs/$NAME; T0=$(date +%s)
 mkdir -p $R
 bash ~/runs/sandbox_mode.sh session >> $R/sandbox_mode.log 2>&1
 RUN=$NAME EXTRA="--replay-dir $R/replay --sync-dir $R/sync --energy --dose-file $R/dose.json $AX" bash ~/runs/a0_launch.sh $C $SECS
@@ -39,4 +39,12 @@ rm -rf $R/sync
 # the game only runs during sessions: stop the watcher and close it (probes and evals do not need it)
 kill $(cat ~/robonet_logs/mc_watch.pid) 2>/dev/null; sleep 1
 ~/claude_code/robot_network/venv/bin/python ~/robonet_logs/minecraft.py stop >/dev/null 2>&1
+# A session that ended well short of SECS (the actor crashed, or the game hung and was killed) has
+# no checkpoints worth probing: exit 3 so the queue marks it failed and holds its probes and evals.
+EL=$(( $(date +%s) - T0 ))
+if [ $EL -lt $(( SECS * 9 / 10 )) ]; then
+  WHY=$(grep -h -m1 -E "Error|hang:" $R/actor.log $R/mc_watch.log 2>/dev/null | head -1 | cut -c1-200)
+  echo "SESSION_SHORT $NAME: ${EL}s of $SECS. ${WHY:-no error found in actor.log or mc_watch.log}"
+  exit 3
+fi
 echo SESSION_DONE $NAME

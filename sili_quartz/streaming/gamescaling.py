@@ -638,15 +638,14 @@ class StreamingPolicy(GameScalingPolicy):
         """The attention KV kept after each decision, besides the sink (tokens).
 
         kv_window (tokens) or kv_turns (turns) override it; otherwise the window
-        fills the decoder's whole KV buffer (max_len minus the sink and the
-        decoder's 512-token decoding margin), so the memory the GPU already holds
-        for it is used instead of clipping early.
+        fills the decoder's KV buffer (full_window), so the memory the GPU
+        already holds for it is used instead of clipping early.
         """
         if self.kv_window is not None:
             return self.kv_window
         if self.kv_turns is not None:
             return self.kv_turns * (self.per_turn or 300)
-        return max(0, self.decoder.max_len - self.sink - 512)
+        return full_window(self.decoder.max_len, self.sink, self.per_turn)
 
     def _trim(self) -> None:
         window = self.window_tokens()
@@ -778,6 +777,17 @@ class StreamingPolicy(GameScalingPolicy):
         if self.keep_transcript:
             self.transcript.append(THINK_OPEN + self.think_text)
         return logits, fed
+
+
+def full_window(max_len: int, sink: int, per_turn: int | None) -> int:
+    """The largest KV window (tokens, besides the sink) that still fits the next turn.
+
+    After a trim the cache holds sink + window; the next turn's prefill (about
+    per_turn tokens: frame + text) and the decoder's 512-token decoding margin
+    must fit on top of that (FastDecoder.load). Two turns are reserved, since a
+    turn's length varies with the action text it carries.
+    """
+    return max(0, max_len - sink - 512 - 2 * (per_turn or 600))
 
 
 def torch_cat_keep(x, head: int, tail: int):

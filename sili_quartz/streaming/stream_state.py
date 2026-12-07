@@ -228,7 +228,7 @@ class Replayer:
 
     @torch.no_grad()
     def step(self, row: dict, frame) -> "torch.Tensor":
-        from sili_quartz.streaming.gamescaling import torch_cat_keep
+        from sili_quartz.streaming.gamescaling import full_window, torch_cat_keep
 
         dev = self.model.device
         text = self.first if self.cache is None else self.owed + self.turn
@@ -258,7 +258,7 @@ class Replayer:
         if self.turns == 2:
             self.per_turn = n
         window = (self.kv_turns * (self.per_turn or 300) if self.kv_turns is not None
-                  else max(0, self.max_len - self.sink - 512))
+                  else full_window(self.max_len, self.sink, self.per_turn))
         if self.kv_len > self.sink + window:
             for i, kind in enumerate(self.types):
                 if kind != "linear_attention":
