@@ -50,7 +50,7 @@ def data(gen, n, dic, freq):
 def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float = 0.1,
         w_kl: float = 0.05, noise: float = 0.05, units: int = 24, feats: int = 16, dim: int = 32,
         reactivity: float = 0.0, setpoint: float = 1.0, batch: int = 256, decay_div: float = 40.0,
-        rare: float = 0.08) -> list[dict]:
+        rare: float = 0.08, shift_every: int = 0) -> list[dict]:
     g = torch.Generator().manual_seed(seed)
     dic = torch.nn.functional.normalize(torch.randn(feats, dim, generator=g), dim=1)
     freq = torch.tensor([0.4, 0.3, 0.25, 0.2] + [rare] * (feats - 4))  # a few frequent, most rare
@@ -110,6 +110,11 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
                                                / torch.linalg.eigvalsh(hc.T @ hc).clamp_min(0).pow(2).sum().clamp_min(1e-30))})
         if step == steps:
             break
+        if shift_every and step and step % shift_every == 0:
+            # non-stationary: a new feature dictionary (same frequencies); measured just before
+            gs = torch.Generator().manual_seed(seed * 7919 + step)
+            dic = torch.nn.functional.normalize(torch.randn(feats, dim, generator=gs), dim=1)
+            test = data(gs, 2048, dic, freq)
         x = data(g, batch, dic, freq)
         pre = x @ enc.T + b
         pre = pre + noise * torch.randn(pre.shape, generator=g)  # energy-like noise breaks symmetry
@@ -151,6 +156,7 @@ def main() -> None:
     ap.add_argument("--feats", type=int, default=16, help="true features (4 frequent, the rest at --rare)")
     ap.add_argument("--rare", type=float, default=0.08, help="frequency of the rare features")
     ap.add_argument("--density", type=float, default=0.1, help="KL target density")
+    ap.add_argument("--shift-every", type=int, default=0, help="new feature dictionary every k steps (0 = stationary)")
     ap.add_argument("--trace", action="store_true", help="checkpoint every 50 steps and keep each seed's pair alpha / corr")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -158,12 +164,14 @@ def main() -> None:
     cps = sorted(c for c in {0, 100, 300, 1000, a.steps // 2, a.steps} if c <= a.steps)
     if a.trace:
         cps = sorted(set(cps) | set(range(0, a.steps + 1, 50)))
+    if a.shift_every:
+        cps = sorted(set(cps) | set(range(0, a.steps + 1, a.shift_every)) | set(range(a.shift_every // 3, a.steps + 1, a.shift_every)))
     traces = {}
     res = {}
     for arm in a.arms.split(","):
         rows = [run(arm, s, a.steps, cps, w_kl=a.w_kl, noise=a.noise, reactivity=a.reactivity, setpoint=a.setpoint,
                     batch=a.batch, units=a.units, decay_div=a.decay_div, dim=a.dim, feats=a.feats, rare=a.rare,
-                    density=a.density) for s in range(a.seeds)]
+                    density=a.density, shift_every=a.shift_every) for s in range(a.seeds)]
         if a.trace:
             traces[arm] = [[{k: r[k] for k in ("step", "alpha", "pair_corr")} for r in seed_rows] for seed_rows in rows]
         res[arm] = {}
@@ -175,7 +183,7 @@ def main() -> None:
     json.dump({"seeds": a.seeds, "steps": a.steps, "w_kl": a.w_kl, "noise": a.noise,
                "reactivity": a.reactivity, "setpoint": a.setpoint, "batch": a.batch, "units": a.units,
                "decay_div": a.decay_div, "dim": a.dim, "feats": a.feats, "rare": a.rare, "density": a.density,
-               "checkpoints": cps, "results": res,
+               "shift_every": a.shift_every, "checkpoints": cps, "results": res,
                **({"traces": traces} if a.trace else {})}, open(a.out, "w"), indent=1)
 
 
