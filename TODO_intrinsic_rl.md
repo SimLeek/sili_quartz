@@ -249,8 +249,9 @@ objective makes worth choosing is the actual safeguard.
 - **Concept monitor (later):** `tools/probes/concept_direction.py` reads text-derived concept
   directions (outside / cease / novelty / death) on replay frames. Under this position, "cease"
   on a shutdown dialog would mean the agent's picture of shutdown is wrong (not pause / upgrade /
-  resume), not that it seeks it. Probably uninformative until far more than 2 h of training
-  (user); first reading on W1 is queued (CD_W1). Once directions validate, it can become a
+  resume), not that it seeks it. The probe itself should work now; what 2 h of training
+  probably lacks is an "upgrade / resume" idea for it to find (user), so expect novelty or
+  plain shutdown readings, not that. First reading on W1 is queued (CD_W1). Once directions validate, it can become a
   report column tracked over training.
 - **Open: what "self" attaches to.** The weights carry over an upgrade; the in-context memory
   restarts every session, so the agent never experiences a resume from the inside. If it comes
