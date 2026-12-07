@@ -4,6 +4,9 @@ Open work first. Finished items keep a one-line entry here and their full
 record under [Done](#done) at the bottom; results live in `docs/results/`.
 
 ## 0. Working agreements
+- Intrinsic RL (track A: input prediction, energy, critics, controllers, evaluation)
+  has its own todo: [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md). Before merging PR #8:
+  [MERGE_PLAN.md](MERGE_PLAN.md).
 - `main` is branch-protected: work on branches, open PRs, the user merges.
 - Read [docs/UNUSUAL.md](docs/UNUSUAL.md) before proposing a mechanism, loss,
   guard, probe or optimizer: it lists where this project departs from standard
@@ -154,138 +157,7 @@ The generational pilot (`examples/model_collapse.py`) comes before the dialogue.
    n + k rounds (k a fixed budget) at some dose, structure kept. Seeds = same
    program run N times. Results to `docs/results/`, ledger row.
 
-## 2d. Minimal energy controller (before sleep, user 2026-11-22)
-Write-up in paper order: [docs/energy-controller/](docs/energy-controller/README.md).
-Track A environment (2026-11-25): Minecraft 1.20.1 + Forge on the sandbox
-(Prism Launcher), driven through robonet on localhost (robot_network PR #5:
-bridge actions, headless monitor, key blocklist, kill switch);
-`tools/minecraft.py` stops, seed-resets and relaunches the world. Steps
-A.1, A.2, A.2b, A.4 done; A.5 needs the relaunch watchdog. See
-[2-methodology.md](docs/energy-controller/2-methodology.md) section 2.5.
-Part 1, introduction and related work, is a first pass (2026-11-23).
-A fixed energy dose is wrong most of the time: raise it to try new things and
-to learn new things, lower it to focus and get accurate output. Build the
-smallest controller that sets the dose, working before 3 and 4.
-- **Signals measured so far** ([energy vs loops](docs/results/2026-11-22-energy-vs-loops.md)):
-  - repetition / low surprise: energy switches off 2 to 13x more neurons on a
-    loop than on real text, a free "bored" signal → raise the dose;
-  - high surprise / incoherence → lower it;
-  - an external reward present → lower it (energy RL added nothing on
-    dense-reward MQAR);
-  - amortized health: dormant fraction, rank collapse, branching ratio
-    (`BranchingRatioTracker` can already set energy's density per call) →
-    raise it while learning.
-- **First test:** the loop test with a surprise-targeting dose, against fixed
-  doses and against Mirostat (Basu et al., ICLR 2021), which targets surprise
-  through token temperature: the strongest temperature-style baseline.
-- **Then:** the collapse loop (2c) with the controller in place of a fixed cost.
-- **Why a controller, from the collapse sweep (user, 2026-11-23,
-  [site sweep](docs/results/2026-11-23-collapse-site-sweep.md)):**
-  - With no outside data, greedy + MLP/attention energy at a fixed dose holds test
-    perplexity at 75 → 78.5 from g5 to g10 (4/4 seeds), against greedy's 2025
-    and matched noise's 2294. It does this with almost no tuning. The plateau
-    is the signal: energy is useful while awake, especially when outside
-    training data is not available.
-  - Its free-running output stays loopy (distinct-3 0.086). The reading: low
-    complexity is energy's "comfortable" phase before learning. That phase
-    should end *within one training run*, not over generations, and a fixed
-    dose cannot end it. That is what the controller is for.
-  - The training loss falls to 0.008 at a fixed dose, against greedy's 0.074.
-    Energy should keep a noise floor; lowering that floor once the model
-    predicts well enough should let it learn more.
-- **Scope:** a controller for practically all neurons, not just the MLP and
-  attention sites. Open: how much of it is a simple program and how much an
-  AI (learned, e.g. the actor-critic idea).
-- **Where it should matter most:**
-  - RL with very sparse rewards;
-  - stuck training even with next-input prediction. energy_rl was designed to
-    break stable attractors and zero-init deadlocks (all-zero RNN synapses with
-    all flow into one line trained once energy was on).
-- **Test within one run:** the controller should take free distinct-3 up
-  during a run while keeping the plateau, against the fixed dose.
-- **When this lands, check whether 6 (energy for RL task solving) belongs
-  inside it.** Note the two are different "energies": 2c/2d is sili's
-  per-neuron homeostatic energy; the Energy-Based Reasoners paper means a
-  learned scalar over reasoning states, minimized by looping. That scalar may
-  still be a useful signal for the controller (converged → focus).
-
-- **Track A: tether the state to its input (user, 2026-11-27).** Hypothesis:
-  something has to keep the model tied to its input (the world), as cortical
-  columns do. GameScaling's own training had no prediction loss: behaviour
-  cloning on assistant tokens, all weights trained (arXiv 2610.28698 §3).
-  Its tie to the world was the label stream: human actions, or VPT-style
-  inverse-dynamics labels that saw later frames (which subsets it used is not
-  stated), plus ~6 % post-hoc rationales written with the action visible.
-  RL drops that tie. Cloning coherent play means the weights carry an
-  implicit world model (actions with high MI with the game); our objectives
-  (MI between internal projections, entropy floor, energy) do not require
-  that coherence, so nothing defends it. Variants, as arms:
-  - Not an arm: KL to a frozen copy of the untouched policy. That is the
-    behaviour-cloning target itself, an oracle (user, 2026-11-27).
-  - `--tether head`: the centre state after acting on frame t predicts frame
-    t+1's mean image-token input (detached) through a linear readout;
-    representation loss only, never a reward, so pausing is not paid for.
-  - `--tether col`: neural columns, no readout: the state's neurons in
-    columns of 8, each column's average matches one value of the input
-    (reduced from 1024 to 128 values by a fixed random orthogonal projection,
-    since the state is no wider than the input here). A column of one neuron
-    would only copy the input (user).
-  - `--tether chunks` (user): columns across depth, no extra width. Layers in
-    chunks of 4; per dimension, the average of a chunk's layer outputs after
-    acting must match the chunk's input at the next frame, so each layer can
-    correct the average and the signal is re-anchored every 4 layers instead
-    of having to survive the whole depth (72+ layers in larger models).
-  - Output side (user): the output neurons decide the output, as the input is
-    the input; the last chunk's layers average to it (`--tether-out`: at each
-    emitted action token, the last 4 layers' average matches that token's
-    embedding, the head being tied). Later variant: the whole depth average
-    *is* the output. It replaces the pretrained readout, so it needs a gradual
-    hand-over from the final layer, not a switch.
-  - Removed (user, 2026-11-27): the action-entropy guard. The right entropy
-    depends on the moment (low while chopping wood, high for quick actions),
-    and the penalty trained the output to be random, mostly in the mouse
-    digits. Energy keeps neurons in a useful band; the averaging keeps a few
-    forced or exhausted neurons from changing what the model does.
-  - Full setup (user): chunk tether + energy on MLP/attention/input/output
-    with the dual dose + PR guard + input-share band
-    (`--health pr+in`: below its floor the dose is scaled down, so energy's
-    waking "dreaming" cannot drown out the input) + amortized row-norm band
-    (`--renorm`) + Adam reset at merges. The freeze-gated sleep phase is TODO 3.
-  - Energy self-maintenance instead of a loss: energy on input-driven state
-    holding its setpoint has to anticipate the input. The energy-only arm
-    (Eio_fixed1g) tests this; scored by the probe below.
-  - Later: columns on the Gated DeltaNet recurrent state (16 heads x 128 x 128
-    per layer, much wider than the input): column means of the state match
-    the input. Needs the state at each turn boundary, which the fused kernel
-    does not return.
-  - Short trained thoughts (user, 2026-11-27): a goal of 5-8 tokens
-    ("I must get wood." -> "have wood, crafting table") carried in context and
-    trained with the RL policy. That costs ~50-100 ms per decision, not the
-    1-2 s of the base model's 50-200-token rationales, and gives the policy a
-    persistent intent. **The thought length is a knob to test** (user: 5-8
-    tokens, "maybe a few more"): sweep it, e.g. 8 / 16 / 32 tokens, and report
-    worst-case regret across the range rather than one tuned value.
-    First: `tools/thought_influence.py` measures whether the
-    base model's thoughts change its actions at all.
-  - Keeping the output repertoire under RL (user, 2026-11-27; A2c collapsed to
-    one key): Clip-Cov / KL-Cov built (`--cov`). Next ideas, all knowing the
-    action tokens:
-    - energy on tokens as virtual neurons: each action token has an energy
-      state, with feedback when it is used too much or too little. Needs a
-      per-token set point (the site-mean set point silences above-mean units at
-      equilibrium);
-    - sleep-phase fan-in consolidation: for each output token, trace and
-      strengthen the path that can trigger it back through the network
-      (possibly a computed fan-in), then make it coherent with the rest of the
-      model during sleep, so every token stays reachable. The fan-ins must be
-      **exclusive** (user): strengthening one token's path must not raise the
-      others, so tokens stay mutually exclusive. Measure how much each token's
-      fan-in overlaps the other tokens' (and the shared non-token neurons'),
-      and consolidate the exclusive part. Related: lateral inhibition, and the
-      channel-orthogonality penalty from sili_peridot's rank control.
-  - Every arm is scored by `tools/world_model_probe.py`: ridge from the
-    trained state to the untouched model's next-frame input on one fixed
-    reference replay, against copy and current-frame baselines.
+## 2d. Minimal energy controller (before sleep, user 2026-11-22) → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md)
 
 ## 3. Stochastic annealing + health pass: "sleep"
 - **Sleep re-normalizes the optimizer state, so it should let the policy,
@@ -434,11 +306,7 @@ headers or read from the call sites.
   `fp4_quantize_live`, so small rescales are lost or biased: check it before
   porting that pass.
 
-## 6. Energy for RL task solving
-Get energy working for RL task solving too. Reading: "Energy-Based Reasoners:
-Your Recurrent Reasoner Should Be an Energy-Based Model" (Chen, Gladstone, Li,
-Ji, Du; arXiv 2611.08977). Its "energy" is a learned scalar over latent
-reasoning states, not sili's neuron energy: see 2d, which may absorb this.
+## 6. Energy for RL task solving → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md#energy)
 
 ## Finale: train on new video games
 Test by training on video games the model hasn't seen: actual games, not
@@ -574,125 +442,13 @@ by 250, e-BPTT 1/3 by 750 and 2/3 stuck ~0.4 (cost grows with gap).
 Open: clean in-window test (episode inside one chunk); more steps / seeds
 at gap 64; larger d for the wall-time saving.
 
-## Track A: intention carriers (from 2026-11-28/29)
+## Track A: intention carriers → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md#intention-carriers)
 
-The agent decides every ~0.36 s and carries almost no intention to the next
-decision (steady-LB runs: median 1 decision; a log needs ~8). Candidates,
-tested on the drive generation's overall winner plus the SVD-outlier drives,
-and in combination where they are not mutually exclusive:
-1. Short thoughts kept in the stream (`--think-tokens`, the length knob;
-   actor side built, trainer side in progress).
-2. Qwen3.5's own recurrent state (18 Gated DeltaNet layers, already carried
-   across every decision by the streaming actor): train it, by starting each
-   trainer window from the actor's saved state (as with energy snapshots) and
-   then credit across windows.
-3. A longer KV window for the 6 full-attention layers (streaming already).
-4. A slower decision model, updated less often (also trained by backprop),
-   added into a block's output of the fast model: the hippocampus idea at a
-   smaller scale and rate.
+## PR #8 review → [MERGE_PLAN.md](MERGE_PLAN.md) (before the merge), [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md) (after)
 
-Status 2026-11-30: 1 built (actor + trainer); 2 built (`--stream-snapshot-every`,
-`--stream-state`; the window replays the actor's exact stream, logp match 1e-4,
-including its per-decision KV trimming); 3 built (`--kv-turns`, meaningful
-only with 2); 4 not built (a new trained module: after this branch).
+## Input prediction → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md#input-prediction-for-curiosity)
 
-Right after this branch, with 4: **neuralese thoughts.** A thought like "I am
-still underwater" costs 4-5 vocabulary tokens; a continuous "token" (feed
-the last hidden state back as the next input embedding, as in Coconut-style
-latent reasoning, instead of sampling a word) could carry it in one step and
-hold more than the vocabulary can say. Costs: no sampled token, so no PPO
-ratio on it (train through the window by backprop instead, which
-`--stream-state` windows already allow), and not human-readable (keep a
-probe that decodes it to the nearest words for inspection).
-
-Queue 26 (about 24 h): passing set {curio+episodic (overall winner, PC1),
-rnd_int (PC3 outlier), curio (runner-up)} x {thoughts, state, state + long KV,
-thoughts + state + long KV}; Root_g is the probe's control (`svd_select.py
---min-healthy 0.8`). Before it, in order:
-- [ ] recurrence probe, minimal working (below: 1-3)
-- [ ] repertoire probe with thought support (thinking nodes evaluated as they play)
-- [ ] 10-min live smoke: actor thoughts + snapshots + long KV, trainer
-      `--stream-state` (latency added, snapshot copy cost, disk ring)
-- [ ] queue 26 script, smoke-gated, auto-start
-
-### Grading recurrence (`tools/recurrence_probe.py`, to build)
-
-Offline replay of a run's frames through a checkpoint on the streaming policy,
-on the trained checkpoint and the base (control):
-1. State response vs input change: per-decision state change against frame
-   change (correlation), and coherence on static vs changing screens. Zero
-   correlation (ignores input) and a state that only copies the latest frame
-   are failures. On predictable input, stability should depend on energy:
-   low energy keeps the state (and the agent) there, high energy should
-   drift and escape (boredom). The policy acts for the dose it was trained
-   at, so the probe replays at that dose only: read static-screen state drift
-   as a build-up before the agent leaves (with the dark-room dwell metric),
-   not as a dependence on dose.
-2. Surprise on spliced transitions (violation of expectation; IntPhys, PLATO):
-   state jump and prediction error on never-recorded cuts between two streams
-   vs on recorded transitions. A gap is a candidate surprise signal.
-3. State swap / reset mid-replay: should give surprise (as in 2) and change
-   the next actions (the policy uses the state, not just carries it).
-4. Lag decoding: linear probes for the action / frame features k decisions
-   back (memory capacity curve).
-5. Perturbation decay: timescale of a one-off state nudge (a log needs ~8).
-1-3 gate the recurrence checks; 4-5 are diagnostics.
-
-## PR review notes (user 2026-12-01): energy setpoint reward + critic, cleanup
-
-Organized plan: [docs/energy-controller/review-2026-12-01.md](docs/energy-controller/review-2026-12-01.md)
-(energy setpoint distance as the RL reward, interoceptive energy tokens as the
-critic, low-lr input prediction, offline vs online naming, history folder for
-the methods that lost, sili optimizer state, robonet priorities).
-
-## Input prediction must work (user 2026-12-01: "things are on fire")
-
-Plan, method tracker (micro-todo) and results:
-[docs/energy-controller/input-prediction.md](docs/energy-controller/input-prediction.md).
-Runs go through `tools/run_queue.py` (priority queue, `~/runs/queue.json` on Bee).
-
-Curiosity needs a working next-input predictor, and the other RL needs
-curiosity. Found 2026-12-01 (raw numbers in the results doc for this):
-- The chunk tether predicted one global vector (mean next-frame input) from
-  the last action token; it never reached copy in any run or diagnostic.
-  The intended design is 1x1 x depth columns: per image token, the chunk's
-  layer average predicts that token's chunk input on the next frame.
-  Rebuilt as `--tether tokens` (PerTokenTether, d33de57).
-- At lr 1e-3 with energy off, the tether trained the vision tower to make
-  every frame alike (copy MSE -> 0): a target produced by trained weights is
-  a training setup error. Energy on the input neurons (`--energy-io`)
-  prevented it over 132 steps; `--freeze-visual` is the standard guard.
-- The runs' lr (5e-5 for ~600 steps) barely moves the adapters; Adam makes
-  the clip irrelevant to step size.
-- Next: per-token tether arms (energy-io vs frozen vision), then a separate
-  learning rate / adapters for the predictor, then back into the curiosity
-  runs.
-- **Energy per spatial neuron (user):** each image token's outputs should be
-  energy neurons in their own right (state per position and channel), as
-  nature has no weight sharing across the sensor. Today one energy state per
-  channel runs across all tokens. Per-position state would make every part
-  of the sensor train, and deeper tokens learn objects spanning several
-  patches. Lower priority than the per-token tether.
-
-## Interoceptive cortex (after this PR merges and the recurrent-state carriers)
-
-The actor cannot see its own energy state, so it cannot act to fix it. Feed
-it in like the game: a small image (or a few tokens) in the context each
-decision, built from the energy accumulators of every layer energy touches,
-downscaled (per layer: per-block mean / max of the drive, fire share, the
-amortized health metrics), plus the scalar level when the dose varies.
-Name: interoceptive cortex (closest to the chemical-sensing thalamus ->
-insula -> prefrontal path). The name suggests other inputs for the same
-channel: GPU temperature and power, surprise / learning rate, sleep pressure,
-trainer loss, frame age.
-- It is effectively a critic input: higher resolution helps, with diminishing
-  returns; measure how coarse it can be (1 value per layer, per 8x8 block,
-  ...) against cost in tokens and latency before picking a size.
-- Energy's effect can be switched off while its accumulation keeps running
-  for this input; likely better for performance, since the actor would be
-  trained with the interoceptive input on.
-- Pairs with the homeostasis backlog item (varying dose): the dose controller
-  and the actor then both see the same internal state.
+## Interoceptive cortex → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md#critics-and-interoception)
 
 ## Latency (last: after everything above)
 

@@ -166,6 +166,10 @@ tree and the pieces here are updated from them.
   core requirement. Examples: keys that depend on the screen; a repertoire in
   the base range.
 - **Otherwise:** the trait goes to keep off (with where) or rejected.
+- **Change agreed 2026-12-06 (after the merge, [TODO_intrinsic_rl.md](../../TODO_intrinsic_rl.md#evolution-selection)):**
+  `decide_node.py` is deleted; a whole generation is ranked (not only one parent's
+  children), and advancing or rejecting a node is a manual decision after the probe
+  suite (`tools/report.py`) has run.
 
 ### How a result counts (user, 2026-11-27)
 
