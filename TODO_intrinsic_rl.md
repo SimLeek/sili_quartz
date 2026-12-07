@@ -113,6 +113,14 @@ noted, so read the size of each gap against the noise floor once it is measured.
   - [ ] The same in the scan energy (`energy_scan.py`, what training runs), from the shared
         functions.
   - [ ] Port the differentiable KL back to sili__new (its KL is still a hard-count value).
+  - [x] Setpoint vs KL bounds ([results](docs/results/2026-12-08-setpoint-vs-kl.md),
+        [laws](bend_proofs/setpoint_vs_kl/README.md)). In the toy the setpoint never kept
+        duplicates; pairs separate by reassignment with both units on, and the setpoint helps.
+        The bound is collapse at reactivity x tokens ~ 0.3 (good codes at ~0.02-0.03), not
+        dependent on decay / cost, low setpoint better.
+  - [ ] Log the ratio of the setpoint error's gradient norm to the task loss's at the energy
+        sites in the trainer (the transferable form of that bound), and measure the same ratio
+        in the toy's viable region.
   - [x] Simulation of the stochastic claim ([results](docs/results/2026-12-06-kl-duplicates-sim.md):
         duplicates die out with a prior, 0.38-0.59 survive without; both priors best in every cell)
         (`tools/sims/kl_duplicates.py`; Bee CPU): a small sparse autoencoder on known
