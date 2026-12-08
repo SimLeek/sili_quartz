@@ -180,16 +180,17 @@ def _run(ed, steps=20, seed=0):
     return outs, auxes
 
 
-def test_per_unit_kl_off_by_default_is_the_old_behavior():
-    a_out, a_aux = _run(EnergyDynamics(**BASE))
-    b_out, b_aux = _run(EnergyDynamics(**(BASE | {"unit_precision": 0.0})))
+def test_per_unit_kl_follows_precision_by_default_and_zero_turns_it_off():
+    assert EnergyDynamics(**BASE).unit_precision == BASE["precision"]
+    a_out, a_aux = _run(EnergyDynamics(**(BASE | {"unit_precision": 0.0})))
+    b_out, b_aux = _run(EnergyDynamics(**(BASE | {"unit_precision": 0.0, "precision": BASE["precision"]})))
     assert all(torch.equal(x, y) for x, y in zip(a_out, b_out)) and a_aux == b_aux
 
 
 def test_per_unit_kl_penalizes_units_above_density_without_changing_outputs():
     # p = 1: every loud neuron is kept on every call, so its rate climbs toward 1, far above
     # density 0.05 (two copies of a frequent feature are such neurons: bend_proofs/kl_duplicates)
-    cfg = BASE | {"p": 1.0}
+    cfg = BASE | {"p": 1.0, "unit_precision": 0.0}
     a_out, a_aux = _run(EnergyDynamics(**cfg))
     ed = EnergyDynamics(**(cfg | {"unit_precision": 0.1, "rate_decay": 0.2}))
     b_out, b_aux = _run(ed)

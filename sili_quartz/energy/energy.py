@@ -20,7 +20,7 @@ Then the parts below act.
 | setpoint error (`reactivity`, `setpoint`) | same, as a gradient: raise a too-quiet neuron's abs(h), lower a too-busy one's | B line 1e-5 (trainer flag default 0), setpoint 1.0 | a sum over tokens: keep reactivity x tokens ~ 0.02-0.03, collapse above ~0.3 (`check_reactivity`, setpoint-vs-kl). It is what keeps training stable at a 30x lr (capacity, section 4). A lower setpoint hurt less (kl-energy-arm) |
 | wake gradient (`fire_wake_gradient`) | a fired neuron outputs a constant, so firing alone teaches it nothing | WAKE_GRADIENT = 1e-2 | steadies training at a high lr; +-0.002 fvu at the normal lr; 1e-3 was worse (capacity, section 4) |
 | population KL (`precision`) | duplicate neurons that co-fire, so the per-token active count swings | 0 in pretrained hooks | soft count, has a gradient. Blind to balanced duplicates (bend kl_duplicates). Costs capacity where nothing is duplicated (capacity, section 1) |
-| per-unit KL (`unit_precision`) | duplicates of frequent features; revives dying units when the soft count sees the pre-activation | 0 | blind to the other kind. +12% effective width where a plain layer loses units at a high lr, -20% where it loses none (capacity, sections 1 and 3) |
+| per-unit KL (`unit_precision`) | duplicates of frequent features; revives dying units when the soft count sees the pre-activation | None = same as precision (both KLs; 0 = off) | blind to the other kind. +12% effective width where a plain layer loses units at a high lr, -20% where it loses none (capacity, sections 1 and 3) |
 | KL density (`density`) | the target active share | per caller | a capacity knob: 0.25 beat 0.1 everywhere in the sim. Match the data's real activity. Must stay <= 0.8 p |
 | top-p ceiling (`p`) | a compute / power budget, not a sparsity target | per caller (pretrained: 1) | should rarely bind; sparsity comes from the KL and the shut-off |
 | wake gate (`wake_gate_steps`) | let a neuron that just fired settle before it competes again | off | not used in track A |
@@ -48,7 +48,8 @@ Differences from sili:
 - The KLs use a soft count and have a gradient; sili's population KL is a logged hard count. The
   helpers are shared with tools/sims/kl_duplicates.py. All leading dims of h count as tokens and the
   last dim as units. Porting this back to sili__new is a TODO.
-- The wake gradient is on by default here (sili: off).
+- sili__new now matches these defaults (soft KLs, unit_precision = precision, wake 1e-2, the
+  reactivity check; SimLeek/sili__new#60).
 
 As in sili there is no batch dimension: the caller iterates batches and time.
 """
@@ -337,7 +338,7 @@ class EnergyDynamics(nn.Module):
         wake_gate_steps: int | None = None,
         stagger_wake_init: bool = False,
         decay: float = 0.0,
-        unit_precision: float = 0.0,
+        unit_precision: float | None = None,
         rate_decay: float = 0.01,
         kl_threshold: float = 0.1,
         kl_width: float = 0.02,
@@ -373,8 +374,9 @@ class EnergyDynamics(nn.Module):
         self.stagger_wake_init = bool(stagger_wake_init)
         self.decay = float(decay)
         # per-unit rate KL (0 = off; see _apply_energy_dynamics and bend_proofs/kl_duplicates)
-        assert unit_precision >= 0.0 and 0.0 < rate_decay <= 1.0
-        self.unit_precision = float(unit_precision)
+        # None = the same as precision (both KLs, the measured setting; as in sili__new); 0 = off
+        self.unit_precision = float(precision) if unit_precision is None else float(unit_precision)
+        assert self.unit_precision >= 0.0 and 0.0 < rate_decay <= 1.0
         self.rate_decay = float(rate_decay)
         assert kl_width > 0.0
         self.kl_threshold, self.kl_width = float(kl_threshold), float(kl_width)
