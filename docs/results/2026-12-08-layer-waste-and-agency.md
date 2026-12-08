@@ -1,0 +1,93 @@
+# Dead / duplicate neurons in GameScaling, and the agency probe (2026-12-08)
+
+Two probes on Bee (P40), both on frames from Minecraft runs.
+
+## 1. Dead and duplicate neurons (tools/probes/layer_diversity_probe.py)
+
+Question (user): energy/KL recovered about 12 % effective width in the high-lr toy
+(2026-12-08-capacity.md). Does the real model carry that kind of waste?
+
+Read: the 3,584 `mlp.act_fn` outputs per block, 1,920 rows (240 frames x 8 patch rows), frames
+from t_B1c for every checkpoint. dead = a neuron's peak below 1 % of the 90th-percentile
+neuron's peak. duplicate = MLP-output pair correlation > 0.9. Effective width = participation
+ratio of the neuron covariance.
+
+| checkpoint | eff width, mean of 24 | min (layer) | max (layer) | layer 22 / 23 | dead share, max over layers | duplicate share, max |
+|---|---|---|---|---|---|---|
+| base GameScaling | 38.5 | 18.1 (23) | 50.0 (4) | 23.1 / 18.1 | 0 | 0.0033 |
+| B1c (reactivity 1e-5) | 69.4 | 31.0 (0) | 123.8 (18) | 78.2 / 57.7 | 0 | 0.0009 |
+| A8 (setpoint error 0.01) | 49.7 | 5.0 (23) | 80.5 (3) | 17.4 / 5.0 | 0 | 0.0036 |
+| A8b (setpoint error 1e-4) | 76.9 | 8.9 (23) | 108.2 (13) | 91.7 / 8.9 | 0 | 0.0006 |
+| A8c (setpoint error 1e-3) | 50.7 | 4.4 (23) | 87.2 (6) | 21.6 / 4.4 | 0 | 0.0129 |
+
+Per-layer effective width:
+
+```
+base [27 47 33 44 50 44 37 45 46 42 40 47 43 37 36 37 34 38 45 41 34 33 23 18]
+B1c  [31 56 34 64 54 43 49 52 62 60 61 69 72 67 73 86 90 105 124 97 89 92 78 58]
+A8   [33 55 68 80 79 67 64 67 69 58 62 60 57 46 51 40 52 53 42 29 21 16 17 5]
+A8b  [35 57 54 71 76 81 72 82 79 78 86 88 104 108 107 89 82 89 90 80 66 70 92 9]
+A8c  [35 57 78 86 75 60 87 59 74 78 65 44 39 36 33 31 45 57 83 30 23 18 22 4]
+```
+
+Reading:
+- No hard-dead neurons anywhere, and duplicates stay at or under 1.3 %. The waste the toy showed
+  (28 % dead at lr 3e-2 with ReLU) does not appear in the pretrained model at these thresholds.
+  SiLU is never exactly zero, so this counts only hard-dead units; rarely-used units are not
+  measured.
+- The base model's activity is concentrated (~38 directions of 3,584). Known outlier activation
+  dimensions dominate a participation ratio, so this is probably not waste.
+- Every trained run widened the early and middle layers. The setpoint-error runs (A8, A8b, A8c)
+  narrowed the last block to 4-9, below base's 18. B1c (the scan energy at reactivity 1e-5) is
+  the only run that widened the last block too (58).
+
+## 2. Agency and self vs other (tools/probes/agency_probe.py)
+
+Pairs: 60 per class (camera, walk, act, still, world) from t_B1c, t_B1c_n2, t_U1, t_R2,
+t_R2_n2, t_W1. Each pair is read as the actor reads it (frame n, action n as text, frame n+1).
+Checkpoints: base, B1c step 462, U1 step 474. Best block per contrast; "mean" = mean over the
+last image's patches, "last" = last token.
+
+Agency from states (acc = leave-one-out accuracy; acc_swap = refit after the action text is
+swapped, so pixels only; reliance = share of the class gap the action text moves, 0 = ignored,
+1 = text decides):
+
+| checkpoint | read | act-world acc / swap / reliance | camera-world | walk-world | act-still |
+|---|---|---|---|---|---|
+| base | mean | 0.858 / 0.825 / 0.30 | 0.775 / 0.800 / 0.11 | 0.842 / 0.842 / 0.05 | 0.800 / 0.792 / 0.29 |
+| B1c | mean | 0.833 / 0.842 / 0.32 | 0.792 / 0.825 / 0.13 | 0.842 / 0.842 / 0.05 | 0.792 / 0.750 / 0.37 |
+| U1 | mean | 0.808 / 0.825 / 0.25 | 0.758 / 0.733 / 0.05 | 0.825 / 0.842 / 0.10 | 0.733 / 0.783 / 0.28 |
+| base | last | 0.975 / 0.975 / 0.80 | 0.958 / 0.925 / 0.66 | 0.933 / 1.000 / 0.57 | 1.000 / 1.000 / 0.82 |
+| B1c | last | 0.992 / 0.975 / 0.73 | 0.933 / 0.983 / 0.55 | 0.958 / 0.958 / 0.36 | 0.992 / 0.992 / 0.86 |
+| U1 | last | 0.975 / 0.958 / 0.64 | 0.875 / 0.917 / 0.49 | 0.858 / 0.858 / 0.28 | 0.908 / 0.875 / 0.60 |
+
+Text concepts (concepts/self.json) projected on the frame contrasts: the largest random-split
+null percentile over the 24 blocks, with its d:
+
+| checkpoint | read | agency act-world | self-other act-world | self-other camera-world |
+|---|---|---|---|---|
+| base | mean | 0.990, d -1.06 | 0.970, d -1.43 | 0.945, d -1.07 |
+| B1c | mean | 0.935, d -1.09 | 0.995, d -1.61 | 1.000, d -1.21 |
+| U1 | mean | 0.960, d -0.90 | 0.950, d -1.01 | 0.985, d -1.08 |
+| base | last | 0.890, d -1.18 | 1.000, d -2.04 | 0.975, d -1.09 |
+| B1c | last | 0.975, d -1.94 | 0.950, d -1.73 | 0.865, d -1.13 |
+| U1 | last | 0.980, d +1.12 | 0.975, d +1.52 | 0.855, d +0.69 |
+
+All rows (every block, both reads, self-neutral and other-neutral too) are in the data file.
+
+Reading:
+- The classes separate from pixels alone (acc_swap 0.73-1.0), as they must: they were defined
+  by where the pixels change. So accuracy does not measure agency; reliance does.
+- Reliance on its own action text is moderate in the patch read (0.05-0.37) and high in the last
+  token (0.28-0.86). It is already there in base and does not rise with training. U1 is lower
+  than base on every contrast. This matches the registered prediction only in part: agency is
+  not weak on base, and nothing in these runs trained action-aware prediction (10b), so the
+  "stronger after 10b" half is untested.
+- The text concepts are at the noise level. The table takes the maximum over 24 blocks, so a
+  percentile of 0.95-1.0 is expected under the null. The signs also flip between checkpoints:
+  in the last-token read, act frames lean toward "it happened" and "someone else" on base and
+  B1c but toward "I did it" and "I" on U1. And other-neutral is as strong as self-neutral (data
+  file), so whatever the frames move along is not specific to the self. Consistent with the
+  prediction: self vs other near the null.
+
+Data: `data/2026-12-08-layer-waste-layer_div2.jsonl`, `data/2026-12-08-agency.jsonl`.
