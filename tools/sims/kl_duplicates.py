@@ -50,7 +50,9 @@ def data(gen, n, dic, freq):
 def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float = 0.1,
         w_kl: float = 0.05, noise: float = 0.05, units: int = 24, feats: int = 16, dim: int = 32,
         reactivity: float = 0.0, setpoint: float = 1.0, batch: int = 256, decay_div: float = 40.0,
-        rare: float = 0.08, shift_every: int = 0, lr: float = 3e-3) -> list[dict]:
+        rare: float = 0.08, shift_every: int = 0, lr: float = 3e-3, act: str = "relu",
+        wake: float | None = None) -> list[dict]:
+    fn = torch.relu if act == "relu" else torch.nn.functional.silu
     g = torch.Generator().manual_seed(seed)
     dic = torch.nn.functional.normalize(torch.randn(feats, dim, generator=g), dim=1)
     freq = torch.tensor([0.4, 0.3, 0.25, 0.2] + [rare] * (feats - 4))  # a few frequent, most rare
@@ -76,6 +78,7 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
     cost = 0.5
     ed = EnergyDynamics(drive=1e-3, activation_cost=cost, precision=w_kl, density=density, p=1.0,
                         unit_precision=w_kl, fire_reset_to_zero=True, reactivity=reactivity, setpoint=setpoint,
+                        fire_wake_gradient=wake, wake_seed=seed,
                         reactivity_limit=None,  # this sim measures the collapse on purpose
                         rng=torch.Generator().manual_seed(seed + 10_000))
     mean_h = None
@@ -84,7 +87,7 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
     for step in range(steps + 1):
         if step in checkpoints:
             with torch.no_grad():
-                h = torch.relu(test @ enc.T + b)
+                h = fn(test @ enc.T + b)
                 hc = h - h.mean(0)
                 sd = hc.norm(dim=0) + 1e-9
                 c = (hc.T @ hc) / (sd[:, None] * sd[None, :])
@@ -106,6 +109,9 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
                             # activity covariance (duplicate and dead units add nothing)
                             "fvu": float(((h @ dec - test) ** 2).mean() / ((test - test.mean(0)) ** 2).mean()),
                             "dead": float((h.max(0).values <= 0).float().mean()),
+                            # dead as in layer_diversity_probe (also for SiLU, never exactly 0): max |h| under
+                            # 1% of the 90th-percentile unit's max (the median is 0 in a mostly dead layer)
+                            "dead_rel": float((h.abs().amax(0) < 0.01 * torch.quantile(h.abs().amax(0), 0.9)).float().mean()),
                             "eff_width": float(torch.linalg.eigvalsh(hc.T @ hc).clamp_min(0).sum() ** 2
                                                / torch.linalg.eigvalsh(hc.T @ hc).clamp_min(0).pow(2).sum().clamp_min(1e-30))})
         if step == steps:
@@ -118,7 +124,7 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
         x = data(g, batch, dic, freq)
         pre = x @ enc.T + b
         pre = pre + noise * torch.randn(pre.shape, generator=g)  # energy-like noise breaks symmetry
-        h = torch.relu(pre)
+        h = fn(pre)
         if arm == "energy":
             m = float(h.detach().abs().mean())
             mean_h = m if mean_h is None else 0.99 * mean_h + 0.01 * m
@@ -156,6 +162,8 @@ def main() -> None:
     ap.add_argument("--feats", type=int, default=16, help="true features (4 frequent, the rest at --rare)")
     ap.add_argument("--rare", type=float, default=0.08, help="frequency of the rare features")
     ap.add_argument("--density", type=float, default=0.1, help="KL target density")
+    ap.add_argument("--act", choices=("relu", "silu"), default="relu", help="activation before energy (the model: SiLU)")
+    ap.add_argument("--wake", type=float, default=None, help="energy arm: fire_wake_gradient (forced firing teaches the unit)")
     ap.add_argument("--lr", type=float, default=3e-3, help="Adam learning rate (high: dying ReLUs)")
     ap.add_argument("--shift-every", type=int, default=0, help="new feature dictionary every k steps (0 = stationary)")
     ap.add_argument("--trace", action="store_true", help="checkpoint every 50 steps and keep each seed's pair alpha / corr")
@@ -172,19 +180,19 @@ def main() -> None:
     for arm in a.arms.split(","):
         rows = [run(arm, s, a.steps, cps, w_kl=a.w_kl, noise=a.noise, reactivity=a.reactivity, setpoint=a.setpoint,
                     batch=a.batch, units=a.units, decay_div=a.decay_div, dim=a.dim, feats=a.feats, rare=a.rare,
-                    density=a.density, shift_every=a.shift_every, lr=a.lr) for s in range(a.seeds)]
+                    density=a.density, shift_every=a.shift_every, lr=a.lr, act=a.act, wake=a.wake) for s in range(a.seeds)]
         if a.trace:
             traces[arm] = [[{k: r[k] for k in ("step", "alpha", "pair_corr")} for r in seed_rows] for seed_rows in rows]
         res[arm] = {}
         for k, cp in enumerate(cps):
             pts = [r[k] for r in rows]
             res[arm][cp] = {m: (round(st.mean(p[m] for p in pts), 4), round(st.pstdev(p[m] for p in pts), 4))
-                            for m in ("planted_alive", "dup_share", "recovered", "recon", "fvu", "dead", "eff_width")}
+                            for m in ("planted_alive", "dup_share", "recovered", "recon", "fvu", "dead", "dead_rel", "eff_width")}
         print(arm, json.dumps(res[arm][a.steps]), flush=True)
     json.dump({"seeds": a.seeds, "steps": a.steps, "w_kl": a.w_kl, "noise": a.noise,
                "reactivity": a.reactivity, "setpoint": a.setpoint, "batch": a.batch, "units": a.units,
                "decay_div": a.decay_div, "dim": a.dim, "feats": a.feats, "rare": a.rare, "density": a.density,
-               "shift_every": a.shift_every, "lr": a.lr, "checkpoints": cps, "results": res,
+               "shift_every": a.shift_every, "lr": a.lr, "act": a.act, "wake": a.wake, "checkpoints": cps, "results": res,
                **({"traces": traces} if a.trace else {})}, open(a.out, "w"), indent=1)
 
 

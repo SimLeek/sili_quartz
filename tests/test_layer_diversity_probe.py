@@ -112,3 +112,31 @@ def test_neuron_width_ignores_duplicate_and_dead_neurons():
     st = m.layer_stats(None, None, "", list(zip(frames[::2], frames[1::2])))
     assert st["act_neurons"] == 6 and st["dead_share"][0] == round(1 / 6, 5)
     assert 3.0 < st["neuron_eff_width"][0] < 4.5  # about 4 directions, not 6
+
+
+
+def test_dead_share_counts_a_mostly_dead_layer():
+    import torch
+
+    m = _probe()
+    rng = np.random.default_rng(3)
+
+    class Frame:
+        pass
+
+    store = {}
+
+    def fake_block_outputs(_model, _proc, _system, frame, mlp_out=None, act_out=None):
+        x = np.zeros((16, 10))
+        x[:, :2] = rng.normal(size=(16, 2))  # 8 of 10 neurons never fire
+        a = store.setdefault(id(frame), torch.tensor(x, dtype=torch.float32))
+        if mlp_out is not None:
+            mlp_out.append(a)
+        if act_out is not None:
+            act_out.append(a)
+        return [a]
+
+    m.block_outputs = fake_block_outputs
+    frames = [Frame() for _ in range(20)]
+    st = m.layer_stats(None, None, "", list(zip(frames[::2], frames[1::2])))
+    assert st["dead_share"][0] == 0.8

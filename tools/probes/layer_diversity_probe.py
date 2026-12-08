@@ -33,7 +33,7 @@ Per sampled pair of consecutive frames (t, t+1), each frame read alone after the
   ACT_ROWS_PER_FRAME random patches of every frame: how many independent directions the neurons
   span; duplicated and dead neurons add nothing (capped by the rows, act_rows). Divided by
   act_neurons it is the share of the layer in use. dead_share = neurons whose max |activation|
-  over every sampled patch is under DEAD_FRACTION x the layer's median max. Compare runs at the same
+  over every sampled patch is under DEAD_FRACTION x the layer's 90th-percentile max. Compare runs at the same
   --pairs (sim analogue: docs/results/2026-12-08-capacity.md).
 - neuron_redundancy[l], duplicate_share[l]: neuron against neuron (usage_overlap compares
   frames): mean |correlation| between MLP units' signed outputs across frames, and the share of
@@ -69,7 +69,8 @@ from sili_quartz.streaming.gamescaling import (  # noqa: E402
 
 
 ACT_ROWS_PER_FRAME = 8  # patches per frame kept for neuron_eff_width (rows cap the width)
-DEAD_FRACTION = 0.01  # a neuron is dead if its max |activation| is under this x the layer's median max
+DEAD_FRACTION = 0.01  # a neuron is dead if its max |activation| is under this x the layer's 90th-percentile max
+# (not the median: in a mostly dead layer the median max is 0 and nothing would count as dead)
 
 
 def parse_layers(spec: str | None, n: int) -> list[int]:
@@ -210,7 +211,7 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
         x = torch.cat(rows[l]).float()
         width.append(round(participation_ratio(x.numpy()), 2))
         p = peak[l]
-        dead.append(round(float((p < DEAD_FRACTION * p.median()).float().mean()), 5))
+        dead.append(round(float((p < DEAD_FRACTION * torch.quantile(p.float(), 0.9)).float().mean()), 5))
     return {"frames": len(pooled), "change": [round(v / n, 4) for v in change],
             "act_neurons": int(peak[0].numel()) if peak else None, "act_rows": int(sum(len(r) for r in rows[0])) if rows else 0,
             "neuron_eff_width": width, "dead_share": dead,

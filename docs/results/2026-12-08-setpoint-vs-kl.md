@@ -79,6 +79,6 @@ transferable check for the model is the ratio of the setpoint error's gradient n
 loss's gradient norm at the energy sites, logged in training and kept in the range where this toy
 works. That ratio is not measured here yet (TODO).
 
-**Limits:** one toy SAE, 10 seeds per cell. "Duplicates" means planted pairs plus correlation >
+**Limits:** energy sat after a ReLU here, which blocks the setpoint's and forced firing's gradient to a dead unit; the model's energy sites are SiLU ([capacity, section 4](2026-12-08-capacity.md)). One toy SAE, 10 seeds per cell. "Duplicates" means planted pairs plus correlation >
 0.9. The overcomplete case uses random extra units, not the structured redundancy of a
 pretrained model.
