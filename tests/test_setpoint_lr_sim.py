@@ -45,3 +45,11 @@ def test_bias_mode_moves_only_the_offsets():
     b = m.run(_cfg(mode="bias"))
     assert b["rho1"] == 0.0 and b["rho2"] == 0.0
     assert m.run(_cfg(mode="bias", rt=0.0)) == {**m.run(_cfg(rt=0.0)), "mode": "bias"}
+
+
+def test_local_mode_trains_weights_without_a_second_backward():
+    """local mode: the setpoint moves the weights (the run differs from bias mode, which only moves
+    offsets) through its closed-form own-layer gradient; rho is not measured (no backward)."""
+    m = _sim()
+    loc, b = m.run(_cfg(mode="local")), m.run(_cfg(mode="bias"))
+    assert loc["rho2"] == 0.0 and loc["width2"] != b["width2"]

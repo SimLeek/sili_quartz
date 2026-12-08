@@ -31,6 +31,13 @@ less the exploration noise) so the two modes differ only in the update path:
   (intrinsic plasticity: the unit shifts its own threshold), in closed form from the layer's own
   term, o_i -= sum_t r dev (-cost sign(h) silu'(z)). No backward, no optimizer state, one vector per
   layer (the user, 2026-12-08: keep it as cheap as possible in compute and memory).
+- local: the setpoint error's own-layer weight gradient, in closed form: W_i -= delta^T input,
+  b_i -= sum_t delta, delta = r dev (-cost sign(h) silu'(z)) per token (plain SGD, no state, one
+  weight-gradient-sized matmul per layer, no backward through the network). Keeps "which inputs"
+  (delta is weighted by each token's input), drops the cross-layer part.
+Components of the setpoint's backprop: how often a unit fires (the per-unit sum: bias), which
+inputs it fires for (the outer product with the layer input: local adds it), and the cross-layer
+signal (deeper units' errors into earlier layers: split adds it).
 Measured per layer on 2048 held-out inputs (no energy, as the layer probe reads act_fn outputs):
 rare (share of units open, pre-activation > 0, on < 1 % of inputs), never (open on none), width
 (participation ratio of the correlation matrix), fvu of decoder 1; over the last 200 steps: rho
@@ -123,11 +130,13 @@ def run(cfg: dict) -> dict:
             h_out, a, _ = ed(h_in)
             if r > 0 and e_before is not None:
                 dev = e_before + ed.drive - COST * h_in.abs() - SETPOINT
-                if mode == "bias":
-                    with torch.no_grad():  # d(r/2 dev^2)/dz, this layer's term only, summed over tokens
+                if mode in ("bias", "local"):
+                    with torch.no_grad():  # d(r/2 dev^2)/dz per token, this layer's term only
                         sg = torch.sigmoid(z)
                         dsilu = sg * (1 + z * (1 - sg))
-                        d_off.append((r * dev * (-COST) * torch.sign(h_in) * dsilu).sum(0))
+                        delta = r * dev * (-COST) * torch.sign(h_in) * dsilu
+                        inp = x if i == 0 else outs[0].detach()
+                        d_off.append(delta.sum(0) if mode == "bias" else (delta, inp))
                 else:
                     sp = sp + r / 2 * dev.pow(2).sum()
             outs.append(h_out)
@@ -141,7 +150,7 @@ def run(cfg: dict) -> dict:
             g_sp = [torch.zeros_like(p) if q is None else q for p, q in zip(params, g_sp)]
         else:
             g_sp = [torch.zeros_like(p) for p in params]
-        if step in tail and mode != "bias":
+        if step in tail and mode not in ("bias", "local"):
             for li, wi in ((0, 0), (1, 3)):
                 a_, b_ = g_sp[wi].abs(), g_rest[wi].abs()
                 rho[li].append(float((a_ / (a_ + b_ + 1e-30)).median()))
@@ -152,8 +161,14 @@ def run(cfg: dict) -> dict:
             with torch.no_grad():
                 for p, s in zip(params, g_sp):
                     p -= s
-        for o, d in zip(offs, d_off):
-            o -= d
+        if mode == "bias":
+            for o, d in zip(offs, d_off):
+                o -= d
+        elif mode == "local":
+            with torch.no_grad():
+                for (w, bb), (delta, inp) in zip(((w1, b1), (w2, b2)), d_off):
+                    w -= delta.T @ inp
+                    bb -= delta.sum(0)
         if step >= steps - 201:
             with torch.no_grad():
                 z1p, _, z2p, _ = layers(probe)
