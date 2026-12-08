@@ -43,6 +43,13 @@ sat at r x T ~ 0.02-0.03 and the code collapsed above ~0.3 at every token
 count ([results](results/2026-12-08-setpoint-vs-kl.md)). `energy.check_reactivity`
 warns above 0.1 and raises above 1.0 (trainer `--energy-reactivity-limit`).
 *Trap:* keeping a reactivity while changing the window length.
+**The setpoint and the KL priors solve different problems, and both are
+required** (user 2026-12-08). The setpoint error, with forced fire and
+shut-off, extinguishes pathological attractors and boosts neurons that never
+fire. The KL priors (population and per-unit) stop neurons from sharing one
+activation or meaning, i.e. duplicates. Both are general problems, so neither
+replaces the other. *Trap:* judging one by the other's job, or running
+either alone and calling it "energy".
 
 **Curiosity is predictive information, not prediction error** (working bet).
 The drive is a pointwise mutual-information estimate between the past

@@ -98,6 +98,12 @@ noted, so read the size of each gap against the noise floor once it is measured.
   take, score them). Energy now helps generalize input prediction; the aim is that this
   also generalizes output competence, which scene compression does not measure.
 - **Energy's KL prior: turn it on, and fix it (Bend: [bend_proofs/kl_duplicates/](bend_proofs/kl_duplicates/README.md)).**
+  Roles (user, 2026-12-08): the setpoint error with forced fire / shut-off extinguishes
+  pathological attractors and boosts never-firing neurons; the KL priors stop neurons sharing one
+  activation or meaning. Separate general problems, both required. Toy evidence for the pair:
+  setpoint alone lost 98% of units at lr 3e-2 where per-unit KL kept all
+  ([capacity](docs/results/2026-12-08-capacity.md)), worth checking against the setpoint's job of
+  boosting never-firing units (is that a dosing problem in the sim, or a real failure mode?).
   Population KL (ours) penalizes duplicate neurons whose co-firing makes the per-token count
   swing, and is blind to duplicates with balanced rates once the count is steady; per-unit
   rate KL penalizes duplicates of frequent features and is blind to balanced ones. Neither
