@@ -13,7 +13,7 @@ follows those end-state comparisons, and measures where the setpoint stops helpi
 setpoint 0.25. Energy arm as in [the energy-arm results](2026-12-07-kl-energy-arm.md): dosed
 drive = cost x mean |h|, decay = drive / decay_div. alpha = the share of a planted pair's
 activation mass carried by its first unit (1/2 = equal shares). Data:
-[`data/setpoint_vs_kl/`](data/setpoint_vs_kl/).
+Bee `~/results_data/setpoint_vs_kl/` (not in the repo).
 
 ## 1. How planted pairs come apart (traces, 4 pairs x 10 seeds)
 

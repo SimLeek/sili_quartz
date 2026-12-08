@@ -62,4 +62,4 @@ Reconstruction MSE rises slightly with the prior (≤ 0.0015 at weight 0.2, agai
    at scale, and it is something to measure in the live arms (neuron_redundancy in the layer
    probe).
 
-Data: [data/kl_duplicates_sim/](data/kl_duplicates_sim/) (one JSON per cell, means and sds per checkpoint).
+Data (not in the repo): Bee `~/results_data/kl_duplicates_sim/` (one JSON per cell, means and sds per checkpoint).

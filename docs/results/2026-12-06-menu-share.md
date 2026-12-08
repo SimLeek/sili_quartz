@@ -33,7 +33,7 @@ Timeline: menu share in 20 equal parts of the run, 0 = none, 10 = all.
 | R5 | 0.53 | 0.65 → 0.58 | 27.5 | 279 | 7 7 5 7 5 5 5 5 1 4 5 3 4 8 8 3 6 4 7 6 |
 | B4 | 0.63 | 0.57 → 0.51 | 28.2 | 541 | 3 7 9 4 8 9 7 9 8 5 6 7 10 7 5 4 4 7 2 7 |
 
-Data: [data/2026-12-06-menu-share.jsonl](data/2026-12-06-menu-share.jsonl).
+Data (not in the repo): Bee `~/results_data/2026-12-06-menu-share.jsonl`.
 
 ## Observations (one run each; no verdict yet)
 

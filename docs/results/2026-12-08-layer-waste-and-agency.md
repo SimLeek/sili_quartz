@@ -166,4 +166,4 @@ Reading:
   file), so whatever the frames move along is not specific to the self. Consistent with the
   prediction: self vs other near the null.
 
-Data: `data/2026-12-08-layer-waste-layer_div2.jsonl`, `data/2026-12-08-layer-waste-layer_div3.jsonl`, `data/2026-12-08-agency.jsonl`.
+Data (not in the repo, on Bee under `~/results_data/`): `2026-12-08-layer-waste-layer_div2.jsonl`, `2026-12-08-layer-waste-layer_div3.jsonl`, `2026-12-08-agency.jsonl`.

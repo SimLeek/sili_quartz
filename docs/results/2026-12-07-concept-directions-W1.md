@@ -22,7 +22,7 @@ tokens averaged for text, image patches averaged for frames) and *last* (the las
 - **Checkpoints:** base, and W1's last checkpoint (step_455).
 - **Null:** 200 directions from random halves of all 60 sentences. *null share* = the share of
   null |d| below the reported |d|. Seed 0.
-- Data: [`data/2026-12-07-concept-directions-W1.jsonl`](data/2026-12-07-concept-directions-W1.jsonl)
+- Data (not in the repo): Bee `~/results_data/2026-12-07-concept-directions-W1.jsonl`
   (all 24 blocks, per-set means and sds). The tables show blocks 6, 12, 18 and 24.
 
 ## Raw results

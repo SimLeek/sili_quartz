@@ -16,8 +16,8 @@ result is now a claim about the code the model runs.
 - the sim's pre-activation noise kept.
 
 Setup otherwise as before: 20 seeds, 3000 Adam steps, 24 units, 16 features, 4 planted
-duplicate pairs. Data: [`data/kl_duplicates_sim/energy_arm/`](data/kl_duplicates_sim/energy_arm/),
-[`data/kl_duplicates_sim/energy_setpoint/`](data/kl_duplicates_sim/energy_setpoint/).
+duplicate pairs. Data (not in the repo, on Bee under `~/results_data/`): `kl_duplicates_sim/energy_arm/`,
+`kl_duplicates_sim/energy_setpoint/`.
 
 ## Two broken first attempts (kept so the setup is clear)
 
