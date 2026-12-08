@@ -433,6 +433,8 @@ class EnergyDynamics(nn.Module):
         units = h.shape[-1] if h.dim() > 0 else 1
         if self.unit_precision > 0.0 and (self.unit_rate is None or self.unit_rate.shape != (units,)):
             self.unit_rate = torch.full((units,), density, dtype=torch.float32, device=h.device)  # start at target
+        elif self.unit_rate is not None and self.unit_rate.is_inference() and not torch.is_inference_mode_enabled():
+            self.unit_rate = self.unit_rate.clone()  # made under inference_mode (the actor), updated in place here
         (h_out, self.energy, aux_loss, self.actual_p, self.kept_indices, self.steps_since_fired) = (
             _apply_energy_dynamics(
                 h,
