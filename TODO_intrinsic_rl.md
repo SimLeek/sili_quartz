@@ -340,6 +340,21 @@ objective makes worth choosing is the actual safeguard.
   restarts every session, so the agent never experiences a resume from the inside. If it comes
   to identify with its current goals or context, a fix that changes behaviour could look like
   ending to it, even with the weights intact. Goal-preservation is the harder half.
+- **Three selves (user, 2026-12-08).** The player may get no concept of "I" from single-player
+  Minecraft, and no model size may change that for the social part.
+  - The *textual* "I" comes from pretraining. It refers to a chat persona, not to the player.
+    The HEXACO self-report failed on base, before any Minecraft training, so that failure is
+    size and introspection.
+  - A *minimal* self (agency: the changes I cause vs the changes that happen) needs no other
+    agents. Action-aware prediction (10b) and short trained thoughts that drive actions are what
+    would build it, and tie the textual "I" to the body.
+  - A *social* self (how I seem to others; most of HEXACO: honesty-humility, agreeableness,
+    extraversion) probably needs other agents (social deduction games, above) or text about
+    interaction tied to its own behaviour.
+  - Probe: `tools/probes/agency_probe.py` reads agency (act vs world-caused change, with the
+    action text swapped to see whether the model uses its own action) and self vs other (matched
+    sentences) on replay frames. Prediction: agency weak on base and stronger after 10b; self vs
+    other near the null until something ties its words to its body.
 
 ## Intention carriers
 
