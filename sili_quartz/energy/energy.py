@@ -17,7 +17,7 @@ Then the parts below act.
 | dead zone (`activation_threshold`) | numerically silent activity should not cost energy | 1e-4 | none measured |
 | forced fire (e >= 2: output 2, energy reset) | neurons that never fire never get a gradient | on | alone, without the setpoint, it destabilized training at a high lr (capacity, section 4) |
 | shut-off (e <= -2: output held) | runaway always-on neurons, pathological attractors | on | at equilibrium it silences neurons > 5% above their site mean (screen-Eint_c) |
-| setpoint error (`reactivity`, `setpoint`) | same, as a gradient: raise a too-quiet neuron's abs(h), lower a too-busy one's | B line 1e-5 (trainer flag default 0), setpoint 1.0 | a sum over tokens: keep reactivity x tokens ~ 0.02-0.03, collapse above ~0.3 (`check_reactivity`, setpoint-vs-kl). It is what keeps training stable at a 30x lr (capacity, section 4). A lower setpoint hurt less (kl-energy-arm) |
+| setpoint error (`reactivity`, `setpoint`) | same, as a gradient: raise a too-quiet neuron's abs(h), lower a too-busy one's | B line 1e-5 (trainer flag default 0), setpoint 1.0 | a sum over tokens: keep reactivity x tokens ~ 0.02-0.03, collapse above ~0.3 (`check_reactivity`, setpoint-vs-kl). It is what keeps training stable at a 30x lr (capacity, section 4), but only applied through Adam with the task; under Adam, closing starts once an energized layer's per-step dz / std(z) passes ~0.1 (setpoint-lr). A lower setpoint hurt less (kl-energy-arm) |
 | wake gradient (`fire_wake_gradient`) | a fired neuron outputs a constant, so firing alone teaches it nothing | WAKE_GRADIENT = 1e-2 | steadies training at a high lr; +-0.002 fvu at the normal lr; 1e-3 was worse (capacity, section 4) |
 | population KL (`precision`) | duplicate neurons that co-fire, so the per-token active count swings | 0 in pretrained hooks | soft count, has a gradient. Blind to balanced duplicates (bend kl_duplicates). Costs capacity where nothing is duplicated (capacity, section 1) |
 | per-unit KL (`unit_precision`) | duplicates of frequent features; revives dying units when the soft count sees the pre-activation | None = same as precision (both KLs; 0 = off) | blind to the other kind. +12% effective width where a plain layer loses units at a high lr, -20% where it loses none (capacity, sections 1 and 3) |
@@ -33,6 +33,7 @@ Behind a ReLU, a dead unit gets no gradient from the setpoint or the wake gradie
 
 Documents (docs/results/ unless noted):
 - capacity: 2026-12-08-capacity.md;
+- setpoint-lr: 2026-12-08-setpoint-lr.md (setpoint vs learning rate; cheaper closed-form modes);
 - setpoint-vs-kl: 2026-12-08-setpoint-vs-kl.md;
 - kl-energy-arm: 2026-12-07-kl-energy-arm.md;
 - the duplicates sim: 2026-12-06-kl-duplicates-sim.md;
