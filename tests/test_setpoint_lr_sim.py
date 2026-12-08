@@ -36,3 +36,12 @@ def test_split_mode_runs_and_differs_from_adam():
     m = _sim()
     a, s = m.run(_cfg()), m.run(_cfg(mode="split"))
     assert a["dz2"] != s["dz2"]
+
+
+def test_bias_mode_moves_only_the_offsets():
+    """bias mode: the setpoint error never reaches the weights (rho stays 0) and runs without a
+    second backward; with r x T = 0 it is the same run as adam."""
+    m = _sim()
+    b = m.run(_cfg(mode="bias"))
+    assert b["rho1"] == 0.0 and b["rho2"] == 0.0
+    assert m.run(_cfg(mode="bias", rt=0.0)) == {**m.run(_cfg(rt=0.0)), "mode": "bias"}

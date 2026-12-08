@@ -25,7 +25,12 @@ EnergyDynamics with the measured defaults (both KLs, wake gradient), p = 1, dose
 energy arm. The setpoint error is computed here from the energy before the call (as energy.py does,
 less the exploration noise) so the two modes differ only in the update path:
 - adam: task + KL + wake + setpoint, one AdamW step;
-- split: task + KL + wake through AdamW; then theta -= g_sp (plain SGD, step size r).
+- split: task + KL + wake through AdamW; then theta -= g_sp (plain SGD, step size r). No optimizer
+  state, but a second backward through the weights.
+- bias: the weights never see the setpoint error; it moves a per-unit offset on the pre-activation
+  (intrinsic plasticity: the unit shifts its own threshold), in closed form from the layer's own
+  term, o_i -= sum_t r dev (-cost sign(h) silu'(z)). No backward, no optimizer state, one vector per
+  layer (the user, 2026-12-08: keep it as cheap as possible in compute and memory).
 Measured per layer on 2048 held-out inputs (no energy, as the layer probe reads act_fn outputs):
 rare (share of units open, pre-activation > 0, on < 1 % of inputs), never (open on none), width
 (participation ratio of the correlation matrix), fvu of decoder 1; over the last 200 steps: rho
@@ -80,6 +85,7 @@ def run(cfg: dict) -> dict:
     b2 = torch.zeros(UNITS, requires_grad=True)
     d2 = (torch.randn(UNITS, DIM, generator=g) * 0.1).requires_grad_()
     params = [w1, b1, d1, w2, b2, d2]
+    offs = [torch.zeros(UNITS), torch.zeros(UNITS)]  # bias mode: per-unit threshold offsets (not trained by AdamW)
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
     eds = [EnergyDynamics(drive=1e-3, activation_cost=COST, precision=W_KL, density=DENSITY, p=1.0, fire_reset_to_zero=True,
                           reactivity=0.0, setpoint=SETPOINT, wake_seed=seed + i, reactivity_limit=None,
@@ -93,21 +99,21 @@ def run(cfg: dict) -> dict:
     z_prev = None
 
     def layers(x):
-        z1 = x @ w1.T + b1
+        z1 = x @ w1.T + b1 + offs[0]
         h1 = torch.nn.functional.silu(z1)
-        z2 = h1 @ w2.T + b2
+        z2 = h1 @ w2.T + b2 + offs[1]
         return z1, h1, z2, torch.nn.functional.silu(z2)
 
     for step in range(steps):
         x = data(g, batch, dic, freq)
-        z1 = x @ w1.T + b1
-        h1 = torch.nn.functional.silu(z1)
-        outs, aux, sp = [], 0.0, 0.0
+        z = x @ w1.T + b1 + offs[0]
+        h1 = torch.nn.functional.silu(z)
+        outs, aux, sp, d_off = [], 0.0, 0.0, []
         h_in = h1
         for i, ed in enumerate(eds):
             if i == 1:
-                z2 = outs[0] @ w2.T + b2
-                h_in = torch.nn.functional.silu(z2)
+                z = outs[0] @ w2.T + b2 + offs[1]
+                h_in = torch.nn.functional.silu(z)
             m = float(h_in.detach().abs().mean())
             mean_h[i] = m if mean_h[i] is None else 0.99 * mean_h[i] + 0.01 * m
             ed.drive = max(COST * mean_h[i], 1e-6)
@@ -117,18 +123,25 @@ def run(cfg: dict) -> dict:
             h_out, a, _ = ed(h_in)
             if r > 0 and e_before is not None:
                 dev = e_before + ed.drive - COST * h_in.abs() - SETPOINT
-                sp = sp + r / 2 * dev.pow(2).sum()
+                if mode == "bias":
+                    with torch.no_grad():  # d(r/2 dev^2)/dz, this layer's term only, summed over tokens
+                        sg = torch.sigmoid(z)
+                        dsilu = sg * (1 + z * (1 - sg))
+                        d_off.append((r * dev * (-COST) * torch.sign(h_in) * dsilu).sum(0))
+                else:
+                    sp = sp + r / 2 * dev.pow(2).sum()
             outs.append(h_out)
             aux = aux + a
         rest = ((outs[0] @ d1 - x) ** 2).mean() + head * ((outs[1] @ d2 - x) ** 2).mean() + aux
-        g_rest = torch.autograd.grad(rest, params, allow_unused=True, retain_graph=torch.is_tensor(sp))
+        g_rest = torch.autograd.grad(rest, params, allow_unused=True,
+                                     retain_graph=torch.is_tensor(sp) and sp.requires_grad)
         g_rest = [torch.zeros_like(p) if q is None else q for p, q in zip(params, g_rest)]
-        if torch.is_tensor(sp):
+        if torch.is_tensor(sp) and sp.requires_grad:
             g_sp = torch.autograd.grad(sp, params, allow_unused=True)
             g_sp = [torch.zeros_like(p) if q is None else q for p, q in zip(params, g_sp)]
         else:
             g_sp = [torch.zeros_like(p) for p in params]
-        if step in tail:
+        if step in tail and mode != "bias":
             for li, wi in ((0, 0), (1, 3)):
                 a_, b_ = g_sp[wi].abs(), g_rest[wi].abs()
                 rho[li].append(float((a_ / (a_ + b_ + 1e-30)).median()))
@@ -139,6 +152,8 @@ def run(cfg: dict) -> dict:
             with torch.no_grad():
                 for p, s in zip(params, g_sp):
                     p -= s
+        for o, d in zip(offs, d_off):
+            o -= d
         if step >= steps - 201:
             with torch.no_grad():
                 z1p, _, z2p, _ = layers(probe)
