@@ -44,6 +44,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -163,9 +164,11 @@ def collect(runs: list[Path], per_class: int, seed: int = 0) -> dict[str, list[d
 
 
 @torch.no_grad()
-def read_pair(model, proc, system: str, item: dict, action_text: str) -> dict:
+def read_pair(model, proc, system: str, item: dict, action_text: str, rest: float = 0.0) -> dict:
     """{'mean', 'last'}: (layers, d) at frame n+1's patches and the last token, with frame n and the
-    action in the context, as the actor sees it."""
+    action in the context, as the actor sees it. rest: seconds idle first (P40 temperature)."""
+    if rest:
+        time.sleep(rest)
     fa, fb = Image.open(item["a"]).convert("RGB"), Image.open(item["b"]).convert("RGB")
     msgs = [{"role": "system", "content": [{"type": "text", "text": system}]},
             {"role": "user", "content": [{"type": "text", "text": USER_TEXT}, {"type": "image", "image": fa}]},
@@ -194,6 +197,7 @@ def main() -> None:
     ap.add_argument("--layers", default="1-99")
     ap.add_argument("--model", default=os.path.expanduser("~/models/GameScaling-0.8B-work"))
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--rest", type=float, default=0.25, help="seconds idle between forward passes (GPU temperature)")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -219,9 +223,9 @@ def main() -> None:
         for c, items in sets.items():
             if not items:
                 continue
-            r = [read_pair(model, proc, system, x, x["text"]) for x in items]
+            r = [read_pair(model, proc, system, x, x["text"], a.rest) for x in items]
             s = [read_pair(model, proc, system, x, NOOP_TEXT if c in ("camera", "walk", "act")
-                           else swap_pool[i % len(swap_pool)]) for i, x in enumerate(items)]
+                           else swap_pool[i % len(swap_pool)], a.rest) for i, x in enumerate(items)]
             real[c] = {k: np.stack([y[k] for y in r]) for k in READS}
             swap[c] = {k: np.stack([y[k] for y in s]) for k in READS}
         n_layers = next(iter(real.values()))["mean"].shape[1]
