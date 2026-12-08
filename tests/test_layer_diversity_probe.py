@@ -177,3 +177,36 @@ def test_dead_silu_unit_is_rare_and_dormant_but_not_dead():
     assert st["on_rare_share"][0]["0.0"] == 0.25
     assert st["dormant_share"][0]["0.025"] == 0.0
     assert st["act_patches"] == 20 * 16
+
+
+def test_planted_circuits_graph_measures_match_ground_truth():
+    """tools/sims/planted_circuits.py: the nucleus finds exactly the dead and feed-nothing units and
+    keeps the rare 4-way ANDs alive; distinct units are exact with exact or ~2 % noisy duplicates;
+    the on-frequency calls the ANDs closed and misses the feed-nothing units."""
+    import importlib.util
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parents[1] / "tools" / "sims" / "planted_circuits.py"
+    spec = importlib.util.spec_from_file_location("planted_circuits", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    for jit in (0.0, 0.02):
+        for combos, truth in ((True, 28), (False, 8)):
+            r = m.measure(combos, 20000, 0, jit)
+            assert r["graph_alive_matches_truth"] and r["true_distinct"] == truth
+            assert r["self_units_distinct"] == truth
+    r = m.measure(True, 20000, 0, 0.0)
+    assert r["by_kind"]["and4"]["graph_dead"] == 0 and r["by_kind"]["and4"]["rarely_on"] == 1.0
+    assert r["by_kind"]["noise"]["graph_dead"] == 1.0 and r["by_kind"]["noise"]["rarely_on"] == 0.0
+
+
+def test_nucleus_keeps_ties_together():
+    import torch
+
+    from tools.probes.circuit_graph import nucleus
+
+    c = torch.tensor([[1.0, 1.0, 1.0, 1.0, 0.1], [3.0, 1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0]])
+    r = nucleus(c, 0.5)
+    assert r[0].tolist() == [True, True, True, True, False]  # 2 would carry half; ties keep all 4
+    assert r[1].tolist() == [True, False, False, False, False]
+    assert not r[2].any()

@@ -54,6 +54,17 @@ Per sampled pair of consecutive frames (t, t+1), each frame read alone after the
   With few frames chance correlations are high: compare runs at the same --pairs.
 
 Separating "the data changed" from "the encoder changed" (TODO_intrinsic_rl.md): run the
+- Route graph (tools/probes/circuit_graph.py, checked on planted circuits in
+  tools/sims/planted_circuits.py): per patch, unit i's contribution is |down_proj input_i| x the norm
+  of its down_proj column. graph_dead[l]: share of units never in any patch's nucleus (the fewest
+  units carrying half the patch's contribution): inactive or feeding nothing. graph_conditional[l]:
+  in a nucleus on < 1 % of patches (rare, not dead; "rarely on" counts these as closed).
+  route_size[l]: units per nucleus. On GRAPH_ROWS_PER_FRAME sampled patches per frame, a unit is on
+  a patch's route where it gives >= half its own peak: units_distinct[l] = connected components of
+  the units' overlap graph (Jaccard >= 0.9; exact for duplicates within ~2 % weight noise, counts
+  copies differing by more as distinct), routes_eff[l] and paths_eff (routes as edge sets through
+  all layers) = exp(entropy) of route clusters (overlap >= 0.9). routes_eff / paths_eff did not
+  separate the planted nets (both route every input differently): exploratory.
 visited frames of two runs through the same encoder (--checkpoint base, --frames-from each run),
 and the same frames through the base model and through the checkpoint.
 """
@@ -77,6 +88,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 from gamescaling_trainer import read_rows  # noqa: E402
 
 from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
+from tools.probes.circuit_graph import (  # noqa: E402
+    MASS, RouteStats, contributions, nucleus, paths_eff, routes_eff, self_routes, self_units_distinct)
 from sili_quartz.streaming.gamescaling import (  # noqa: E402
     MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt)
 
@@ -87,6 +100,7 @@ DEAD_FRACTION = 0.01  # a neuron is dead if its max |activation| is under this x
 ON_RARE = (0.0, 0.001, 0.01)  # on-frequency cut-offs for on_rare_share
 DORMANT_TAU = (0.0, 0.025, 0.1)  # Sokar et al. 2023 use 0 and 0.025 (0.1 for a looser reading)
 DUP_CORR = 0.9
+GRAPH_ROWS_PER_FRAME = 16  # patches per frame kept for the route graph (unit overlaps, routes)
 
 
 def parse_layers(spec: str | None, n: int) -> list[int]:
@@ -148,10 +162,12 @@ def neuron_redundancy(sig: np.ndarray, hi: float = 0.9) -> tuple[float, float]:
 
 @torch.no_grad()
 def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | None = None,
-                  act_out: list | None = None) -> list[torch.Tensor]:
+                  act_out: list | None = None, down_in: list | None = None) -> list[torch.Tensor]:
     """Each block's output (n_layers tensors of (patches, d)) at the frame's image tokens; with
     mlp_out (a list), also each block's MLP output there (hidden size), appended to it; with act_out,
-    each block's MLP activation (mlp.act_fn output, the intermediate neurons energy acts on)."""
+    each block's MLP activation (mlp.act_fn output, the intermediate neurons energy acts on); with
+    down_in, the input to each block's down_proj (act_fn(gate) * up: what each unit writes, before
+    its output weights)."""
     msgs = [{"role": "system", "content": [{"type": "text", "text": system}]},
             {"role": "user", "content": [{"type": "text", "text": USER_TEXT}, {"type": "image", "image": frame}]}]
     inp = proc.apply_chat_template(msgs, tokenize=True, return_dict=True, return_tensors="pt",
@@ -162,13 +178,16 @@ def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | 
     b = a
     while b < len(ids) and ids[b] == img:
         b += 1
-    hooks, caught, acts = [], [], []
+    hooks, caught, acts, downs = [], [], [], []
     if mlp_out is not None:
         for layer in model.model.language_model.layers:
             hooks.append(layer.mlp.register_forward_hook(lambda _m, _i, o: caught.append(o)))
     if act_out is not None:
         for layer in model.model.language_model.layers:
             hooks.append(layer.mlp.act_fn.register_forward_hook(lambda _m, _i, o: acts.append(o)))
+    if down_in is not None:
+        for layer in model.model.language_model.layers:
+            hooks.append(layer.mlp.down_proj.register_forward_hook(lambda _m, i, _o: downs.append(i[0])))
     try:
         hs = model(**inp, output_hidden_states=True, logits_to_keep=1).hidden_states
     finally:
@@ -178,6 +197,8 @@ def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | 
         mlp_out.extend(o[0, a:b].float() for o in caught)
     if act_out is not None:  # act_fn sees (batch, tokens, ff) or flat tokens
         act_out.extend((o[0] if o.dim() == 3 else o)[a:b].float() for o in acts)
+    if down_in is not None:
+        down_in.extend((o[0] if o.dim() == 3 else o)[a:b].float() for o in downs)
     return [h[0, a:b].float() for h in hs[1:]]
 
 
@@ -192,8 +213,12 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
     abs_sum: list[torch.Tensor] | None = None  # per layer: sum of |activation| over all patches
     n_patches = 0
     gen = torch.Generator().manual_seed(0)
+    layers = model.model.language_model.layers if model is not None else []  # tests pass a fake: no graph
+    w_norm = [layer.mlp.down_proj.weight.float().norm(dim=0) for layer in layers]  # each unit's output-weight norm
+    routes = [RouteStats(unit_gram=False) for _ in layers]  # nucleus counts over every patch
+    c_rows: list[list[torch.Tensor]] = [[] for _ in layers]  # sampled patches' contributions
 
-    def keep(frame, h, m, acts) -> None:
+    def keep(frame, h, m, acts, downs) -> None:
         nonlocal peak, on_count, abs_sum, n_patches
         if id(frame) in seen:
             return
@@ -211,6 +236,12 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
             on_count = on if on_count is None else [p + q for p, q in zip(on_count, on)]
             abs_sum = ab if abs_sum is None else [p + q for p, q in zip(abs_sum, ab)]
             n_patches += acts[0].shape[0]
+        if downs:
+            gi = torch.randperm(downs[0].shape[0], generator=gen)[:GRAPH_ROWS_PER_FRAME]
+            for l, x in enumerate(downs):
+                c = x.abs() * w_norm[l]  # circuit_graph.contributions, with the norms computed once
+                routes[l].add(nucleus(c))
+                c_rows[l].append(c[gi.to(c.device)].half().cpu())
         usage.append(np.stack([x.abs().mean(0).cpu().numpy() for x in m]))  # (layers, d): mean |h| per neuron
         signed.append(np.stack([x.mean(0).cpu().numpy() for x in m]))
         pooled.append(np.stack([x.mean(0).cpu().numpy() for x in h]))
@@ -220,9 +251,12 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
         m1: list = []
         a0: list = []
         a1: list = []
-        h0, h1 = block_outputs(model, proc, system, f0, m0, a0), block_outputs(model, proc, system, f1, m1, a1)
-        keep(f0, h0, m0, a0)
-        keep(f1, h1, m1, a1)
+        d0: list = []
+        d1: list = []
+        g0, g1 = ({"down_in": d0}, {"down_in": d1}) if layers else ({}, {})
+        h0, h1 = block_outputs(model, proc, system, f0, m0, a0, **g0), block_outputs(model, proc, system, f1, m1, a1, **g1)
+        keep(f0, h0, m0, a0, d0)
+        keep(f1, h1, m1, a1, d1)
         c = [float(((y - x).norm(dim=1) / (x.norm(dim=1) + 1e-6)).mean()) for x, y in zip(h0, h1)]
         change = c if change is None else [u + v for u, v in zip(change, c)]
     n = len(pairs)
@@ -251,7 +285,22 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
         k = c.shape[0]
         dup.append(round(float(hi.sum()) / 2 / max(k * (k - 1) / 2, 1), 7))
         dup_n.append(round(float(hi.any(1).sum()) / max(x.shape[1], 1), 5))
-    return {"frames": len(pooled), "change": [round(v / n, 4) for v in change],
+    graph = {"graph_dead": [], "graph_conditional": [], "route_size": [], "units_distinct": [], "routes_eff": []}
+    qs = []
+    for l, rs in enumerate(routes):
+        if rs.count is None:
+            break
+        u = rs.unit_summary()
+        for k in ("graph_dead", "graph_conditional", "route_size"):
+            graph[k].append(round(u[k], 5))
+        q = self_routes(torch.cat(c_rows[l]).float().to(w_norm[l].device), rs.count.to(w_norm[l].device) > 0).float()
+        qs.append(q)
+        graph["units_distinct"].append(self_units_distinct(q))
+        graph["routes_eff"].append(round(routes_eff(q), 1))
+    graph["paths_eff"] = round(paths_eff(qs), 1) if len(qs) > 1 else None
+    graph["graph_rows"] = int(qs[0].shape[0]) if qs else 0
+    graph["graph_mass"] = MASS
+    return {"frames": len(pooled), "change": [round(v / n, 4) for v in change], **graph,
             "act_neurons": int(peak[0].numel()) if peak else None, "act_rows": int(sum(len(r) for r in rows[0])) if rows else 0,
             "neuron_eff_width": width, "dead_share": dead, "act_patches": n_patches,
             "on_rare_share": rare, "on_freq_median": freq_med, "dormant_share": dormant,
