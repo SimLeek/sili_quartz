@@ -101,7 +101,6 @@ def effective_directions(x: np.ndarray) -> float:
     return float(math.exp(-(p * np.log(p)).sum()))
 
 
-@torch.no_grad()
 def neuron_spread(u: np.ndarray) -> float:
     """(sum |h|)^2 / (n sum h^2) of one frame's neuron magnitudes: the fraction of neurons
     effectively used (1 = all equally, 1/n = one). Threshold-free."""
@@ -131,6 +130,7 @@ def neuron_redundancy(sig: np.ndarray, hi: float = 0.9) -> tuple[float, float]:
     return float(v.mean()), float((v > hi).mean())
 
 
+@torch.no_grad()
 def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | None = None,
                   act_out: list | None = None) -> list[torch.Tensor]:
     """Each block's output (n_layers tensors of (patches, d)) at the frame's image tokens; with
