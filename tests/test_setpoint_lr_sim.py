@@ -1,0 +1,38 @@
+import importlib.util
+from pathlib import Path
+
+
+def _sim():
+    p = Path(__file__).resolve().parents[1] / "tools" / "sims" / "setpoint_lr.py"
+    spec = importlib.util.spec_from_file_location("setpoint_lr", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _cfg(**kw):
+    c = {"lr": 3e-3, "rt": 0.03, "head": 0.0, "mode": "adam", "seed": 0, "steps": 230, "batch": 64}
+    c.update(kw)
+    return c
+
+
+def test_no_setpoint_means_no_setpoint_share():
+    m = _sim()
+    out = m.run(_cfg(rt=0.0))
+    assert out["rho1"] == 0.0 and out["rho2"] == 0.0
+    assert 0.0 <= out["rare2"] <= 1.0 and out["width1"] > 1.0 and out["dz1"] > 0.0
+
+
+def test_headless_layer_follows_the_setpoint():
+    """Layer 2 gets no task gradient at head 0: the setpoint's share of its weights' gradient is
+    above layer 1's, which the task trains. (Not near 1: the KLs and the wake gradient still reach
+    layer 2, ~0.2 at this r x T.)"""
+    m = _sim()
+    out = m.run(_cfg())
+    assert out["rho2"] > out["rho1"]
+
+
+def test_split_mode_runs_and_differs_from_adam():
+    m = _sim()
+    a, s = m.run(_cfg()), m.run(_cfg(mode="split"))
+    assert a["dz2"] != s["dz2"]
