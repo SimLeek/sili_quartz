@@ -76,3 +76,24 @@ def test_cauchy_step_is_the_line_minimum_and_scale_free():
         assert loss(w - step) < loss(w - t * step)
     assert torch.allclose(m.cauchy_step(x, dev, a, 1.0, 1.0), step, rtol=1e-4)
     assert torch.allclose(m.cauchy_step(x, dev, 10 * a, 1e-3, 1.0), 10 * step / 100, rtol=1e-4)  # dev fixed: g x10, ghg x100
+
+
+def test_capped_add_bounds_the_setpoint_share():
+    """CappedAdd: a setpoint gradient 10x the incoming one is scaled to equal it (share 1/2); a small
+    one passes unchanged; the recorded share is the uncapped one."""
+    import torch
+    m = _sim()
+    g = torch.ones(4, 3)
+    for big, want_share in ((10.0, 10 / 11), (0.1, 0.1 / 1.1)):
+        x = torch.zeros(4, 3, requires_grad=True)
+        rec = []
+        m.CappedAdd.apply(x, big * torch.ones(4, 3), 0.5, rec).backward(g)
+        added = x.grad - g
+        assert abs(rec[0] - want_share) < 1e-6
+        assert torch.allclose(added.norm(), min(big, 1.0) * g.norm())
+
+
+def test_capped_mode_runs_and_reports_activation_share():
+    m = _sim()
+    out = m.run(_cfg(mode="adam_cap"))
+    assert 0.0 < out["rho2"] <= 1.0 and out["fvu"] < 5

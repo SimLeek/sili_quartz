@@ -14,7 +14,8 @@ call's tokens, state kept on the GPU between calls.
   is h * gate + const, so gradients pass through kept neurons as in
   `energy.py` (fired and shut-off neurons output constants).
 - Gradients without a graph: the setpoint error and the wake gradient are computed in closed form
-  and added in the backward (`_AddGrad`). aux_loss() is the setpoint error's value, for logging.
+  and added in the backward (`_AddGrad`), the setpoint's share of each site's gradient capped at
+  SETPOINT_SHARE_CAP. aux_loss() is the setpoint error's value, setpoint_shares() its share, for logging.
 - No KL yet, of either kind (both are needed: bend_proofs/kl_duplicates): adding them, from the
   shared functions in energy.py, is in TODO_intrinsic_rl.md. The parts and their trade-offs:
   energy.py's module docstring.
@@ -39,6 +40,11 @@ except ImportError:  # CPU-only test machines
 
 
 ACTIVATION_THRESHOLD = 1e-4
+# Largest share of a site's gradient the setpoint error may have: 1/2 = never more than everything
+# else together. docs/results/2026-12-08-setpoint-lr.md: in the sim, setpoint shares <= ~0.7 kept every
+# layer open at a healthy fvu, 0.86-0.91 cost the task, and a layer with no task gradient (share ~1)
+# closed at any r once the lr was large.
+SETPOINT_SHARE_CAP = 0.5
 
 
 def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0,
@@ -112,19 +118,33 @@ def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float 
 
 
 class _AddGrad(torch.autograd.Function):
-    """Identity forward; backward adds a precomputed gradient (energy's setpoint error, in
-    closed form) to whatever flows back. Inside a checkpointed layer it is recomputed with the
-    forward, so nothing is kept across the step."""
+    """Identity forward; backward adds energy's closed-form gradients to whatever flows back: the
+    setpoint error's, scaled so its share |sp| / (|sp| + |g|) of the site's gradient stays at most
+    owner.setpoint_share_cap (None = no cap), and the wake gradient. Skipped while owner.inject is
+    False (a second backward over the same graph, e.g. the tether's, must not add them again).
+    Inside a checkpointed layer it is recomputed with the forward, so nothing is kept across the step."""
 
     @staticmethod
-    def forward(ctx, x, extra):
-        ctx.save_for_backward(extra)
+    def forward(ctx, x, sp, wake, owner, i):
+        ctx.save_for_backward(sp, wake)
+        ctx.owner, ctx.i = owner, i
         return x.view_as(x)
 
     @staticmethod
     def backward(ctx, g):
-        (extra,) = ctx.saved_tensors
-        return g + extra.to(g.dtype), None
+        sp, wake = ctx.saved_tensors
+        owner = ctx.owner
+        if not owner.inject:
+            return g, None, None, None, None
+        extra = wake.to(g.dtype) if wake.numel() else torch.zeros_like(g)
+        if sp.numel():
+            ns, ng = sp.float().norm(), g.float().norm()
+            owner.share_stats.setdefault(ctx.i, []).append(ns / (ns + ng + 1e-30))
+            cap = owner.setpoint_share_cap
+            if cap is not None:
+                sp = sp * torch.clamp(cap / (1 - cap) * ng / (ns + 1e-30), max=1.0)
+            extra = extra + sp.to(g.dtype)
+        return g + extra, None, None, None, None
 
 
 @dataclass
@@ -173,6 +193,14 @@ class ScanEnergy:
         self.wake_seed = 0
         self.wake_signs: list[Tensor | None] = [None] * len(sites)
         self.aux_terms: list[Tensor] = []
+        # setpoint share cap (SETPOINT_SHARE_CAP): per site and backward, the setpoint gradient is scaled
+        # so |sp| <= cap / (1 - cap) * |g|, g = the gradient arriving at the site from everything else.
+        # Under Adam the share, not r, decides a step's direction, and where the setpoint is the only
+        # gradient Adam turns any r into a full lr-sized step; r cannot prevent that, the cap does.
+        # share_stats[site] = the uncapped shares of this step's backwards (setpoint_shares() reads them)
+        self.setpoint_share_cap: float | None = SETPOINT_SHARE_CAP
+        self.share_stats: dict[int, list[Tensor]] = {}
+        self.inject = True  # False: the backward adds no energy gradients (a second backward, _AddGrad)
         # trace_mode "share": trace[site] = share of each position's neurons forced or shut off;
         # "setpoint": mean over the position's neurons of |energy - setpoint| (energy after the
         # token's activity cost), the setpoint distance used as the energy reward
@@ -227,9 +255,15 @@ class ScanEnergy:
         Its gradient is already added in the backward of every site the backward reaches."""
         return torch.stack(self.aux_terms).sum() if self.aux_terms else None
 
+    def setpoint_shares(self) -> dict[int, float]:
+        """Site -> the setpoint's uncapped share of the site's gradient, mean over this step's backwards
+        (empty when the setpoint is off). Syncs."""
+        return {i: float(torch.stack(v).mean()) for i, v in self.share_stats.items() if v}
+
     def begin_step(self, seed: int, at_rest: bool = True) -> None:
         """Training: start a step (one replayed window). at_rest: energy starts at 0."""
         self.aux_terms = []  # also drops terms a checkpointed recompute added during the last backward
+        self.share_stats = {}
         self.step_seed = seed
         self.snapshots = [None] * len(self.sites)
         if at_rest:
@@ -279,23 +313,22 @@ class ScanEnergy:
         if want_c:
             gate, const, c = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale, want_c=True)
             cost = self.doses[i][1]
-            grad_x = None
+            sp_g = wake_g = x.new_zeros(0, dtype=torch.float32)
             if want_aux:
                 # energy's setpoint error reactivity/2 * (c - cost*|x| - setpoint)^2: its gradient wrt x,
                 # added in the backward (no graph kept); the value is kept for logging only
                 dev = c - cost * (x.detach().float() / site.scale).abs() - self.setpoint
                 self.aux_terms.append((self.reactivity / 2 * dev.pow(2).sum()).detach())
-                grad_x = self.reactivity * dev * (-cost * torch.sign(x.detach().float()) / site.scale)
+                sp_g = self.reactivity * dev * (-cost * torch.sign(x.detach().float()) / site.scale)
             if want_wake:
                 xs = (x.detach().float() / site.scale).abs()
                 fired = (c - cost * torch.where(xs > ACTIVATION_THRESHOLD, xs, torch.zeros_like(xs))) >= 2.0
                 if self.wake_signs[i] is None or self.wake_signs[i].numel() != b * n:
                     gen = torch.Generator().manual_seed(self.wake_seed * 1_000_003 + i)
                     self.wake_signs[i] = (torch.randint(0, 2, (b * n,), generator=gen) * 2 - 1).float().to(x.device)
-                wake = self.wake_gradient * fired.float() * self.wake_signs[i]
-                grad_x = wake if grad_x is None else grad_x + wake
-            if grad_x is not None:
-                x = _AddGrad.apply(x, grad_x)
+                wake_g = self.wake_gradient * fired.float() * self.wake_signs[i]
+            if sp_g.numel() or wake_g.numel():
+                x = _AddGrad.apply(x, sp_g, wake_g, self, i)
         else:
             gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
         if not self.effects:

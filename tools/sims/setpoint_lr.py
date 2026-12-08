@@ -40,6 +40,10 @@ less the exploration noise) so the two modes differ only in the update path:
   a_ti = d dev / d z = -cost sign(h) silu'(z). Scale-free: the step does not depend on cost, the
   site scale or r's size (plain local weakens as cost^2), and kappa <= 1 cannot overshoot the
   quadratic. --cost tests the scale claim (the model's cost is ~0.001, the sim's 0.5).
+- adam_cap: adam, but the setpoint enters as a gradient on the layer's activations (as ScanEnergy's
+  _AddGrad does) scaled so its norm is at most the norm of the gradient arriving there from everything
+  else (setpoint share rho <= 1/2 per layer, activation space). Under Adam, scaling r cannot shrink a
+  step where the setpoint is the only gradient; capping its share bounds whose direction a step follows.
 Components of the setpoint's backprop: how often a unit fires (the per-unit sum: bias), which
 inputs it fires for (the outer product with the layer input: local adds it), and the cross-layer
 signal (deeper units' errors into earlier layers: split adds it).
@@ -86,6 +90,25 @@ def cauchy_step(x: torch.Tensor, dev: torch.Tensor, a: torch.Tensor, r: float, k
     return g * (kappa * g.pow(2).sum(1) / ghg.clamp_min(1e-30))[:, None]
 
 
+class CappedAdd(torch.autograd.Function):
+    """Identity forward; backward adds extra * min(1, cap/(1-cap) * |g| / |extra|) (share <= cap) and
+    records the uncapped share |extra| / (|extra| + |g|) in rec."""
+
+    @staticmethod
+    def forward(ctx, x, extra, cap, rec):
+        ctx.save_for_backward(extra)
+        ctx.cap, ctx.rec = cap, rec
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (extra,) = ctx.saved_tensors
+        ne, ng = extra.norm(), g.norm()
+        ctx.rec.append(float(ne / (ne + ng + 1e-30)))
+        scale = torch.clamp(ctx.cap / (1 - ctx.cap) * ng / (ne + 1e-30), max=1.0)
+        return g + extra * scale, None, None, None
+
+
 def corr_width(h: torch.Tensor) -> float:
     h = h[:, h.std(0) > 1e-8]
     if h.shape[1] < 2:
@@ -120,6 +143,7 @@ def run(cfg: dict) -> dict:
     probe = test[:256]
     tail = range(steps - 200, steps)
     rho = {0: [], 1: []}
+    rho_act = {0: [], 1: []}  # adam_cap: uncapped activation-space share per step
     dz = {0: [], 1: []}
     z_prev = None
 
@@ -145,8 +169,16 @@ def run(cfg: dict) -> dict:
             ed.decay = ed.drive / 40
             ed.exploration = min(0.001, COST * mean_h[i] / 4)
             e_before = None if ed.energy is None or ed.energy.shape != h_in.shape else ed.energy.detach().clone()
+            if mode == "adam_cap" and r > 0 and e_before is not None:
+                with torch.no_grad():
+                    dev = e_before + ed.drive - COST * h_in.abs() - SETPOINT
+                    sp = sp + float(r / 2 * dev.pow(2).sum())
+                    extra = r * dev * (-COST) * torch.sign(h_in)
+                h_in = CappedAdd.apply(h_in, extra, 0.5, rho_act[i] if step in tail else [])
             h_out, a, _ = ed(h_in)
-            if r > 0 and e_before is not None:
+            if mode == "adam_cap":
+                pass
+            elif r > 0 and e_before is not None:
                 dev = e_before + ed.drive - COST * h_in.abs() - SETPOINT
                 if mode in ("bias", "local", "cauchy"):
                     with torch.no_grad():  # d(r/2 dev^2)/dz per token, this layer's term only
@@ -173,7 +205,7 @@ def run(cfg: dict) -> dict:
             g_sp = [torch.zeros_like(p) if q is None else q for p, q in zip(params, g_sp)]
         else:
             g_sp = [torch.zeros_like(p) for p in params]
-        if step in tail and mode not in ("bias", "local", "cauchy"):
+        if step in tail and mode not in ("bias", "local", "cauchy", "adam_cap"):
             for li, wi in ((0, 0), (1, 3)):
                 a_, b_ = g_sp[wi].abs(), g_rest[wi].abs()
                 rho[li].append(float((a_ / (a_ + b_ + 1e-30)).median()))
@@ -214,7 +246,7 @@ def run(cfg: dict) -> dict:
             out[f"rare{li + 1}"] = float((on < 0.01).float().mean())
             out[f"never{li + 1}"] = float((on == 0).float().mean())
             out[f"width{li + 1}"] = corr_width(h) if torch.isfinite(h).all() else 0.0
-            out[f"rho{li + 1}"] = st.median(rho[li]) if rho[li] else 0.0
+            out[f"rho{li + 1}"] = st.median(rho[li]) if rho[li] else (st.median(rho_act[li]) if rho_act[li] else 0.0)
             out[f"dz{li + 1}"] = st.median(dz[li]) if dz[li] else 0.0
     return out
 
@@ -253,7 +285,9 @@ def main() -> None:
     summary = []
     for (lr, rt, head, mode, cost, kappa), rs in sorted(groups.items()):
         s = {"lr": lr, "rt": rt, "head": head, "mode": mode, "cost": cost, "kappa": kappa, "n": len(rs)}
-        s.update({k: (round(st.mean(x[k] for x in rs), 4), round(st.pstdev(x[k] for x in rs), 4)) for k in keys})
+        for k in keys:  # a diverged seed (nan / inf) counts as 9.99 so the cell still reports
+            v = [x[k] if x[k] == x[k] and abs(x[k]) < 1e6 else 9.99 for x in rs]
+            s[k] = (round(st.mean(v), 4), round(st.pstdev(v), 4))
         summary.append(s)
         print(json.dumps(s), flush=True)
     json.dump({"args": vars(a), "summary": summary, "rows": rows}, open(a.out, "w"), indent=1)

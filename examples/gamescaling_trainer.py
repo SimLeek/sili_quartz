@@ -61,6 +61,7 @@ from sili_quartz.rl.actor_objective import (
     setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
+from sili_quartz.energy.energy_scan import SETPOINT_SHARE_CAP
 from sili_quartz.history.predictive_info import PredictiveInfo
 from sili_quartz.rl.continual import (
     ContinualLoRA, RowNormBand, WeightSync, direct_params, load_checkpoint, reset_adam_state, sync_tensors, target_linears,
@@ -193,6 +194,11 @@ def main() -> None:
                          "neuron's |activation| gets gradient toward keeping its energy at the setpoint (1.0): "
                          "up when it is too quiet, down when too busy. 0 = the forward perturbation only. With "
                          "--lr-tether it is stepped with the tether (a representation term), not the policy")
+    ap.add_argument("--energy-setpoint-share-cap", type=float, default=SETPOINT_SHARE_CAP,
+                    help="largest share of an energy site's gradient the setpoint error may have (scaled down "
+                         "per site and backward above it; >= 1 = no cap). Under Adam the share, not "
+                         "--energy-reactivity, decides a step's direction: a layer nothing else trains would "
+                         "follow the setpoint at full lr (docs/results/2026-12-08-setpoint-lr.md)")
     ap.add_argument("--energy-reactivity-limit", type=float, default=1.0,
                     help="raise if --energy-reactivity x tokens per replayed window exceeds this (0 = no limit, "
                          "for ablations); warns above 0.1. The setpoint error is a sum over tokens: in the "
@@ -401,6 +407,8 @@ def main() -> None:
                          n_choice=len(cols), col=a.energy_col)
     energy.reactivity = a.energy_reactivity
     energy.reactivity_limit = a.energy_reactivity_limit or None
+    energy.setpoint_share_cap = a.energy_setpoint_share_cap if 0 < a.energy_setpoint_share_cap < 1 else None
+    n_mlp = len(mlp_means)  # sites 0 .. n_mlp - 1 are the MLP outputs
     energy.wake_gradient = a.energy_wake
     site_w = None  # per-site weights for the setpoint-distance reward
     if "energy" in drives_set:  # sites: MLP outputs per layer, then attention outputs per layer, then the input sites
@@ -687,7 +695,11 @@ def main() -> None:
         if loss_t is not None:
             # both gradients at the current weights, then each optimizer steps on its own
             shared = tether_params
-            g_t = torch.autograd.grad(loss_t, shared, retain_graph=loss.requires_grad, allow_unused=True)
+            energy.inject = False  # energy's gradients go in once, with the policy's backward below
+            try:
+                g_t = torch.autograd.grad(loss_t, shared, retain_graph=loss.requires_grad, allow_unused=True)
+            finally:
+                energy.inject = True
             if loss.requires_grad:
                 loss.backward()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(
@@ -726,6 +738,7 @@ def main() -> None:
             opt.step()
         else:
             grad_norm = 0.0
+        shares = energy.setpoint_shares() if energy_aux is not None else {}
         energy.end_step()
         step += 1
         dual.update(float(pr))
@@ -762,6 +775,11 @@ def main() -> None:
                "dose": round(d, 4), "energy_changed": energy.changed_count() if d > 0 else 0,
                "energy_intervened": energy.intervened_count() if d > 0 else 0,
                **({"energy_aux": round(float(energy_aux), 3)} if energy_aux is not None else {}),
+               # the setpoint's uncapped share of each energy site's gradient: max over sites, mean over
+               # the MLP sites, and the last block's MLP site (the one with no task gradient at --w-pg 0)
+               **({"sp_share_max": round(max(shares.values()), 3),
+                   "sp_share_mlp": round(sum(shares.get(l, 0.0) for l in range(n_mlp)) / n_mlp, 3),
+                   "sp_share_last": round(shares.get(n_mlp - 1, 0.0), 3)} if shares else {}),
                **({"critic_loss": round(float(loss_critic), 4)} if loss_critic is not None else {}),
                "grad_norm": round(grad_norm, 3), **({"grad_norm_tether": round(grad_norm_t, 3)} if grad_norm_t is not None else {}),
                "tokens": int(ids.numel()), "seconds": round(time.time() - t0, 2), "synced": synced,

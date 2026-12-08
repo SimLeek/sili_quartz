@@ -97,6 +97,7 @@ def test_setpoint_error_pushes_quiet_neurons_up_and_busy_ones_down():
     site = nn.Identity()
     en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)
     en.reactivity = 0.01
+    en.setpoint_share_cap = None  # nothing else flows back here (0 * y): uncapped, to see the direction
     en.begin_step(seed=1, at_rest=True)
     with torch.no_grad():  # first call sets up the state, no aux
         site(torch.zeros(1, 1, 2))
@@ -237,4 +238,71 @@ def test_wake_gradient_teaches_forced_fired_neurons():
     en.snapshots[0] = en.states[0].clone()
     (0.0 * site(x2).sum()).backward()
     assert torch.equal(x2.grad, torch.zeros_like(x2))
+    en.remove()
+
+
+def _setpoint_site():
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = nn.Identity()
+    en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)
+    en.reactivity, en.wake_gradient = 0.01, 0.0
+    en.begin_step(seed=1, at_rest=True)
+    with torch.no_grad():
+        site(torch.zeros(1, 1, 2))
+    return site, en
+
+
+def _setpoint_grad(site, en, upstream):
+    """The setpoint gradient added at x when `upstream` flows back (quiet and busy neuron, both kept:
+    energy after the token 1.75 and -1.25, inside the gate, so upstream passes unchanged)."""
+    import torch
+
+    en.states[0].copy_(torch.tensor([1.5, -1.5]))
+    en.snapshots[0] = en.states[0].clone()
+    x = torch.tensor([[[0.5, 0.5]]], requires_grad=True)
+    site(x).backward(upstream)
+    return x.grad - upstream
+
+
+def test_setpoint_share_is_capped_against_the_other_gradients():
+    """With the default cap (1/2) the setpoint gradient's norm is at most the norm of what else flows
+    back to the site; a small setpoint gradient passes unchanged; the uncapped share is recorded."""
+    import torch
+
+    from sili_quartz.energy.energy_scan import SETPOINT_SHARE_CAP
+
+    site, en = _setpoint_site()
+    assert en.setpoint_share_cap == SETPOINT_SHARE_CAP == 0.5
+    en.setpoint_share_cap = None
+    free = _setpoint_grad(site, en, torch.zeros(1, 1, 2))
+    en.setpoint_share_cap = 0.5
+    up = torch.full((1, 1, 2), 1e-3)
+    capped = _setpoint_grad(site, en, up)
+    assert torch.allclose(capped.norm(), up.norm(), rtol=1e-4)  # scaled down to share 1/2
+    assert torch.allclose(capped / capped.norm(), free / free.norm())  # same direction
+    big = 100 * free.norm() * torch.ones(1, 1, 2)
+    assert torch.allclose(_setpoint_grad(site, en, big), free, rtol=1e-4)  # small share: unchanged
+    sh = en.setpoint_shares()[0]
+    assert 0 < sh < 1
+    en.begin_step(seed=2, at_rest=True)
+    assert en.setpoint_shares() == {}
+    en.remove()
+
+
+def test_inject_off_adds_no_energy_gradient():
+    """A second backward over the same graph (the tether's) runs with inject False: energy's
+    gradients are added once, not twice."""
+    import torch
+
+    site, en = _setpoint_site()
+    en.setpoint_share_cap = None
+    en.inject = False
+    up = torch.ones(1, 1, 2)
+    assert torch.equal(_setpoint_grad(site, en, up), torch.zeros(1, 1, 2))
+    en.inject = True
+    assert _setpoint_grad(site, en, up).abs().sum() > 0
     en.remove()
