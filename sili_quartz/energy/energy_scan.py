@@ -14,8 +14,8 @@ call's tokens, state kept on the GPU between calls.
   is h * gate + const, so gradients pass through kept neurons as in
   `energy.py` (fired and shut-off neurons output constants).
 - Gradients without a graph: the setpoint error and the wake gradient are computed in closed form
-  and added in the backward (`_AddGrad`), the setpoint's share of each site's gradient capped at
-  SETPOINT_SHARE_CAP. aux_loss() is the setpoint error's value, setpoint_shares() its share, for logging.
+  and added in the backward (`_AddGrad`). aux_loss() is the setpoint error's value, setpoint_shares()
+  its share of each site's gradient, for logging.
 - No KL yet, of either kind (both are needed: bend_proofs/kl_duplicates): adding them, from the
   shared functions in energy.py, is in TODO_intrinsic_rl.md. The parts and their trade-offs:
   energy.py's module docstring.
@@ -40,11 +40,6 @@ except ImportError:  # CPU-only test machines
 
 
 ACTIVATION_THRESHOLD = 1e-4
-# Largest share of a site's gradient the setpoint error may have: 1/2 = never more than everything
-# else together. docs/results/2026-12-08-setpoint-lr.md: in the sim, setpoint shares <= ~0.7 kept every
-# layer open at a healthy fvu, 0.86-0.91 cost the task, and a layer with no task gradient (share ~1)
-# closed at any r once the lr was large.
-SETPOINT_SHARE_CAP = 0.5
 
 
 def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0,
@@ -119,9 +114,8 @@ def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float 
 
 class _AddGrad(torch.autograd.Function):
     """Identity forward; backward adds energy's closed-form gradients to whatever flows back: the
-    setpoint error's, scaled so its share |sp| / (|sp| + |g|) of the site's gradient stays at most
-    owner.setpoint_share_cap (None = no cap), and the wake gradient. Skipped while owner.inject is
-    False (a second backward over the same graph, e.g. the tether's, must not add them again).
+    setpoint error's (its share |sp| / (|sp| + |g|) of the site's gradient recorded in
+    owner.share_stats) and the wake gradient. Skipped while owner.inject is False (a second backward over the same graph, e.g. the tether's, must not add them again).
     Inside a checkpointed layer it is recomputed with the forward, so nothing is kept across the step."""
 
     @staticmethod
@@ -140,9 +134,6 @@ class _AddGrad(torch.autograd.Function):
         if sp.numel():
             ns, ng = sp.float().norm(), g.float().norm()
             owner.share_stats.setdefault(ctx.i, []).append(ns / (ns + ng + 1e-30))
-            cap = owner.setpoint_share_cap
-            if cap is not None:
-                sp = sp * torch.clamp(cap / (1 - cap) * ng / (ns + 1e-30), max=1.0)
             extra = extra + sp.to(g.dtype)
         return g + extra, None, None, None, None
 
@@ -193,12 +184,10 @@ class ScanEnergy:
         self.wake_seed = 0
         self.wake_signs: list[Tensor | None] = [None] * len(sites)
         self.aux_terms: list[Tensor] = []
-        # setpoint share cap (SETPOINT_SHARE_CAP): per site and backward, the setpoint gradient is scaled
-        # so |sp| <= cap / (1 - cap) * |g|, g = the gradient arriving at the site from everything else.
-        # Under Adam the share, not r, decides a step's direction, and where the setpoint is the only
-        # gradient Adam turns any r into a full lr-sized step; r cannot prevent that, the cap does.
-        # share_stats[site] = the uncapped shares of this step's backwards (setpoint_shares() reads them)
-        self.setpoint_share_cap: float | None = SETPOINT_SHARE_CAP
+        # share_stats[site]: the setpoint's share |sp| / (|sp| + |g|) of the gradient at the site in this
+        # step's backwards, g = everything else arriving there (setpoint_shares() reads them). Under Adam
+        # the share, not r, decides a step's direction; a layer nothing else trains has share ~1 and is
+        # moved by the setpoint alone (as intended: energy-driven exploration), at Adam's full step size
         self.share_stats: dict[int, list[Tensor]] = {}
         self.inject = True  # False: the backward adds no energy gradients (a second backward, _AddGrad)
         # trace_mode "share": trace[site] = share of each position's neurons forced or shut off;
@@ -256,7 +245,7 @@ class ScanEnergy:
         return torch.stack(self.aux_terms).sum() if self.aux_terms else None
 
     def setpoint_shares(self) -> dict[int, float]:
-        """Site -> the setpoint's uncapped share of the site's gradient, mean over this step's backwards
+        """Site -> the setpoint's share of the site's gradient, mean over this step's backwards
         (empty when the setpoint is off). Syncs."""
         return {i: float(torch.stack(v).mean()) for i, v in self.share_stats.items() if v}
 

@@ -97,7 +97,6 @@ def test_setpoint_error_pushes_quiet_neurons_up_and_busy_ones_down():
     site = nn.Identity()
     en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)
     en.reactivity = 0.01
-    en.setpoint_share_cap = None  # nothing else flows back here (0 * y): uncapped, to see the direction
     en.begin_step(seed=1, at_rest=True)
     with torch.no_grad():  # first call sets up the state, no aux
         site(torch.zeros(1, 1, 2))
@@ -268,26 +267,18 @@ def _setpoint_grad(site, en, upstream):
     return x.grad - upstream
 
 
-def test_setpoint_share_is_capped_against_the_other_gradients():
-    """With the default cap (1/2) the setpoint gradient's norm is at most the norm of what else flows
-    back to the site; a small setpoint gradient passes unchanged; the uncapped share is recorded."""
+def test_setpoint_share_is_recorded_per_site_and_step():
+    """setpoint_shares(): the setpoint's share |sp| / (|sp| + |g|) of the site's gradient, the setpoint
+    gradient itself added in full whatever its share; reset by begin_step."""
     import torch
 
-    from sili_quartz.energy.energy_scan import SETPOINT_SHARE_CAP
-
     site, en = _setpoint_site()
-    assert en.setpoint_share_cap == SETPOINT_SHARE_CAP == 0.5
-    en.setpoint_share_cap = None
     free = _setpoint_grad(site, en, torch.zeros(1, 1, 2))
-    en.setpoint_share_cap = 0.5
-    up = torch.full((1, 1, 2), 1e-3)
-    capped = _setpoint_grad(site, en, up)
-    assert torch.allclose(capped.norm(), up.norm(), rtol=1e-4)  # scaled down to share 1/2
-    assert torch.allclose(capped / capped.norm(), free / free.norm())  # same direction
-    big = 100 * free.norm() * torch.ones(1, 1, 2)
-    assert torch.allclose(_setpoint_grad(site, en, big), free, rtol=1e-4)  # small share: unchanged
-    sh = en.setpoint_shares()[0]
-    assert 0 < sh < 1
+    assert abs(en.setpoint_shares()[0] - 1.0) < 1e-6  # nothing else flows back: share 1, still added
+    en.begin_step(seed=1, at_rest=False)
+    up = free.norm() * torch.ones(1, 1, 2) / 2 ** 0.5  # same norm as the setpoint gradient
+    assert torch.allclose(_setpoint_grad(site, en, up), free, rtol=1e-4)
+    assert abs(en.setpoint_shares()[0] - 0.5) < 1e-4
     en.begin_step(seed=2, at_rest=True)
     assert en.setpoint_shares() == {}
     en.remove()
@@ -299,7 +290,6 @@ def test_inject_off_adds_no_energy_gradient():
     import torch
 
     site, en = _setpoint_site()
-    en.setpoint_share_cap = None
     en.inject = False
     up = torch.ones(1, 1, 2)
     assert torch.equal(_setpoint_grad(site, en, up), torch.zeros(1, 1, 2))

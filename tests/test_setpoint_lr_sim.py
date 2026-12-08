@@ -97,3 +97,12 @@ def test_capped_mode_runs_and_reports_activation_share():
     m = _sim()
     out = m.run(_cfg(mode="adam_cap"))
     assert 0.0 < out["rho2"] <= 1.0 and out["fvu"] < 5
+
+
+def test_trust_mode_bounds_the_step():
+    """adam_trust at a large lr: the measured per-step dz / std z stays near the trust value (the
+    probe set differs from the batch the trust is computed on, so not exactly), plain adam's does not."""
+    m = _sim()
+    a = m.run(_cfg(lr=0.1, mode="adam"))
+    t = m.run(_cfg(lr=0.1, mode="adam_trust", trust=0.02))
+    assert t["dz2"] < 0.05 < a["dz2"] or t["dz2"] < a["dz2"] / 2

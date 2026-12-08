@@ -44,6 +44,10 @@ less the exploration noise) so the two modes differ only in the update path:
   _AddGrad does) scaled so its norm is at most the norm of the gradient arriving there from everything
   else (setpoint share rho <= 1/2 per layer, activation space). Under Adam, scaling r cannot shrink a
   step where the setpoint is the only gradient; capping its share bounds whose direction a step follows.
+- adam_trust: adam, then a trust region on each layer's step (as rl/step_meter.StepMeter): if the
+  step moved the layer's pre-activations on this batch by more than `trust` x their spread (median
+  over units of mean |dz| / std z), the layer's step is scaled back to it (z is linear in w, b here,
+  so exactly). The setpoint keeps its full share; only the step size is bounded.
 Components of the setpoint's backprop: how often a unit fires (the per-unit sum: bias), which
 inputs it fires for (the outer product with the layer input: local adds it), and the cross-layer
 signal (deeper units' errors into earlier layers: split adds it).
@@ -120,7 +124,7 @@ def corr_width(h: torch.Tensor) -> float:
 
 def run(cfg: dict) -> dict:
     lr, rt, head, mode, seed, steps, batch = (cfg[k] for k in ("lr", "rt", "head", "mode", "seed", "steps", "batch"))
-    COST, kappa = cfg.get("cost", 0.5), cfg.get("kappa", 0.1)
+    COST, kappa, trust = cfg.get("cost", 0.5), cfg.get("kappa", 0.1), cfg.get("trust", 0.07)
     torch.set_num_threads(1)  # per worker: a forked pool does not keep the parent's setting
     r = rt / batch
     g = torch.Generator().manual_seed(seed)
@@ -210,8 +214,20 @@ def run(cfg: dict) -> dict:
                 a_, b_ = g_sp[wi].abs(), g_rest[wi].abs()
                 rho[li].append(float((a_ / (a_ + b_ + 1e-30)).median()))
         for p, q, s in zip(params, g_rest, g_sp):
-            p.grad = q + s if mode == "adam" else q
+            p.grad = q + s if mode in ("adam", "adam_trust") else q
+        if mode == "adam_trust":
+            old = [p.detach().clone() for p in (w1, b1, w2, b2)]
         opt.step()
+        if mode == "adam_trust":
+            with torch.no_grad():
+                for (w, bb), (w0, b0), inp in zip(((w1, b1), (w2, b2)), ((old[0], old[1]), (old[2], old[3])),
+                                                  (x, outs[0].detach())):
+                    z0 = inp @ w0.T + b0
+                    v = float(((inp @ w.T + bb - z0).abs().mean(0) / (z0.std(0) + 1e-8)).median())
+                    if v > trust:
+                        c = trust / v
+                        w.copy_(w0 + c * (w - w0))
+                        bb.copy_(b0 + c * (bb - b0))
         if mode == "split":
             with torch.no_grad():
                 for p, s in zip(params, g_sp):
@@ -238,7 +254,7 @@ def run(cfg: dict) -> dict:
                 z_prev = (z1p, z2p)
     with torch.no_grad():
         z1, h1, z2, h2 = layers(test)
-        out = {k: cfg[k] for k in ("lr", "rt", "head", "mode", "seed")} | {"cost": COST, "kappa": kappa}
+        out = {k: cfg[k] for k in ("lr", "rt", "head", "mode", "seed")} | {"cost": COST, "kappa": kappa, "trust": trust}
         fvu = float(((h1 @ d1 - test) ** 2).mean() / ((test - test.mean(0)) ** 2).mean())
         out["fvu"] = fvu if fvu == fvu else 9.99
         for li, (z, h) in enumerate(((z1, h1), (z2, h2))):
@@ -263,28 +279,32 @@ def main() -> None:
     ap.add_argument("--procs", type=int, default=1)
     ap.add_argument("--costs", default="0.5", help="energy activation costs (the model's is ~0.001)")
     ap.add_argument("--kappas", default="0.1", help="cauchy mode: fraction of the line-search step")
+    ap.add_argument("--trusts", default="0.07", help="adam_trust mode: largest step |dz| / std z per layer")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     torch.set_num_threads(1)
     cfgs = []
-    for lr, rt, head, mode, seed, cost, kappa in itertools.product(
+    for lr, rt, head, mode, seed, cost, kappa, trust in itertools.product(
             [float(v) for v in a.lrs.split(",")], [float(v) for v in a.rts.split(",")], [float(v) for v in a.heads.split(",")],
-            a.modes.split(","), range(a.seeds), [float(v) for v in a.costs.split(",")], [float(v) for v in a.kappas.split(",")]):
+            a.modes.split(","), range(a.seeds), [float(v) for v in a.costs.split(",")], [float(v) for v in a.kappas.split(",")],
+            [float(v) for v in a.trusts.split(",")]):
+        if mode != "adam_trust" and trust != float(a.trusts.split(",")[0]):
+            continue  # trust only matters in adam_trust mode
         if rt == 0 and mode != a.modes.split(",")[0]:
             continue  # without a setpoint error the modes are the same run
         if mode != "cauchy" and kappa != float(a.kappas.split(",")[0]):
             continue  # kappa only matters in cauchy mode
         cfgs.append({"lr": lr, "rt": rt, "head": head, "mode": mode, "seed": seed, "steps": a.steps, "batch": a.batch,
-                     "cost": cost, "kappa": kappa})
+                     "cost": cost, "kappa": kappa, "trust": trust})
     with Pool(a.procs) as pool:
         rows = pool.map(run, cfgs, chunksize=1)
     keys = ("fvu", "rare1", "rare2", "never1", "never2", "width1", "width2", "rho1", "rho2", "dz1", "dz2")
     groups: dict = {}
     for row in rows:
-        groups.setdefault((row["lr"], row["rt"], row["head"], row["mode"], row["cost"], row["kappa"]), []).append(row)
+        groups.setdefault((row["lr"], row["rt"], row["head"], row["mode"], row["cost"], row["kappa"], row["trust"]), []).append(row)
     summary = []
-    for (lr, rt, head, mode, cost, kappa), rs in sorted(groups.items()):
-        s = {"lr": lr, "rt": rt, "head": head, "mode": mode, "cost": cost, "kappa": kappa, "n": len(rs)}
+    for (lr, rt, head, mode, cost, kappa, trust), rs in sorted(groups.items()):
+        s = {"lr": lr, "rt": rt, "head": head, "mode": mode, "cost": cost, "kappa": kappa, "trust": trust, "n": len(rs)}
         for k in keys:  # a diverged seed (nan / inf) counts as 9.99 so the cell still reports
             v = [x[k] if x[k] == x[k] and abs(x[k]) < 1e6 else 9.99 for x in rs]
             s[k] = (round(st.mean(v), 4), round(st.pstdev(v), 4))
