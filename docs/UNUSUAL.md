@@ -50,6 +50,13 @@ fire. The KL priors (population and per-unit) stop neurons from sharing one
 activation or meaning, i.e. duplicates. Both are general problems, so neither
 replaces the other. *Trap:* judging one by the other's job, or running
 either alone and calling it "energy".
+**The wake gradient is on by default** (`energy.WAKE_GRADIENT` = 1e-2,
+trainer `--energy-wake`). A forced-fired neuron outputs a constant, so
+without it firing teaches the neuron nothing. In the sim it steadied
+training at a 30x learning rate and was neutral at the normal one
+([capacity, section 4](results/2026-12-08-capacity.md)). The full guide to the
+energy parts, defaults and trade-offs is the module docstring of
+`sili_quartz/energy/energy.py`.
 
 **Curiosity is predictive information, not prediction error** (working bet).
 The drive is a pointwise mutual-information estimate between the past

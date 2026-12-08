@@ -119,10 +119,10 @@ noted, so read the size of each gap against the noise floor once it is measured.
   - [ ] The same in the scan energy (`energy_scan.py`, what training runs), from the shared
         functions.
   - [ ] Port the differentiable KL back to sili__new (its KL is still a hard-count value).
-  - [ ] `fire_wake_gradient` in ScanEnergy (training's energy): a forced-fired neuron outputs a
+  - [x] `fire_wake_gradient` in ScanEnergy (training's energy), default 1e-2 (`--energy-wake`, 0 = off): a forced-fired neuron outputs a
         constant there, so the firing teaches its weights nothing. In the sim (SiLU, lr 1e-1) wake
         1e-2 made full energy the most stable arm (fvu 0.224, sd 0.010, vs 0.513, sd 0.269 without);
-        at normal learning rates it changed little. Port it, then test it on the B line.
+        at normal learning rates it changed little. Ported; next: test it on the B line.
   - [x] Setpoint vs KL bounds ([results](docs/results/2026-12-08-setpoint-vs-kl.md),
         [laws](bend_proofs/setpoint_vs_kl/README.md)). In the toy the setpoint never kept
         duplicates; pairs separate by reassignment with both units on, and the setpoint helps.

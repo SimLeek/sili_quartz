@@ -1,18 +1,54 @@
-"""Homeostatic neuron energy: a torch port of sili__new `sili/energy.py` EnergyDynamics.
+"""Homeostatic neuron energy: what each part is for, its default, and its trade-off.
 
-Same names, order and semantics as sili; the design rationale for every
-parameter is in sili__new `docs/research/energy.rst`. What had to change:
+Two implementations share these parts:
+- `EnergyDynamics` (here): the torch port of sili__new `sili/energy.py`, reference and tests.
+- `energy_scan.ScanEnergy`: the fast GPU version that the actor and trainer run. It uses p = 1, no
+  wake gate and fire-resets-to-zero, and has no KL yet (TODO_intrinsic_rl.md).
 
-- `abs_slope1_at_zero`: sili's abs backward has slope 1 at exactly 0 (so a
-  neuron can wake from zero), torch's has slope 0.
-- `rng` is a torch.Generator, and `noise` can be passed in (the parity tests
-  give sili and torch the same draw).
-- Top-p ties can resolve differently: numpy argpartition vs torch.topk.
-- The KL priors (2026-12-07): sili computes the population KL from a hard count (a logged value
-  with no gradient). Here both KLs (population and per-unit) use a soft count and have a
-  gradient, as in tools/sims/kl_duplicates.py; `kl_bernoulli`, `soft_active`, `population_kl`,
-  `unit_kl` are shared with it. For the per-token and per-unit forms, all leading dims of h count
-  as tokens and the last dim as the units. Porting this back to sili__new is a TODO.
+Design rationale per parameter: sili__new `docs/research/energy.rst`. Invariants (|e| <= 2 is
+positively invariant, etc.): sili__new `energy-proofs.md`. Every part answers a different general
+problem, so each one is needed (user, 2026-12-08; docs/UNUSUAL.md, "Learning signals and health").
+
+Each neuron carries an energy e. Per call: e += drive + noise - activation_cost * |h| (with decay).
+Then the parts below act.
+
+| part | the problem it solves | default | trade-off / evidence |
+|---|---|---|---|
+| dead zone (`activation_threshold`) | numerically silent activity should not cost energy | 1e-4 | none measured |
+| forced fire (e >= 2: output 2, energy reset) | neurons that never fire never get a gradient | on | alone, without the setpoint, it destabilized training at a high lr (capacity, section 4) |
+| shut-off (e <= -2: output held) | runaway always-on neurons, pathological attractors | on | at equilibrium it silences neurons > 5% above their site mean (screen-Eint_c) |
+| setpoint error (`reactivity`, `setpoint`) | same, as a gradient: raise a too-quiet neuron's abs(h), lower a too-busy one's | B line 1e-5 (trainer flag default 0), setpoint 1.0 | a sum over tokens: keep reactivity x tokens ~ 0.02-0.03, collapse above ~0.3 (`check_reactivity`, setpoint-vs-kl). It is what keeps training stable at a 30x lr (capacity, section 4). A lower setpoint hurt less (kl-energy-arm) |
+| wake gradient (`fire_wake_gradient`) | a fired neuron outputs a constant, so firing alone teaches it nothing | WAKE_GRADIENT = 1e-2 | steadies training at a high lr; +-0.002 fvu at the normal lr; 1e-3 was worse (capacity, section 4) |
+| population KL (`precision`) | duplicate neurons that co-fire, so the per-token active count swings | 0 in pretrained hooks | soft count, has a gradient. Blind to balanced duplicates (bend kl_duplicates). Costs capacity where nothing is duplicated (capacity, section 1) |
+| per-unit KL (`unit_precision`) | duplicates of frequent features; revives dying units when the soft count sees the pre-activation | 0 | blind to the other kind. +12% effective width where a plain layer loses units at a high lr, -20% where it loses none (capacity, sections 1 and 3) |
+| KL density (`density`) | the target active share | per caller | a capacity knob: 0.25 beat 0.1 everywhere in the sim. Match the data's real activity. Must stay <= 0.8 p |
+| top-p ceiling (`p`) | a compute / power budget, not a sparsity target | per caller (pretrained: 1) | should rarely bind; sparsity comes from the KL and the shut-off |
+| wake gate (`wake_gate_steps`) | let a neuron that just fired settle before it competes again | off | not used in track A |
+
+Setpoint vs KL (bend_proofs/setpoint_vs_kl): the setpoint pulls the units of a duplicate pair toward
+equal activity, and the setpoint value cancels out of the split. In training, pairs separate by
+reassignment with both units still on, so the two parts don't fight in practice. Put energy after an
+activation that passes gradient for negative inputs (SiLU, as in the model's `mlp.act_fn` sites).
+Behind a ReLU, a dead unit gets no gradient from the setpoint or the wake gradient (capacity, section 4).
+
+Documents (docs/results/ unless noted):
+- capacity: 2026-12-08-capacity.md;
+- setpoint-vs-kl: 2026-12-08-setpoint-vs-kl.md;
+- kl-energy-arm: 2026-12-07-kl-energy-arm.md;
+- the duplicates sim: 2026-12-06-kl-duplicates-sim.md;
+- screen-Eint_c: 2026-11-27-screen-Eint_c.md;
+- proofs: bend_proofs/kl_duplicates, bend_proofs/setpoint_vs_kl.
+
+Differences from sili:
+- `abs_slope1_at_zero`: sili's abs backward has slope 1 at exactly 0 (so a neuron can wake from zero);
+  torch's has slope 0.
+- `rng` is a torch.Generator, and `noise` can be passed in (the parity tests give sili and torch the
+  same draw).
+- Top-p ties can resolve differently (numpy argpartition vs torch.topk).
+- The KLs use a soft count and have a gradient; sili's population KL is a logged hard count. The
+  helpers are shared with tools/sims/kl_duplicates.py. All leading dims of h count as tokens and the
+  last dim as units. Porting this back to sili__new is a TODO.
+- The wake gradient is on by default here (sili: off).
 
 As in sili there is no batch dimension: the caller iterates batches and time.
 """
@@ -42,6 +78,12 @@ def abs_slope1_at_zero(x: Tensor) -> Tensor:
 REACTIVITY_TOKENS_GOOD = 0.03
 REACTIVITY_TOKENS_WARN = 0.1
 REACTIVITY_TOKENS_MAX = 1.0
+# forced firing outputs a constant, so without this it teaches the fired neuron nothing; the gradient
+# is exactly WAKE_GRADIENT * a fixed random sign at each kept-fired entry (sili energy.rst,
+# fire_wake_gradient). Sim (docs/results/2026-12-08-capacity.md, section 4, SiLU): 1e-2 made full energy
+# the most stable arm at lr 1e-1 (fvu 0.224, sd 0.010, vs 0.513, sd 0.269 without); +-0.002 fvu at the
+# normal lr; 1e-3 was worse than either.
+WAKE_GRADIENT = 1e-2
 
 
 def check_reactivity(reactivity: float, tokens: int, limit: float | None = REACTIVITY_TOKENS_MAX,
@@ -267,7 +309,9 @@ def _apply_energy_dynamics(
 
 
 class EnergyDynamics(nn.Module):
-    """Per-region homeostatic energy. Nothing here is trained by the optimizer.
+    """Per-region homeostatic energy (the parts, defaults and trade-offs: this module's docstring).
+    Nothing here is trained by the optimizer; aux_loss carries the setpoint error, the KLs and the
+    wake gradient into the caller's backward.
 
     >>> ed = EnergyDynamics(drive=0.15, activation_cost=0.08, precision=0.04, density=0.25, p=0.5)
     >>> h_out, aux_loss, actual_p = ed(h)
@@ -287,7 +331,7 @@ class EnergyDynamics(nn.Module):
         p: float = 0.05,
         fire_reset_to_zero: bool = False,
         fire_cost: float | None = None,
-        fire_wake_gradient: float | None = None,
+        fire_wake_gradient: float | None = WAKE_GRADIENT,
         wake_seed: int = 0,
         rng: torch.Generator | None = None,
         wake_gate_steps: int | None = None,

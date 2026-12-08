@@ -208,3 +208,33 @@ def test_setpoint_strength_is_checked_per_call():
     with pytest.warns(UserWarning):
         site(torch.zeros(1, 2700, 4, requires_grad=True))
     en.remove()
+
+
+def test_wake_gradient_teaches_forced_fired_neurons():
+    """A forced-fired entry outputs a constant (no task gradient to its neuron); the wake gradient adds
+    exactly wake_gradient * a fixed sign there and nothing elsewhere; 0 turns it off."""
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = nn.Identity()
+    en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)
+    en.begin_step(seed=1, at_rest=True)
+    with torch.no_grad():
+        site(torch.zeros(1, 1, 4))  # set up the state
+    en.states[0].copy_(torch.tensor([1.99, 1.99, 0.0, 0.0]))  # neurons 0, 1 fire on the next token
+    en.snapshots[0] = en.states[0].clone()
+    x = torch.zeros(1, 1, 4, requires_grad=True)
+    y = site(x)
+    assert torch.equal(y[0, 0, :2].detach(), torch.tensor([2.0, 2.0]))  # forced to fire: constant 2
+    (0.0 * y.sum()).backward()
+    g = x.grad[0, 0]
+    assert torch.allclose(g[:2].abs(), torch.full((2,), en.wake_gradient)) and torch.equal(g[2:], torch.zeros(2))
+    en.wake_gradient = 0.0
+    x2 = torch.zeros(1, 1, 4, requires_grad=True)
+    en.states[0].copy_(torch.tensor([1.99, 1.99, 0.0, 0.0]))
+    en.snapshots[0] = en.states[0].clone()
+    (0.0 * site(x2).sum()).backward()
+    assert torch.equal(x2.grad, torch.zeros_like(x2))
+    en.remove()

@@ -198,6 +198,10 @@ def main() -> None:
                          "for ablations); warns above 0.1. The setpoint error is a sum over tokens: in the "
                          "duplicates sim it collapsed the code above ~0.3 at every token count, best ~0.03 "
                          "(docs/results/2026-12-08-setpoint-vs-kl.md). B1c's 1e-5 x ~2,700 tokens = 0.027")
+    ap.add_argument("--energy-wake", type=float, default=1e-2,
+                    help="energy's wake gradient (energy.WAKE_GRADIENT): a forced-fired neuron outputs a constant, so "
+                         "this gives it exactly this gradient (random fixed sign) so firing can teach it; 0 = off. "
+                         "Sim: steadies training at high lr, ~no effect at normal lr (docs/results/2026-12-08-capacity.md)")
     ap.add_argument("--lr-tether", type=float, default=None,
                     help="give the tether its own AdamW over the same adapters at this lr (direct params at "
                          "lr/5), stepped from the tether's own gradient; the policy's optimizer keeps --lr. "
@@ -397,6 +401,7 @@ def main() -> None:
                          n_choice=len(cols), col=a.energy_col)
     energy.reactivity = a.energy_reactivity
     energy.reactivity_limit = a.energy_reactivity_limit or None
+    energy.wake_gradient = a.energy_wake
     site_w = None  # per-site weights for the setpoint-distance reward
     if "energy" in drives_set:  # sites: MLP outputs per layer, then attention outputs per layer, then the input sites
         nl = len(mlp_means)

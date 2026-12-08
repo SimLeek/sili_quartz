@@ -68,7 +68,7 @@ def test_matches_sili_over_a_trajectory(name, kind):
 
     # precision 0: sili's KL is a hard-count value with no gradient, ours is differentiable (see the
     # energy.py docstring); everything else must match
-    cfg = BASE | CONFIGS[name] | {"precision": 0.0}
+    cfg = {"fire_wake_gradient": None} | BASE | CONFIGS[name] | {"precision": 0.0}  # sili's default: no wake
     if kind == "zeros":
         cfg["p"] = 1.0  # all |h| tie, and ties may resolve differently
     fixed = _FixedNoise()
@@ -286,3 +286,16 @@ def test_good_settings_run_clean():
             _, aux, _ = ed(h)
             aux.backward()
             assert torch.isfinite(aux) and torch.isfinite(h.grad).all() and bool((h.grad != 0).any())
+
+
+def test_wake_gradient_is_on_by_default_and_reaches_fired_neurons():
+    from sili_quartz.energy.energy import WAKE_GRADIENT
+
+    ed = EnergyDynamics(**(BASE | {"p": 1.0, "reactivity": 0.0, "precision": 0.0}))
+    assert ed.fire_wake_gradient == WAKE_GRADIENT
+    ed.energy = torch.full((N,), 1.99, device=DEVICE)  # every neuron fires on this call
+    ed.steps_since_fired = torch.zeros(N, dtype=torch.long, device=DEVICE)
+    h = torch.zeros(N, device=DEVICE, requires_grad=True)
+    out, aux, _ = ed(h, noise=torch.zeros(N))
+    aux.backward()
+    assert bool((out == 2.0).all()) and torch.allclose(h.grad.abs(), torch.full((N,), WAKE_GRADIENT, device=DEVICE))

@@ -13,9 +13,11 @@ call's tokens, state kept on the GPU between calls.
 - The kernel returns a gate (0/1) and a constant per entry; the module output
   is h * gate + const, so gradients pass through kept neurons as in
   `energy.py` (fired and shut-off neurons output constants).
-- No aux loss: energy here is a perturbation of the forward pass, not trained.
-- No KL yet, of either kind (population or per-unit; both are needed, see
-  bend_proofs/kl_duplicates): adding them, with a gradient, is in TODO_intrinsic_rl.md.
+- Gradients without a graph: the setpoint error and the wake gradient are computed in closed form
+  and added in the backward (`_AddGrad`). aux_loss() is the setpoint error's value, for logging.
+- No KL yet, of either kind (both are needed: bend_proofs/kl_duplicates): adding them, from the
+  shared functions in energy.py, is in TODO_intrinsic_rl.md. The parts and their trade-offs:
+  energy.py's module docstring.
 
 `energy_scan_reference` is the plain-torch loop the kernel is tested against.
 """
@@ -27,7 +29,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
-from sili_quartz.energy.energy import REACTIVITY_TOKENS_MAX, REACTIVITY_TOKENS_WARN, check_reactivity
+from sili_quartz.energy.energy import REACTIVITY_TOKENS_MAX, REACTIVITY_TOKENS_WARN, WAKE_GRADIENT, check_reactivity
 
 try:
     import triton
@@ -137,6 +139,11 @@ class ScanSite:
 class ScanEnergy:
     """Energy on module outputs (B, T, n), stepped over T, state per (batch row, neuron).
 
+    The parts, their defaults and trade-offs are in `energy.py`'s module docstring. Here: forced
+    fire and shut-off, the setpoint error (`reactivity`, checked by `check_reactivity`), and the wake
+    gradient (`wake_gradient`, default energy.WAKE_GRADIENT), both added in the backward. No KL yet
+    and no top-p ceiling (p = 1): TODO_intrinsic_rl.md.
+
     The dose at multiplier m: cost = base*m_cost, drive = cost*mean*m_drive,
     exploration = min(0.001, base*mean/4)*m_noise, decay = drive/decay_div,
     as in NeuronEnergy. `set_dose` writes the per-site dose tensors in place.
@@ -159,6 +166,12 @@ class ScanEnergy:
         # (None = no limit, for ablations)
         self.reactivity_limit: float | None = REACTIVITY_TOKENS_MAX
         self._reactivity_warned = False
+        # wake gradient (energy.WAKE_GRADIENT): a forced-fired entry outputs a constant, so its neuron gets
+        # no gradient from the task; this adds exactly wake_gradient * a fixed random sign there in the
+        # backward (0 = off). Signs are per (site, neuron), fixed by wake_seed.
+        self.wake_gradient = WAKE_GRADIENT
+        self.wake_seed = 0
+        self.wake_signs: list[Tensor | None] = [None] * len(sites)
         self.aux_terms: list[Tensor] = []
         # trace_mode "share": trace[site] = share of each position's neurons forced or shut off;
         # "setpoint": mean over the position's neurons of |energy - setpoint| (energy after the
@@ -254,22 +267,34 @@ class ScanEnergy:
             gen = torch.Generator(device=h.device).manual_seed(self.step_seed * 1000 + i)
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32, generator=gen)
         tracing = self.trace_sites is not None and i in self.trace_sites and b == 1 and not one_step
-        want_aux = self.reactivity > 0 and torch.is_grad_enabled() and x.requires_grad
+        grad_on = torch.is_grad_enabled() and x.requires_grad
+        want_aux = self.reactivity > 0 and grad_on
+        want_wake = self.wake_gradient > 0 and grad_on and self.effects
         if want_aux:
             check_reactivity(self.reactivity, t * b, self.reactivity_limit, f"ScanEnergy site {i}",
                              warn=not self._reactivity_warned)
             self._reactivity_warned = self._reactivity_warned or self.reactivity * t * b > REACTIVITY_TOKENS_WARN
-        want_c = want_aux or (tracing and self.trace_mode == "setpoint")
+        want_c = want_aux or want_wake or (tracing and self.trace_mode == "setpoint")
         c = None
         if want_c:
             gate, const, c = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale, want_c=True)
             cost = self.doses[i][1]
+            grad_x = None
             if want_aux:
                 # energy's setpoint error reactivity/2 * (c - cost*|x| - setpoint)^2: its gradient wrt x,
                 # added in the backward (no graph kept); the value is kept for logging only
                 dev = c - cost * (x.detach().float() / site.scale).abs() - self.setpoint
                 self.aux_terms.append((self.reactivity / 2 * dev.pow(2).sum()).detach())
                 grad_x = self.reactivity * dev * (-cost * torch.sign(x.detach().float()) / site.scale)
+            if want_wake:
+                xs = (x.detach().float() / site.scale).abs()
+                fired = (c - cost * torch.where(xs > ACTIVATION_THRESHOLD, xs, torch.zeros_like(xs))) >= 2.0
+                if self.wake_signs[i] is None or self.wake_signs[i].numel() != b * n:
+                    gen = torch.Generator().manual_seed(self.wake_seed * 1_000_003 + i)
+                    self.wake_signs[i] = (torch.randint(0, 2, (b * n,), generator=gen) * 2 - 1).float().to(x.device)
+                wake = self.wake_gradient * fired.float() * self.wake_signs[i]
+                grad_x = wake if grad_x is None else grad_x + wake
+            if grad_x is not None:
                 x = _AddGrad.apply(x, grad_x)
         else:
             gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
