@@ -112,6 +112,10 @@ def test_neuron_width_ignores_duplicate_and_dead_neurons():
     st = m.layer_stats(None, None, "", list(zip(frames[::2], frames[1::2])))
     assert st["act_neurons"] == 6 and st["dead_share"][0] == round(1 / 6, 5)
     assert 3.0 < st["neuron_eff_width"][0] < 4.5  # about 4 directions, not 6
+    assert st["on_rare_share"][0]["0.0"] == round(1 / 6, 5)  # the zero neuron is never > 0
+    assert st["dormant_share"][0]["0.0"] == round(1 / 6, 5)
+    assert st["act_dup_neurons"][0] == round(2 / 6, 5)  # neuron 0 and its copy
+    assert st["act_dup_share"][0] == round(1 / 10, 7)  # 1 of the 10 pairs among the 5 live neurons
 
 
 
@@ -140,3 +144,36 @@ def test_dead_share_counts_a_mostly_dead_layer():
     frames = [Frame() for _ in range(20)]
     st = m.layer_stats(None, None, "", list(zip(frames[::2], frames[1::2])))
     assert st["dead_share"][0] == 0.8
+
+
+def test_dead_silu_unit_is_rare_and_dormant_but_not_dead():
+    """A SiLU unit whose gate sits near -1.3 outputs about -0.28 everywhere: |h| is never small,
+    so dead_share misses it, and so does the dormant ratio at Sokar's tau = 0.025 (its mean |h| is
+    ~0.28 / ~1.0 of the layer mean); only the on-frequency sees that it is never > 0."""
+    import torch
+
+    m = _probe()
+    rng = np.random.default_rng(4)
+
+    class Frame:
+        pass
+
+    store = {}
+
+    def fake_block_outputs(_model, _proc, _system, frame, mlp_out=None, act_out=None):
+        g = rng.normal(size=(16, 4)) * 3.0
+        g[:, 3] = -1.28 + 0.05 * rng.normal(size=16)  # the stuck gate
+        a = store.setdefault(id(frame), torch.nn.functional.silu(torch.tensor(g, dtype=torch.float32)))
+        if mlp_out is not None:
+            mlp_out.append(a)
+        if act_out is not None:
+            act_out.append(a)
+        return [a]
+
+    m.block_outputs = fake_block_outputs
+    frames = [Frame() for _ in range(20)]
+    st = m.layer_stats(None, None, "", list(zip(frames[::2], frames[1::2])))
+    assert st["dead_share"][0] == 0.0
+    assert st["on_rare_share"][0]["0.0"] == 0.25
+    assert st["dormant_share"][0]["0.025"] == 0.0
+    assert st["act_patches"] == 20 * 16

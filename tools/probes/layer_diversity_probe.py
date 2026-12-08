@@ -34,7 +34,20 @@ Per sampled pair of consecutive frames (t, t+1), each frame read alone after the
   span; duplicated and dead neurons add nothing (capped by the rows, act_rows). Divided by
   act_neurons it is the share of the layer in use. dead_share = neurons whose max |activation|
   over every sampled patch is under DEAD_FRACTION x the layer's 90th-percentile max. Compare runs at the same
-  --pairs (sim analogue: docs/results/2026-12-08-capacity.md).
+  --pairs (sim analogue: docs/results/2026-12-08-capacity.md). dead_share cannot see a dead SiLU
+  unit: a gate held near -1.3 outputs |silu| ~0.28 on every patch, above the threshold (and the
+  dormant ratio below misses it too); kept for comparison with older rows. on_rare_share sees it.
+- on_rare_share[l] = {f: share}: neurons whose act_fn output is > 0 (gate > 0, SiLU's open side)
+  on under a fraction f of all patches (f = 0 gives never-on); on_freq_median[l].
+- dormant_share[l] = {tau: share}: the dormant-neuron ratio of Sokar et al. 2023 (deep RL), on
+  the act_fn outputs: s_i = mean|h_i| / mean_j mean|h_j| over all patches, dormant if s_i <= tau.
+- act_dup_share[l], act_dup_neurons[l]: near duplicates among the energy neurons themselves,
+  |correlation| > 0.9 over the sampled patches (act_rows): share of pairs, and share of neurons
+  with at least one such partner. duplicate_share above is the MLP output (hidden size, 1024)
+  over frame means, not the energy neurons.
+- neuron_eff_width_std[l]: the participation ratio of the correlation matrix (each neuron
+  standardized), so a few huge-magnitude neurons (outlier dimensions) cannot dominate it the way
+  they dominate neuron_eff_width.
 - neuron_redundancy[l], duplicate_share[l]: neuron against neuron (usage_overlap compares
   frames): mean |correlation| between MLP units' signed outputs across frames, and the share of
   pairs above 0.9 (near duplicates; what energy's KL priors act on, bend_proofs/kl_duplicates).
@@ -71,6 +84,9 @@ from sili_quartz.streaming.gamescaling import (  # noqa: E402
 ACT_ROWS_PER_FRAME = 8  # patches per frame kept for neuron_eff_width (rows cap the width)
 DEAD_FRACTION = 0.01  # a neuron is dead if its max |activation| is under this x the layer's 90th-percentile max
 # (not the median: in a mostly dead layer the median max is 0 and nothing would count as dead)
+ON_RARE = (0.0, 0.001, 0.01)  # on-frequency cut-offs for on_rare_share
+DORMANT_TAU = (0.0, 0.025, 0.1)  # Sokar et al. 2023 use 0 and 0.025 (0.1 for a looser reading)
+DUP_CORR = 0.9
 
 
 def parse_layers(spec: str | None, n: int) -> list[int]:
@@ -172,10 +188,13 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
     change, pooled, usage, signed, seen = None, [], [], [], set()
     rows: list[list[torch.Tensor]] = []  # per layer: a few patches' MLP activations per frame
     peak: list[torch.Tensor] | None = None  # per layer: each neuron's max |activation| over all patches
+    on_count: list[torch.Tensor] | None = None  # per layer: patches where the neuron's output is > 0
+    abs_sum: list[torch.Tensor] | None = None  # per layer: sum of |activation| over all patches
+    n_patches = 0
     gen = torch.Generator().manual_seed(0)
 
     def keep(frame, h, m, acts) -> None:
-        nonlocal peak
+        nonlocal peak, on_count, abs_sum, n_patches
         if id(frame) in seen:
             return
         seen.add(id(frame))
@@ -187,6 +206,11 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
                 rows[l].append(x[idx.to(x.device)].half().cpu())
             mx = [x.abs().amax(0).cpu() for x in acts]
             peak = mx if peak is None else [torch.maximum(p, q) for p, q in zip(peak, mx)]
+            on = [(x > 0).sum(0).double().cpu() for x in acts]
+            ab = [x.abs().sum(0).double().cpu() for x in acts]
+            on_count = on if on_count is None else [p + q for p, q in zip(on_count, on)]
+            abs_sum = ab if abs_sum is None else [p + q for p, q in zip(abs_sum, ab)]
+            n_patches += acts[0].shape[0]
         usage.append(np.stack([x.abs().mean(0).cpu().numpy() for x in m]))  # (layers, d): mean |h| per neuron
         signed.append(np.stack([x.mean(0).cpu().numpy() for x in m]))
         pooled.append(np.stack([x.mean(0).cpu().numpy() for x in h]))
@@ -206,15 +230,32 @@ def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.I
     usage = np.stack(usage)  # (frames, layers, d)
     signed = np.stack(signed)  # (frames, layers, d)
     red = [neuron_redundancy(signed[:, l]) for l in range(signed.shape[1])]
-    width, dead = [], []
+    width, dead, width_std, rare, freq_med, dormant, dup, dup_n = [], [], [], [], [], [], [], []
     for l in range(len(rows)):
         x = torch.cat(rows[l]).float()
         width.append(round(participation_ratio(x.numpy()), 2))
         p = peak[l]
         dead.append(round(float((p < DEAD_FRACTION * torch.quantile(p.float(), 0.9)).float().mean()), 5))
+        freq = on_count[l] / max(n_patches, 1)
+        rare.append({str(f): round(float(((freq <= f) if f == 0 else (freq < f)).double().mean()), 5) for f in ON_RARE})
+        freq_med.append(round(float(freq.median()), 4))
+        s = abs_sum[l] / max(n_patches, 1)
+        s = s / max(float(s.mean()), 1e-30)
+        dormant.append({str(t): round(float((s <= t).double().mean()), 5) for t in DORMANT_TAU})
+        sd = x.std(0)
+        z = (x[:, sd > 1e-8] - x[:, sd > 1e-8].mean(0)) / sd[sd > 1e-8]
+        width_std.append(round(participation_ratio(z.numpy()), 2))
+        c = (z.T @ z / max(len(z) - 1, 1)).abs()
+        c.fill_diagonal_(0)
+        hi = c > DUP_CORR
+        k = c.shape[0]
+        dup.append(round(float(hi.sum()) / 2 / max(k * (k - 1) / 2, 1), 7))
+        dup_n.append(round(float(hi.any(1).sum()) / max(x.shape[1], 1), 5))
     return {"frames": len(pooled), "change": [round(v / n, 4) for v in change],
             "act_neurons": int(peak[0].numel()) if peak else None, "act_rows": int(sum(len(r) for r in rows[0])) if rows else 0,
-            "neuron_eff_width": width, "dead_share": dead,
+            "neuron_eff_width": width, "dead_share": dead, "act_patches": n_patches,
+            "on_rare_share": rare, "on_freq_median": freq_med, "dormant_share": dormant,
+            "act_dup_share": dup, "act_dup_neurons": dup_n, "neuron_eff_width_std": width_std,
             "diversity": [round(effective_directions(pooled[:, l]), 2) for l in range(pooled.shape[1])],
             "participation": [round(participation_ratio(pooled[:, l]), 2) for l in range(pooled.shape[1])],
             "neuron_spread": [round(float(np.mean([neuron_spread(u) for u in usage[:, l]])), 4)
