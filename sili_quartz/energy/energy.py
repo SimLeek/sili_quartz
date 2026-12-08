@@ -17,9 +17,9 @@ Then the parts below act.
 | dead zone (`activation_threshold`) | numerically silent activity should not cost energy | 1e-4 | none measured |
 | forced fire (e >= 2: output 2, energy reset) | neurons that never fire never get a gradient | on | alone, without the setpoint, it destabilized training at a high lr (capacity, section 4) |
 | shut-off (e <= -2: output held) | runaway always-on neurons, pathological attractors | on | at equilibrium it silences neurons > 5% above their site mean (screen-Eint_c) |
-| setpoint error (`reactivity`, `setpoint`) | same, as a gradient: raise a too-quiet neuron's abs(h), lower a too-busy one's | B line 1e-5 (trainer flag default 0), setpoint 1.0 | a sum over tokens: keep reactivity x tokens ~ 0.02-0.03, collapse above ~0.3 (`check_reactivity`, setpoint-vs-kl). It is what keeps training stable at a 30x lr (capacity, section 4), but only applied through Adam with the task; under Adam, closing starts once an energized layer's per-step dz / std(z) passes ~0.1 (setpoint-lr). A lower setpoint hurt less (kl-energy-arm) |
+| setpoint error (`reactivity`, `setpoint`) | same, as a gradient: raise a too-quiet neuron's abs(h), lower a too-busy one's | REACTIVITY_DEFAULT = 0.03 per token (ScanEnergy and the trainer too), setpoint 1.0 | per token (mean over the call's tokens; the old r x T): good ~0.02-0.03, collapse above ~0.3 (`check_reactivity`, setpoint-vs-kl). It is what keeps training stable at a 30x lr (capacity, section 4), but only applied through Adam with the task; under Adam, closing starts once an energized layer's per-step dz / std(z) passes ~0.1 (setpoint-lr). A lower setpoint hurt less (kl-energy-arm) |
 | wake gradient (`fire_wake_gradient`) | a fired neuron outputs a constant, so firing alone teaches it nothing | WAKE_GRADIENT = 1e-2 | steadies training at a high lr; +-0.002 fvu at the normal lr; 1e-3 was worse (capacity, section 4) |
-| population KL (`precision`) | duplicate neurons that co-fire, so the per-token active count swings | 0 in pretrained hooks | soft count, has a gradient. Blind to balanced duplicates (bend kl_duplicates). Costs capacity where nothing is duplicated (capacity, section 1) |
+| population KL (`precision`) | duplicate neurons that co-fire, so the per-token active count swings | PRECISION_DEFAULT = 0.05 (pretrained hooks and ScanEnergy too; 0 = off) | soft count, has a gradient. Blind to balanced duplicates (bend kl_duplicates). Costs capacity where nothing is duplicated (capacity, section 1) |
 | per-unit KL (`unit_precision`) | duplicates of frequent features; revives dying units when the soft count sees the pre-activation | None = same as precision (both KLs; 0 = off) | blind to the other kind. +12% effective width where a plain layer loses units at a high lr, -20% where it loses none (capacity, sections 1 and 3) |
 | KL density (`density`) | the target active share | per caller | a capacity knob: 0.25 beat 0.1 everywhere in the sim. Match the data's real activity. Must stay <= 0.8 p |
 | top-p ceiling (`p`) | a compute / power budget, not a sparsity target | per caller (pretrained: 1) | should rarely bind; sparsity comes from the KL and the shut-off |
@@ -71,15 +71,20 @@ def abs_slope1_at_zero(x: Tensor) -> Tensor:
 
 
 # -- setpoint-error strength (docs/results/2026-12-08-setpoint-vs-kl.md) ---------------------------
-# The setpoint error is a SUM over the call's tokens (and units), the task loss usually a mean, so its
-# pull against the task grows with reactivity x tokens. Measured in the duplicates sim (T = 64, 256,
-# 1024 tokens per step; any decay / cost, energy sits clipped): the best codes at r x T ~ 0.02-0.03,
-# reconstruction worse from ~0.03, collapse (every activation driven to 0) between 0.2 and 1.0 at
-# every T. An approximate rule from one toy task: a different task-loss scale moves it, which is
-# why the trainer should also log the setpoint / task gradient-norm ratio (TODO).
-REACTIVITY_TOKENS_GOOD = 0.03
-REACTIVITY_TOKENS_WARN = 0.1
-REACTIVITY_TOKENS_MAX = 1.0
+# `reactivity` weights the setpoint error per token: reactivity / 2 * sum over units of dev^2, averaged
+# over the call's tokens (until 2026-12-08 a sum over tokens, so the old reactivity x tokens is today's
+# reactivity; B1c's 1e-5 over ~2,700 tokens = 0.027). Measured in the duplicates sim (64, 256 and 1024
+# tokens per step): the best codes at 0.02-0.03, reconstruction worse from ~0.03, collapse (every
+# activation driven to 0) between 0.2 and 1.0 at every window length; in the setpoint-lr sim 0.003-0.03
+# kept a layer with no task gradient open, 0.3 cost the task. A rule from toy tasks: a different
+# task-loss scale moves it, so the trainer logs the setpoint's share of each site's gradient.
+REACTIVITY_DEFAULT = 0.03
+REACTIVITY_WARN = 0.1
+REACTIVITY_MAX = 1.0
+# population and per-unit KL weight where a caller does not choose: the setting the duplicates sim
+# (2026-12-06-kl-duplicates-sim.md), the capacity sim and the setpoint-lr sim were measured at; both
+# KLs at it removed planted duplicates. Not measured on the pretrained model.
+PRECISION_DEFAULT = 0.05
 # forced firing outputs a constant, so without this it teaches the fired neuron nothing; the gradient
 # is exactly WAKE_GRADIENT * a fixed random sign at each kept-fired entry (sili energy.rst,
 # fire_wake_gradient). Sim (docs/results/2026-12-08-capacity.md, section 4, SiLU): 1e-2 made full energy
@@ -88,23 +93,21 @@ REACTIVITY_TOKENS_MAX = 1.0
 WAKE_GRADIENT = 1e-2
 
 
-def check_reactivity(reactivity: float, tokens: int, limit: float | None = REACTIVITY_TOKENS_MAX,
-                     where: str = "energy", warn: bool = True) -> float:
-    """reactivity x tokens (r x T) for one call. Warns above REACTIVITY_TOKENS_WARN (when warn), raises
-    ValueError above limit (None = no limit, for deliberate ablations). Returns r x T."""
-    rt = float(reactivity) * int(tokens)
-    if limit is not None and rt > limit:
+def check_reactivity(reactivity: float, limit: float | None = REACTIVITY_MAX, where: str = "energy",
+                     warn: bool = True) -> float:
+    """Warns above REACTIVITY_WARN (when warn), raises ValueError above limit (None = no limit, for
+    deliberate ablations). Returns the reactivity."""
+    r = float(reactivity)
+    if limit is not None and r > limit:
         raise ValueError(
-            f"{where}: reactivity {reactivity:g} x {tokens} tokens = {rt:.3g} > {limit:g}. The setpoint "
-            f"error (a sum over tokens) collapsed the code above ~0.3 in the duplicates sim at every token "
-            f"count (docs/results/2026-12-08-setpoint-vs-kl.md); good codes at ~{REACTIVITY_TOKENS_GOOD}. "
-            f"Lower the reactivity to ~{REACTIVITY_TOKENS_GOOD / max(int(tokens), 1):.2g} for {tokens} tokens, "
-            f"or pass limit None for an ablation.")
-    if warn and rt > REACTIVITY_TOKENS_WARN:
-        warnings.warn(f"{where}: reactivity x tokens = {rt:.3g} (> {REACTIVITY_TOKENS_WARN}): in the duplicates "
-                      f"sim the code degraded from ~0.03 and collapsed between 0.2 and 1.0 "
+            f"{where}: reactivity {r:g} > {limit:g}. The setpoint error collapsed the code above ~0.3 in "
+            f"the duplicates sim at every window length (docs/results/2026-12-08-setpoint-vs-kl.md); good "
+            f"codes at ~{REACTIVITY_DEFAULT}. Lower it, or pass limit None for an ablation.")
+    if warn and r > REACTIVITY_WARN:
+        warnings.warn(f"{where}: reactivity {r:.3g} (> {REACTIVITY_WARN}): in the duplicates sim the code "
+                      f"degraded from ~0.03 and collapsed between 0.2 and 1.0 "
                       f"(docs/results/2026-12-08-setpoint-vs-kl.md)", stacklevel=3)
-    return rt
+    return r
 
 # -- sparsity priors (shared with tools/sims/kl_duplicates.py, whose results they reproduce) -------
 
@@ -158,7 +161,7 @@ def _apply_energy_dynamics(
     exploration: float = 0.001,
     setpoint: float = 1.0,
     activation_threshold: float = 1e-4,
-    reactivity: float = 0.01,
+    reactivity: float = REACTIVITY_DEFAULT,
     p: float = 0.05,
     fire_reset_to_zero: bool = False,
     fire_cost: float | None = None,
@@ -288,7 +291,10 @@ def _apply_energy_dynamics(
         stale_idx = stale.nonzero().squeeze(1)
         c_stale, h_stale = c_stale[stale_idx], h_flat[stale_idx]
     new_energy_t_stale = c_stale - activation_cost * abs_slope1_at_zero(h_stale)
-    energy_loss = (reactivity / 2.0) * ((new_energy_t_stale - setpoint) ** 2).sum()
+    # reactivity is per token (user, PR #8): summed over units, averaged over the call's tokens (all
+    # leading dims of h), so one setting means the same pull at any window length
+    tokens = max(h.numel() // (h.shape[-1] if h.dim() > 0 else 1), 1)
+    energy_loss = (reactivity / 2.0) * ((new_energy_t_stale - setpoint) ** 2).sum() / tokens
     aux_loss = kl_val + energy_loss
 
     if fire_wake_gradient is not None:
@@ -329,7 +335,7 @@ class EnergyDynamics(nn.Module):
         exploration: float = 0.001,
         setpoint: float = 1.0,
         activation_threshold: float = 1e-4,
-        reactivity: float = 0.01,
+        reactivity: float = REACTIVITY_DEFAULT,
         p: float = 0.05,
         fire_reset_to_zero: bool = False,
         fire_cost: float | None = None,
@@ -343,7 +349,7 @@ class EnergyDynamics(nn.Module):
         rate_decay: float = 0.01,
         kl_threshold: float = 0.1,
         kl_width: float = 0.02,
-        reactivity_limit: float | None = REACTIVITY_TOKENS_MAX,
+        reactivity_limit: float | None = REACTIVITY_MAX,
     ):
         super().__init__()
         assert np.finfo(np.float32).eps * 2 <= activation_cost <= 4.0, (
@@ -381,7 +387,7 @@ class EnergyDynamics(nn.Module):
         self.rate_decay = float(rate_decay)
         assert kl_width > 0.0
         self.kl_threshold, self.kl_width = float(kl_threshold), float(kl_width)
-        # reactivity x tokens per call above this raises, above REACTIVITY_TOKENS_WARN warns (once)
+        # reactivity above this raises, above REACTIVITY_WARN warns (once)
         self.reactivity_limit = reactivity_limit
         self._reactivity_warned = False
 
@@ -427,10 +433,8 @@ class EnergyDynamics(nn.Module):
 
         density = self.density if density_override is None else float(density_override)
         if self.reactivity > 0.0 and torch.is_grad_enabled() and h.requires_grad:
-            tokens = h.numel() // (h.shape[-1] if h.dim() > 0 else 1)
-            check_reactivity(self.reactivity, tokens, self.reactivity_limit, "EnergyDynamics",
-                             warn=not self._reactivity_warned)
-            self._reactivity_warned = self._reactivity_warned or self.reactivity * tokens > REACTIVITY_TOKENS_WARN
+            check_reactivity(self.reactivity, self.reactivity_limit, "EnergyDynamics", warn=not self._reactivity_warned)
+            self._reactivity_warned = self._reactivity_warned or self.reactivity > REACTIVITY_WARN
         units = h.shape[-1] if h.dim() > 0 else 1
         if self.unit_precision > 0.0 and (self.unit_rate is None or self.unit_rate.shape != (units,)):
             self.unit_rate = torch.full((units,), density, dtype=torch.float32, device=h.device)  # start at target

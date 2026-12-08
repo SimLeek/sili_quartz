@@ -211,6 +211,18 @@ small MQAR recurrent transformer models.
   more steps / seeds at gap 64; larger d for the wall-time saving; K-side
   Jacobian.
 
+## 3b. Catastrophic forgetting test (before or with the HDD work; user, 2026-12-08)
+The HEXACO probe showed the language head drifting under Minecraft training (digit answers in the
+game context 0.985 -> 0.02-0.10; docs/results/2026-12-08-hexaco-traits.md): most likely
+catastrophic forgetting. Nothing here prevents it yet; biology does, and sili's sparsity work
+(a step touches few rows) should help.
+- **Test (not on a pretrained base model):** train a network on task A for a while, turn
+  network solidification on (consolidation of what A uses), train task B, show competence at B,
+  then return to A. Pass = A degrades less than under standard training (same steps, no
+  solidification). Report A before / after B for both, and B's final level for both (the cost).
+- **Before building it:** look up the biology (synaptic consolidation, replay, complementary
+  learning systems) and pick the mechanism from it.
+
 ## 4. HDD hippocampus
 0. **Disk setup (user, 2026-12-01): no head parking.** The hippocampus
    writes small bursts all day, which on a laptop drive's default APM 128

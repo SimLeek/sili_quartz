@@ -202,6 +202,7 @@ def block_outputs(model, proc, system: str, frame: Image.Image, mlp_out: list | 
     return [h[0, a:b].float() for h in hs[1:]]
 
 
+@torch.no_grad()  # nothing here trains; a weight norm with grad would keep every frame's graph alive
 def layer_stats(model, proc, system: str, pairs: list[tuple[Image.Image, Image.Image]]) -> dict:
     """change[l] over (frame t, frame t+1) pairs; diversity and the neuron statistics over every
     distinct frame in the pairs (both sides; a frame shared by two pairs, i.e. the same Image

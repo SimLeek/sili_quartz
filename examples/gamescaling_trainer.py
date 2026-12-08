@@ -61,8 +61,9 @@ from sili_quartz.rl.actor_objective import (
     setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
+from sili_quartz.energy.energy import REACTIVITY_DEFAULT, REACTIVITY_MAX
 from sili_quartz.history.predictive_info import PredictiveInfo
-from sili_quartz.rl.step_meter import StepMeter, energy_site_producers
+from sili_quartz.rl.step_meter import SAMPLE_TOKENS, StepMeter, energy_site_producers
 from sili_quartz.rl.continual import (
     ContinualLoRA, RowNormBand, WeightSync, direct_params, load_checkpoint, reset_adam_state, sync_tensors, target_linears,
 )
@@ -189,22 +190,22 @@ def main() -> None:
                     help="input tether: the centre state after acting predicts the next frame's input "
                          "(head: linear readout; col: neural columns, each column's average matches one value)")
     ap.add_argument("--w-tether", type=float, default=1.0)
-    ap.add_argument("--energy-reactivity", type=float, default=0.0,
-                    help="energy's setpoint error (as energy.NeuronEnergy, default there 0.01): each energy "
-                         "neuron's |activation| gets gradient toward keeping its energy at the setpoint (1.0): "
-                         "up when it is too quiet, down when too busy. 0 = the forward perturbation only. With "
-                         "--lr-tether it is stepped with the tether (a representation term), not the policy")
+    ap.add_argument("--energy-reactivity", type=float, default=REACTIVITY_DEFAULT,
+                    help="energy's setpoint error, per token (energy.REACTIVITY_DEFAULT): each energy neuron's "
+                         "|activation| gets gradient toward keeping its energy at the setpoint (1.0): up when it is "
+                         "too quiet, down when too busy. Averaged over the window's tokens, so the old (summed) "
+                         "value x tokens is this one: B1c's 1e-5 over ~2,700 tokens = 0.027. 0 = off (the forward "
+                         "perturbation only). Added once, in the policy's backward (also with --lr-tether)")
     ap.add_argument("--step-trust", type=float, default=0.0,
                     help="trust region on each energy site's step: an adapter step that moves the site's "
                          "operating point by more than this x its spread over the step's tokens (median over "
                          "neurons of |dz| / std z, logged as dz_*) is scaled back to it; 0 = measure only. "
                          "The sim kept layers open at <= ~0.07 and closed them at >= ~0.1 at any setpoint "
                          "strength (docs/results/2026-12-08-setpoint-lr.md); the direction is untouched")
-    ap.add_argument("--energy-reactivity-limit", type=float, default=1.0,
-                    help="raise if --energy-reactivity x tokens per replayed window exceeds this (0 = no limit, "
-                         "for ablations); warns above 0.1. The setpoint error is a sum over tokens: in the "
-                         "duplicates sim it collapsed the code above ~0.3 at every token count, best ~0.03 "
-                         "(docs/results/2026-12-08-setpoint-vs-kl.md). B1c's 1e-5 x ~2,700 tokens = 0.027")
+    ap.add_argument("--energy-reactivity-limit", type=float, default=REACTIVITY_MAX,
+                    help="raise if --energy-reactivity exceeds this (0 = no limit, for ablations); warns above "
+                         "energy.REACTIVITY_WARN. In the duplicates sim the code collapsed above ~0.3 at every window "
+                         "length, best ~0.03 (docs/results/2026-12-08-setpoint-vs-kl.md)")
     ap.add_argument("--energy-wake", type=float, default=1e-2,
                     help="energy's wake gradient (energy.WAKE_GRADIENT): a forced-fired neuron outputs a constant, so "
                          "this gives it exactly this gradient (random fixed sign) so firing can teach it; 0 = off. "
@@ -788,7 +789,12 @@ def main() -> None:
                **({"dz_max": round(max(dzs.values()), 4),
                    "dz_mlp": round(sum(dzs.get(l, 0.0) for l in range(n_mlp)) / n_mlp, 4),
                    "dz_last": round(dzs.get(n_mlp - 1, 0.0), 4),
-                   "dz_trusted": sum(v > a.step_trust for v in dzs.values()) if a.step_trust else 0} if dzs else {}),
+                   "dz_trusted": sum(v > a.step_trust for v in dzs.values()) if a.step_trust else 0,
+                   # reading checks (StepMeter docstring): sites sampled below 64 tokens, fewest distinct
+                   # sampled tokens, largest share of near-constant neurons left out of a median
+                   "dz_undersampled": sum(m["tokens"] < SAMPLE_TOKENS for m in meter.info.values()),
+                   "dz_min_distinct": min(m["distinct"] for m in meter.info.values()),
+                   "dz_flat_max": round(max(m["flat"] for m in meter.info.values()), 4)} if dzs else {}),
                **({"critic_loss": round(float(loss_critic), 4)} if loss_critic is not None else {}),
                "grad_norm": round(grad_norm, 3), **({"grad_norm_tether": round(grad_norm_t, 3)} if grad_norm_t is not None else {}),
                "tokens": int(ids.numel()), "seconds": round(time.time() - t0, 2), "synced": synced,

@@ -66,6 +66,7 @@ def test_hook_state_carries_across_calls_like_one_call():
 def test_set_dose_changes_live_dose_and_grad_passes_kept():
     lin = nn.Identity()
     en = ScanEnergy([ScanSite(lin, mean=1.0, cost=0.03)])
+    en.reactivity = 0.0  # opt out of the default setpoint gradient: this checks the plain pass-through
     h = (torch.randn(1, 5, 8) * 0.5).requires_grad_(True)
     lin(h).sum().backward()
     assert h.grad is not None and torch.all((h.grad == 0) | (h.grad == 1))
@@ -183,25 +184,27 @@ def test_effects_off_accumulates_without_changing_outputs():
     en.remove()
 
 
-def test_setpoint_strength_is_checked_per_call():
-    """reactivity x tokens (energy.check_reactivity): a long window at a high reactivity raises, the
-    live setting (1e-5 over ~2,700 tokens = 0.027) does not; reactivity_limit None turns it off."""
+def test_setpoint_is_on_by_default_and_per_token():
+    """reactivity defaults to energy.REACTIVITY_DEFAULT (on), is per token (a 2,700-token window at the
+    default is silent; the same setting gives each token 1/T of the summed pull), raises above
+    REACTIVITY_MAX; reactivity_limit None turns the check off."""
     import warnings
 
     import pytest
     import torch
     from torch import nn
 
+    from sili_quartz.energy.energy import REACTIVITY_DEFAULT, REACTIVITY_MAX
     from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
     site = nn.Identity()
     en = ScanEnergy([ScanSite(site, mean=1.0, scale=1.0, cost=0.5)], decay_div=40.0)
+    assert en.reactivity == REACTIVITY_DEFAULT
     en.begin_step(seed=1, at_rest=True)
-    en.reactivity = 1e-5
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         site(torch.zeros(1, 2700, 4, requires_grad=True))
-    en.reactivity = 1e-3
+    en.reactivity = REACTIVITY_MAX * 1.5
     with pytest.raises(ValueError, match="ScanEnergy"):
         site(torch.zeros(1, 2700, 4, requires_grad=True))
     en.reactivity_limit = None

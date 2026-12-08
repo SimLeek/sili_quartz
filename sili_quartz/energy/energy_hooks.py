@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
-from sili_quartz.energy.energy import EnergyDynamics
+from sili_quartz.energy.energy import PRECISION_DEFAULT, REACTIVITY_DEFAULT, EnergyDynamics
 
 
 @dataclass(frozen=True)
@@ -72,8 +72,13 @@ class NeuronEnergy:
         train: bool = False,
         parts: int = 1,
         decay_div: float = 4,
+        precision: float = PRECISION_DEFAULT,
+        reactivity: float = REACTIVITY_DEFAULT,
     ):
+        """precision (both KLs) and reactivity (the setpoint error, per token) are on by default, so
+        every part trains; 0 opts out (e.g. to reproduce a result measured without them)."""
         self.cost, self.seed, self.train, self.decay_div = cost, seed, train, decay_div
+        self.precision, self.reactivity = precision, reactivity
         self.sites = sites
         # Dose multipliers a controller moves at run time (see set_dose).
         self.cost_scale = self.noise_scale = self.drive_scale = 1.0
@@ -122,8 +127,9 @@ class NeuronEnergy:
         ed = EnergyDynamics(
             drive,
             cost,
-            precision=0.0,  # the KL has a gradient since 2026-12-07; dense pretrained sites keep it off
+            precision=self.precision,
             density=0.5,
+            reactivity=self.reactivity,
             p=1.0,  # pretrained and dense: energy only fires and shuts off
             exploration=exploration,
             decay=decay,

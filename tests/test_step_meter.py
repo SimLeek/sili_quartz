@@ -67,3 +67,47 @@ def test_trust_scales_a_large_step_back_and_leaves_a_small_one():
     with torch.no_grad():
         y1 = lin2(x)[0]
     assert abs(float(((y1 - y0).abs().mean(0) / y0.std(0)).median()) - v2) / v2 < 1e-3  # untouched
+
+
+def test_review_false_zero_needs_an_undersampled_step():
+    """PR #8 review (step_meter.py): with fewer sampled tokens than input dims, an update orthogonal
+    to their span leaves z unchanged on them, so the meter reads exactly 0 although the weights
+    moved (z does change on other inputs). The meter records the sample size, so it shows."""
+    lin, lora, meter = _setup()
+    with torch.no_grad():
+        lora.B["lin"].normal_()
+    x = torch.zeros(1, 4, 16)
+    x[0, :, :4] = torch.eye(4)  # 4 tokens spanning dims 0-3 only
+    meter.begin_step()
+    lin(x)
+    meter.before_update()
+    other = torch.randn(1, 8, 16)
+    with torch.no_grad():
+        before = lin(other)
+        lora.A["lin"][:, 4:] += 1.0  # moves A only in dims the sampled tokens do not span
+        moved = (lin(other) - before).abs().max()
+    v = meter.after_update()[0]
+    assert v == 0.0 and moved > 0.1
+    assert meter.info[0]["tokens"] == 4 < 64
+
+
+def test_review_flat_neurons_cannot_inflate_the_median():
+    """PR #8 review: std(z) clamped at 1e-8 turns a near-constant neuron's tiny move into a huge
+    ratio. With most of a site's neurons constant over the sample, the median would be that ratio;
+    flat neurons (spread < FLAT x the site's median spread) are left out of the median and counted."""
+    from sili_quartz.rl.step_meter import FLAT
+
+    lin, lora, meter = _setup()
+    with torch.no_grad():
+        lin.weight[:20] = 0.0  # 20 of 32 outputs: the bias on every token
+        lora.B["lin"].normal_()
+        lora.B["lin"][:20] = 0.0  # and the adapter adds nothing to them yet: exactly flat
+    x = torch.randn(1, 40, 16)
+    meter.begin_step()
+    lin(x)
+    meter.before_update()
+    with torch.no_grad():
+        lora.B["lin"].add_(1e-3 * torch.randn_like(lora.B["lin"]))  # a small real step on every output
+    v = meter.after_update()[0]
+    assert meter.info[0]["flat"] == 20 / 32 and 0 < FLAT < 1
+    assert v < 1.0  # the 12 live outputs' ratio, not ~1e-3 / 1e-8

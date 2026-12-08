@@ -30,7 +30,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
-from sili_quartz.energy.energy import REACTIVITY_TOKENS_MAX, REACTIVITY_TOKENS_WARN, WAKE_GRADIENT, check_reactivity
+from sili_quartz.energy.energy import REACTIVITY_DEFAULT, REACTIVITY_MAX, REACTIVITY_WARN, WAKE_GRADIENT, check_reactivity
 
 try:
     import triton
@@ -168,14 +168,15 @@ class ScanEnergy:
         is not a multiple of col are left per-neuron."""
         self.sites, self.decay_div, self.batch, self.col = sites, decay_div, batch, col
         self.enabled = True
-        # setpoint error (as energy.NeuronEnergy): with reactivity > 0 and grad enabled, each call adds
-        # reactivity / 2 * sum((c - cost * |x| - setpoint)^2), c = the energy before the token's
-        # activity cost (detached); its gradient raises |x| of a neuron whose energy sits above the
-        # setpoint (too quiet) and lowers it below (too busy). Read with aux_loss() after the forward.
-        self.reactivity, self.setpoint = 0.0, 1.0
-        # reactivity x tokens per call (energy.check_reactivity): warns above 0.1, raises above this
-        # (None = no limit, for ablations)
-        self.reactivity_limit: float | None = REACTIVITY_TOKENS_MAX
+        # setpoint error (as energy.EnergyDynamics): with reactivity > 0 and grad enabled, each call adds
+        # reactivity / 2 * sum over units of (c - cost * |x| - setpoint)^2, averaged over the call's
+        # tokens (reactivity is per token: one setting at any window length), c = the energy before the
+        # token's activity cost (detached); its gradient raises |x| of a neuron whose energy sits above
+        # the setpoint (too quiet) and lowers it below (too busy). Read with aux_loss() after the forward.
+        # On by default at energy.REACTIVITY_DEFAULT; 0 = off.
+        self.reactivity, self.setpoint = REACTIVITY_DEFAULT, 1.0
+        # energy.check_reactivity: warns above REACTIVITY_WARN, raises above this (None = no limit, for ablations)
+        self.reactivity_limit: float | None = REACTIVITY_MAX
         self._reactivity_warned = False
         # wake gradient (energy.WAKE_GRADIENT): a forced-fired entry outputs a constant, so its neuron gets
         # no gradient from the task; this adds exactly wake_gradient * a fixed random sign there in the
@@ -294,9 +295,8 @@ class ScanEnergy:
         want_aux = self.reactivity > 0 and grad_on
         want_wake = self.wake_gradient > 0 and grad_on and self.effects
         if want_aux:
-            check_reactivity(self.reactivity, t * b, self.reactivity_limit, f"ScanEnergy site {i}",
-                             warn=not self._reactivity_warned)
-            self._reactivity_warned = self._reactivity_warned or self.reactivity * t * b > REACTIVITY_TOKENS_WARN
+            check_reactivity(self.reactivity, self.reactivity_limit, f"ScanEnergy site {i}", warn=not self._reactivity_warned)
+            self._reactivity_warned = self._reactivity_warned or self.reactivity > REACTIVITY_WARN
         want_c = want_aux or want_wake or (tracing and self.trace_mode == "setpoint")
         c = None
         if want_c:
@@ -307,8 +307,9 @@ class ScanEnergy:
                 # energy's setpoint error reactivity/2 * (c - cost*|x| - setpoint)^2: its gradient wrt x,
                 # added in the backward (no graph kept); the value is kept for logging only
                 dev = c - cost * (x.detach().float() / site.scale).abs() - self.setpoint
-                self.aux_terms.append((self.reactivity / 2 * dev.pow(2).sum()).detach())
-                sp_g = self.reactivity * dev * (-cost * torch.sign(x.detach().float()) / site.scale)
+                r_tok = self.reactivity / (t * b)  # per token: the sum over tokens becomes a mean
+                self.aux_terms.append((r_tok / 2 * dev.pow(2).sum()).detach())
+                sp_g = r_tok * dev * (-cost * torch.sign(x.detach().float()) / site.scale)
             if want_wake:
                 xs = (x.detach().float() / site.scale).abs()
                 fired = (c - cost * torch.where(xs > ACTIVATION_THRESHOLD, xs, torch.zeros_like(xs))) >= 2.0

@@ -210,3 +210,10 @@ def test_nucleus_keeps_ties_together():
     assert r[0].tolist() == [True, True, True, True, False]  # 2 would carry half; ties keep all 4
     assert r[1].tolist() == [True, False, False, False, False]
     assert not r[2].any()
+
+
+def test_layer_stats_builds_no_graph():
+    """G4_base ran out of memory: a down_proj weight norm taken with grad made every frame's
+    contributions keep an autograd graph. layer_stats runs without grad."""
+    m = _probe()
+    assert getattr(m.layer_stats, "__wrapped__", None) is not None  # wrapped by torch.no_grad

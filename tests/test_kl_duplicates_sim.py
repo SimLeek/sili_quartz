@@ -16,7 +16,7 @@ def _sim():
 
 
 @pytest.mark.parametrize("arm,energy", [("both", {}), ("energy", {}),
-                                        ("energy", {"reactivity": 1e-4, "setpoint": 0.25})])
+                                        ("energy", {"reactivity": 0.0256, "setpoint": 0.25})])
 def test_priors_make_planted_duplicates_die_out(arm, energy):
     # the last case: both KLs and the setpoint error together (user, 2026-12-07)
     m = _sim()
@@ -31,13 +31,14 @@ def test_without_a_prior_duplicates_survive():
     assert sum(r["planted_alive"] for r in rows) / 3 >= 0.25
 
 
-def test_reactivity_times_tokens_is_the_rule():
-    # the same r x T (~0.026) is good at T = 64 and T = 256; r x T = 2 at T = 64 collapses the code
+def test_reactivity_per_token_means_the_same_at_any_window():
+    # reactivity is per token (a mean over the call's tokens): the same 0.0256 is good at T = 64 and
+    # T = 256, and 2.0 at T = 64 collapses the code (the old summed rule, r x T, now built in)
     m = _sim()
-    for batch, r in ((64, 4e-4), (256, 1e-4)):
-        rows = [m.run("energy", s, 1500, [1500], w_kl=0.05, noise=0.05, reactivity=r, setpoint=0.25, batch=batch)[-1]
+    for batch in (64, 256):
+        rows = [m.run("energy", s, 1500, [1500], w_kl=0.05, noise=0.05, reactivity=0.0256, setpoint=0.25, batch=batch)[-1]
                 for s in range(3)]
         assert sum(x["planted_alive"] for x in rows) / 3 <= 0.1 and min(x["recovered"] for x in rows) >= 12, (batch, rows)
-    rows = [m.run("energy", s, 1500, [1500], w_kl=0.05, noise=0.05, reactivity=2.0 / 64, setpoint=0.25, batch=64)[-1]
+    rows = [m.run("energy", s, 1500, [1500], w_kl=0.05, noise=0.05, reactivity=2.0, setpoint=0.25, batch=64)[-1]
             for s in range(3)]
     assert max(x["recovered"] for x in rows) <= 6 and min(x["recon"] for x in rows) > 0.02, rows

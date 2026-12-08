@@ -14,6 +14,13 @@ from the setpoint alone, so the step size, not the setpoint's share, is what dec
 `trust` (None = measure only): a site whose value exceeds it has its adapter step scaled back by
 trust / value (A and B both, about linear for small steps), so no step moves a site's operating
 point more than `trust` of its spread. The direction (setpoint, task, wake) is untouched.
+
+Two ways the reading can mislead (PR #8 review, both reproduced in tests/test_step_meter.py), kept
+visible in `info[site]` = {tokens, distinct, flat}:
+- a false 0: with fewer sampled tokens than input dims, a step orthogonal to their span leaves z
+  unchanged on them. `tokens` < SAMPLE_TOKENS or few `distinct` tokens flags it (the trainer's
+  windows have ~2,700 tokens, so it does not arise there).
+- a false blow-up: near-constant neurons, see FLAT; `flat` is their share.
 """
 
 from __future__ import annotations
@@ -22,6 +29,10 @@ import torch
 from torch import nn
 
 SAMPLE_TOKENS = 64  # input tokens kept per site for dz (rank-r matmuls on them after the step)
+# a neuron whose spread over the sample is under FLAT x the site's largest spread is constant there:
+# its ratio would measure the std clamp, not the step (PR #8 review), so it is left out of the median
+# and counted. The reference is the largest spread, not the median, which is 0 once most are flat.
+FLAT = 1e-3
 
 
 class StepMeter:
@@ -31,6 +42,7 @@ class StepMeter:
         self.x: dict[int, torch.Tensor] = {}
         self.std: dict[int, torch.Tensor] = {}
         self.old: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.info: dict[int, dict] = {}  # site -> tokens sampled, distinct tokens, flat neuron share
         self.active = False  # records only between begin_step and before_update (not in probes or eval)
         # registered after the adapter's hook, so the output includes the adapter
         self.handles = [lin.register_forward_hook(self._hook(i)) for i, (lin, _) in producers.items()]
@@ -50,7 +62,7 @@ class StepMeter:
         return fn
 
     def begin_step(self) -> None:
-        self.x, self.std = {}, {}
+        self.x, self.std, self.info = {}, {}, {}
         self.active = True
 
     @torch.no_grad()
@@ -72,7 +84,12 @@ class StepMeter:
             a1, b1 = self.lora.A[k], self.lora.B[k]
             x = self.x[i]
             dz = s * ((x @ a1.t()) @ b1.t() - (x @ a0.t()) @ b0.t())
-            v = float((dz.abs().mean(0) / self.std[i].clamp_min(1e-8)).median())
+            sd = self.std[i]
+            live = sd >= FLAT * sd.max()
+            ratio = dz.abs().mean(0)[live] / sd[live].clamp_min(1e-30)
+            v = float(ratio.median()) if len(ratio) else 0.0
+            self.info[i] = {"tokens": len(x), "distinct": int(torch.unique(x, dim=0).shape[0]),
+                            "flat": float(1 - live.float().mean())}
             out[i] = v
             if self.trust is not None and v > self.trust:
                 c = self.trust / v

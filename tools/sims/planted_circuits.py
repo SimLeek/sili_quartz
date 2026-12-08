@@ -16,7 +16,7 @@ unit is either clearly on or near 0, as a trained unit) has units of known roles
   noise     6   random input weights, on often, output weight 0 (feeds nothing)
 Each live unit writes its own output direction (duplicates write their original's), dead units a
 random direction (connected, never active), noise units nothing. Layer 2: 8 units, each an AND of two
-layer-1 units, so paths through depth are combinations.
+layer-1 units (random distinct pairs of live units), so paths through depth are combinations.
 The "combos off" control replaces every and/xor/gated unit by a copy of a feature unit (same width,
 no combinations). Ground truth: dead and noise are the only units that do nothing; duplicates are
 redundant; everything else is a distinct unit.
@@ -37,6 +37,7 @@ from tools.probes.circuit_graph import (  # noqa: E402
     RouteStats, contributions, nucleus, paths_eff, routes_eff, self_routes, self_units_distinct)
 
 FEATS, GAIN, P_ON = 8, 4.0, 0.3
+LAYER2 = 8  # layer-2 AND units (a path-diversity readout only; the checked measures are layer 1's)
 
 
 def build(combos: bool, seed: int, jitter: float = 0.0):
@@ -94,14 +95,17 @@ def build(combos: bool, seed: int, jitter: float = 0.0):
     if jitter:  # near-duplicates instead of exact ones, as in a trained model
         w1 = w1 + jitter * GAIN * torch.randn(w1.shape, generator=g)
         b1 = b1 + jitter * GAIN * torch.randn(b1.shape, generator=g)
-    # layer 2: ANDs of pairs of layer-1 units (as read through layer 1's output directions)
+    # layer 2: ANDs of LAYER2 distinct pairs of live layer-1 units, drawn at random (seeded), so the
+    # combo net and its control get pairs the same way
     n1 = len(kinds)
-    pairs = [(i, (i * 5 + 3) % 24) for i in range(8)]
-    w2 = torch.zeros(8, n1)
+    live = [i for i, k in enumerate(kinds) if k not in ("dead", "noise")]
+    all_pairs = [(a, b) for ai, a in enumerate(live) for b in live[ai + 1:]]
+    pairs = [all_pairs[int(i)] for i in torch.randperm(len(all_pairs), generator=g)[:LAYER2]]
+    w2 = torch.zeros(LAYER2, n1)
     for j, (a, b) in enumerate(pairs):
         w2[j, a] = w2[j, b] = GAIN
-    b2 = torch.full((8,), -0.6 * GAIN)  # one input on (~0.44 each after / GAIN): off; both: on
-    w_out2 = torch.eye(8)
+    b2 = torch.full((LAYER2,), -0.6 * GAIN)  # one input on (~0.44 each after / GAIN): off; both: on
+    w_out2 = torch.eye(LAYER2)
     return w1, b1, w_out, kinds, w2, b2, w_out2, truth_w
 
 

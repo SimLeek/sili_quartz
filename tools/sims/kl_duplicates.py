@@ -70,11 +70,11 @@ def run(arm: str, seed: int, steps: int, checkpoints: list[int], density: float 
     # climbs to fire nor drains to shut off), decay = drive / 40, fire resets to zero, p = 1. The
     # mean |h| is tracked as the code trains. A fixed dose (the doctest's drive 0.15 against
     # |h| ~ 0.04 here) forces ~95% of outputs to the constant 2: no gradient, and duplicates
-    # output the same constant, which tests the dose, not the prior. reactivity 0 by default: the
-    # setpoint error is a sum over every entry (6144 here) against a mean reconstruction loss; at
-    # 0.01 with setpoint 1 it drove every activation to 0 within 500 steps (recon = data variance):
-    # balanced energy sits near 0, below the setpoint, which reads as "too busy". --reactivity and
-    # --setpoint sweep it (user: the setpoint can be lowered).
+    # output the same constant, which tests the dose, not the prior. reactivity 0 by default here:
+    # with setpoint 1, 0.01 per entry summed (2.56 per token today; reactivity is per token since
+    # 2026-12-08) drove every activation to 0 within 500 steps (recon = data variance): balanced
+    # energy sits near 0, below the setpoint, which reads as "too busy". --reactivity and --setpoint
+    # sweep it (user: the setpoint can be lowered).
     cost = 0.5
     ed = EnergyDynamics(drive=1e-3, activation_cost=cost, precision=w_kl, density=density, p=1.0,
                         unit_precision=w_kl, fire_reset_to_zero=True, reactivity=reactivity, setpoint=setpoint,
@@ -153,7 +153,8 @@ def main() -> None:
     ap.add_argument("--w-kl", type=float, default=0.05)
     ap.add_argument("--noise", type=float, default=0.05)
     ap.add_argument("--arms", default=",".join(ARMS))
-    ap.add_argument("--reactivity", type=float, default=0.0, help="energy arm: setpoint error weight")
+    ap.add_argument("--reactivity", type=float, default=0.0,
+                    help="energy arm: setpoint error weight per token (energy.REACTIVITY_DEFAULT = 0.03; 0 = off here)")
     ap.add_argument("--setpoint", type=float, default=1.0, help="energy arm: setpoint")
     ap.add_argument("--batch", type=int, default=256, help="tokens per step (T)")
     ap.add_argument("--units", type=int, default=24, help="hidden units (N)")

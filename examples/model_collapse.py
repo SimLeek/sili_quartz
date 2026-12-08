@@ -335,6 +335,10 @@ def main() -> None:
                         train=True,
                         parts=BATCH // MICRO,
                         decay_div=arm.decay_div,
+                        # as measured (docs/results on model collapse): no KL, and the setpoint error
+                        # summed over a call's MICRO rows at 0.01 (reactivity is per token since 2026-12-08)
+                        precision=0.0,
+                        reactivity=0.01 * MICRO,
                     )
             data = (
                 real[gen]
