@@ -35,6 +35,11 @@ less the exploration noise) so the two modes differ only in the update path:
   b_i -= sum_t delta, delta = r dev (-cost sign(h) silu'(z)) per token (plain SGD, no state, one
   weight-gradient-sized matmul per layer, no backward through the network). Keeps "which inputs"
   (delta is weighted by each token's input), drops the cross-layer part.
+- cauchy: local, but each unit's step is the exact line-search (Gauss-Newton Cauchy) step on its
+  own setpoint quadratic, times kappa: eta_i = kappa |g_i|^2 / (r sum_t a_ti^2 (x_t . g_i)^2),
+  a_ti = d dev / d z = -cost sign(h) silu'(z). Scale-free: the step does not depend on cost, the
+  site scale or r's size (plain local weakens as cost^2), and kappa <= 1 cannot overshoot the
+  quadratic. --cost tests the scale claim (the model's cost is ~0.001, the sim's 0.5).
 Components of the setpoint's backprop: how often a unit fires (the per-unit sum: bias), which
 inputs it fires for (the outer product with the layer input: local adds it), and the cross-layer
 signal (deeper units' errors into earlier layers: split adds it).
@@ -61,12 +66,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from sili_quartz.energy.energy import EnergyDynamics  # noqa: E402
 
-UNITS, DIM, FEATS, COST, SETPOINT, DENSITY, W_KL = 64, 32, 16, 0.5, 1.0, 0.1, 0.05
+UNITS, DIM, FEATS, SETPOINT, DENSITY, W_KL = 64, 32, 16, 1.0, 0.1, 0.05
 
 
 def data(gen, n, dic, freq):
     on = (torch.rand(n, len(freq), generator=gen) < freq).float()
     return (on * (0.5 + torch.rand(n, len(freq), generator=gen))) @ dic
+
+
+def cauchy_step(x: torch.Tensor, dev: torch.Tensor, a: torch.Tensor, r: float, kappa: float) -> torch.Tensor:
+    """Per unit i, the step on its incoming weights that minimizes the Gauss-Newton model of its own
+    setpoint error L_i = r/2 sum_t dev_ti^2 along the gradient, times kappa.
+    x (tokens, in): the layer input; dev, a (tokens, units): the deviation and d dev / d z.
+    g_i = sum_t r dev_ti a_ti x_t; g.H.g = r sum_t a_ti^2 (x_t . g_i)^2; step_i = kappa g.g / g.H.g g_i.
+    r cancels, and scaling a (the cost, the site scale) scales the step by 1 / a: always the same
+    fraction of the way to each unit's setpoint. Returns (units, in), to subtract."""
+    g = (r * dev * a).T @ x
+    ghg = r * (a.pow(2) * (x @ g.T).pow(2)).sum(0)
+    return g * (kappa * g.pow(2).sum(1) / ghg.clamp_min(1e-30))[:, None]
 
 
 def corr_width(h: torch.Tensor) -> float:
@@ -80,6 +97,7 @@ def corr_width(h: torch.Tensor) -> float:
 
 def run(cfg: dict) -> dict:
     lr, rt, head, mode, seed, steps, batch = (cfg[k] for k in ("lr", "rt", "head", "mode", "seed", "steps", "batch"))
+    COST, kappa = cfg.get("cost", 0.5), cfg.get("kappa", 0.1)
     torch.set_num_threads(1)  # per worker: a forked pool does not keep the parent's setting
     r = rt / batch
     g = torch.Generator().manual_seed(seed)
@@ -130,13 +148,18 @@ def run(cfg: dict) -> dict:
             h_out, a, _ = ed(h_in)
             if r > 0 and e_before is not None:
                 dev = e_before + ed.drive - COST * h_in.abs() - SETPOINT
-                if mode in ("bias", "local"):
+                if mode in ("bias", "local", "cauchy"):
                     with torch.no_grad():  # d(r/2 dev^2)/dz per token, this layer's term only
                         sg = torch.sigmoid(z)
                         dsilu = sg * (1 + z * (1 - sg))
-                        delta = r * dev * (-COST) * torch.sign(h_in) * dsilu
+                        a_ = (-COST) * torch.sign(h_in) * dsilu  # d dev / d z
+                        delta = r * dev * a_
                         inp = x if i == 0 else outs[0].detach()
-                        d_off.append(delta.sum(0) if mode == "bias" else (delta, inp))
+                        if mode == "cauchy":
+                            gi = cauchy_step(torch.cat([inp, torch.ones(len(inp), 1)], 1), dev, a_, r, kappa)
+                            d_off.append((gi[:, :-1], gi[:, -1]))
+                        else:
+                            d_off.append(delta.sum(0) if mode == "bias" else (delta, inp))
                 else:
                     sp = sp + r / 2 * dev.pow(2).sum()
             outs.append(h_out)
@@ -150,7 +173,7 @@ def run(cfg: dict) -> dict:
             g_sp = [torch.zeros_like(p) if q is None else q for p, q in zip(params, g_sp)]
         else:
             g_sp = [torch.zeros_like(p) for p in params]
-        if step in tail and mode not in ("bias", "local"):
+        if step in tail and mode not in ("bias", "local", "cauchy"):
             for li, wi in ((0, 0), (1, 3)):
                 a_, b_ = g_sp[wi].abs(), g_rest[wi].abs()
                 rho[li].append(float((a_ / (a_ + b_ + 1e-30)).median()))
@@ -164,6 +187,11 @@ def run(cfg: dict) -> dict:
         if mode == "bias":
             for o, d in zip(offs, d_off):
                 o -= d
+        elif mode == "cauchy":
+            with torch.no_grad():
+                for (w, bb), (gw, gb) in zip(((w1, b1), (w2, b2)), d_off):
+                    w -= gw
+                    bb -= gb
         elif mode == "local":
             with torch.no_grad():
                 for (w, bb), (delta, inp) in zip(((w1, b1), (w2, b2)), d_off):
@@ -178,7 +206,7 @@ def run(cfg: dict) -> dict:
                 z_prev = (z1p, z2p)
     with torch.no_grad():
         z1, h1, z2, h2 = layers(test)
-        out = {k: cfg[k] for k in ("lr", "rt", "head", "mode", "seed")}
+        out = {k: cfg[k] for k in ("lr", "rt", "head", "mode", "seed")} | {"cost": COST, "kappa": kappa}
         fvu = float(((h1 @ d1 - test) ** 2).mean() / ((test - test.mean(0)) ** 2).mean())
         out["fvu"] = fvu if fvu == fvu else 9.99
         for li, (z, h) in enumerate(((z1, h1), (z2, h2))):
@@ -201,24 +229,30 @@ def main() -> None:
     ap.add_argument("--heads", default="0,0.05,1", help="task weight on layer 2 (0 = no task gradient)")
     ap.add_argument("--modes", default="adam,split")
     ap.add_argument("--procs", type=int, default=1)
+    ap.add_argument("--costs", default="0.5", help="energy activation costs (the model's is ~0.001)")
+    ap.add_argument("--kappas", default="0.1", help="cauchy mode: fraction of the line-search step")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     torch.set_num_threads(1)
     cfgs = []
-    for lr, rt, head, mode, seed in itertools.product([float(v) for v in a.lrs.split(",")], [float(v) for v in a.rts.split(",")],
-                                                      [float(v) for v in a.heads.split(",")], a.modes.split(","), range(a.seeds)):
+    for lr, rt, head, mode, seed, cost, kappa in itertools.product(
+            [float(v) for v in a.lrs.split(",")], [float(v) for v in a.rts.split(",")], [float(v) for v in a.heads.split(",")],
+            a.modes.split(","), range(a.seeds), [float(v) for v in a.costs.split(",")], [float(v) for v in a.kappas.split(",")]):
         if rt == 0 and mode != a.modes.split(",")[0]:
             continue  # without a setpoint error the modes are the same run
-        cfgs.append({"lr": lr, "rt": rt, "head": head, "mode": mode, "seed": seed, "steps": a.steps, "batch": a.batch})
+        if mode != "cauchy" and kappa != float(a.kappas.split(",")[0]):
+            continue  # kappa only matters in cauchy mode
+        cfgs.append({"lr": lr, "rt": rt, "head": head, "mode": mode, "seed": seed, "steps": a.steps, "batch": a.batch,
+                     "cost": cost, "kappa": kappa})
     with Pool(a.procs) as pool:
         rows = pool.map(run, cfgs, chunksize=1)
     keys = ("fvu", "rare1", "rare2", "never1", "never2", "width1", "width2", "rho1", "rho2", "dz1", "dz2")
     groups: dict = {}
     for row in rows:
-        groups.setdefault((row["lr"], row["rt"], row["head"], row["mode"]), []).append(row)
+        groups.setdefault((row["lr"], row["rt"], row["head"], row["mode"], row["cost"], row["kappa"]), []).append(row)
     summary = []
-    for (lr, rt, head, mode), rs in sorted(groups.items()):
-        s = {"lr": lr, "rt": rt, "head": head, "mode": mode, "n": len(rs)}
+    for (lr, rt, head, mode, cost, kappa), rs in sorted(groups.items()):
+        s = {"lr": lr, "rt": rt, "head": head, "mode": mode, "cost": cost, "kappa": kappa, "n": len(rs)}
         s.update({k: (round(st.mean(x[k] for x in rs), 4), round(st.pstdev(x[k] for x in rs), 4)) for k in keys})
         summary.append(s)
         print(json.dumps(s), flush=True)

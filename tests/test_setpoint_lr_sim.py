@@ -53,3 +53,26 @@ def test_local_mode_trains_weights_without_a_second_backward():
     m = _sim()
     loc, b = m.run(_cfg(mode="local")), m.run(_cfg(mode="bias"))
     assert loc["rho2"] == 0.0 and loc["width2"] != b["width2"]
+
+
+def test_cauchy_step_is_the_line_minimum_and_scale_free():
+    """For a linear deviation dev = d0 + a (x . w) the kappa = 1 step lands on the minimum of the
+    setpoint error along the gradient; r cancels; scaling a by c scales the step by 1/c."""
+    import torch
+
+    m = _sim()
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(50, 6, generator=g)
+    a = torch.randn(50, 3, generator=g)
+    w = torch.randn(3, 6, generator=g)
+    d0 = torch.randn(50, 3, generator=g)
+
+    def loss(w_):
+        return (0.5 * (d0 + a * (x @ w_.T)).pow(2)).sum()
+
+    dev = d0 + a * (x @ w.T)
+    step = m.cauchy_step(x, dev, a, 1e-3, 1.0)
+    for t in (0.9, 1.1):  # along the same direction, the full step is the lowest point
+        assert loss(w - step) < loss(w - t * step)
+    assert torch.allclose(m.cauchy_step(x, dev, a, 1.0, 1.0), step, rtol=1e-4)
+    assert torch.allclose(m.cauchy_step(x, dev, 10 * a, 1e-3, 1.0), 10 * step / 100, rtol=1e-4)  # dev fixed: g x10, ghg x100
