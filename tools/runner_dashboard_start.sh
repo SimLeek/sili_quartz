@@ -132,6 +132,15 @@ exec env MOZ_CRASHREPORTER_DISABLE=1 /usr/lib/firefox/firefox --profile $P --no-
 EOF
 loop firefox bash $D/firefox.sh
 
+# the queue runner: if it is not running (e.g. after a reboot), start it paused, with the reason in
+# the pause file (the dashboard shows it), so nothing resumes unattended
+Q=~/runs/queue.json
+if [ -f $Q ] && ! ps -eo args | grep -q "^[^ ]*python[^ ]* tools/run_queue.py --queue $Q run"; then
+  MSG="$(TZ=America/Phoenix date '+%b %d %H:%M') AZ: the runner was not running at login (machine up since $(TZ=America/Phoenix date -d "$(uptime -s)" '+%b %d %H:%M') AZ), so it was started paused. Check the queue, then: rm ~/runs/queue.pause"
+  if [ -f ~/runs/queue.pause ]; then echo "$MSG" >> ~/runs/queue.pause; else echo "$MSG" > ~/runs/queue.pause; fi
+  (cd ~/sili_quartz_diag && setsid nohup ~/venv_quartz/bin/python tools/run_queue.py --queue $Q run >> ~/runs/queue_runner.log 2>&1 < /dev/null &)
+fi
+
 # at login from now on
 AS=~/.config/lxsession/LXDE/autostart
 if [ -f $AS ] && ! grep -q runner_dashboard_start $AS; then

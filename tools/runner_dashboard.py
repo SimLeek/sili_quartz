@@ -159,6 +159,42 @@ def job_metrics(job: dict) -> dict:
     return out
 
 
+ERROR_RE = re.compile(r"(Error|Exception|SESSION_SHORT|abort|Killed|No such file|not found)")
+EXIT_RE = re.compile(r"RESULT: |exited rc=")  # gpu_guard's summary: only when no error line says more
+
+
+def failure_reason(job: dict) -> str | None:
+    """The last error-looking line of a failed job: its queue log, else its run's trainer / actor output."""
+    files = [Path(job["log"])] if job.get("log") else []
+    d = run_dir(job)
+    if d:
+        files += [d / "trainer.out", d / "actor.log", d / "mc_watch.log"]
+    for pattern in (ERROR_RE, EXIT_RE):
+        for f in files:
+            hits = [ln.strip() for ln in tail_lines(f, 60_000) if pattern.search(ln)]
+            if hits:
+                return f"{f.name}: {hits[-1][:220]}"
+    return None
+
+
+def pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def boot_time() -> float | None:
+    try:
+        for ln in Path("/proc/stat").read_text().splitlines():
+            if ln.startswith("btime "):
+                return float(ln.split()[1])
+    except OSError:
+        pass
+    return None
+
+
 def runner_alive() -> bool:
     for p in Path("/proc").iterdir():
         if not p.name.isdigit():
@@ -203,6 +239,7 @@ def queue_state(qpath: Path) -> dict:
     for j in sorted((j for j in jobs if j["status"] == "running"), key=lambda j: j["order"]):
         st = parse_t(j.get("started"))
         running.append({"id": j["id"], "note": j.get("note", ""), "gpus": j.get("gpus", []),
+                        "gone": not pid_alive(j.get("pid")),
                         "started": az(st), "elapsed_s": round(now - st) if st else None,
                         "planned_s": session_seconds(j), **job_metrics(j)})
     pending = sorted((j for j in jobs if j["status"] == "pending"), key=lambda j: j["order"])
@@ -214,12 +251,17 @@ def queue_state(qpath: Path) -> dict:
     for j in ended[:10]:
         st, en = parse_t(j.get("started")), parse_t(j.get("ended"))
         recent.append({"id": j["id"], "note": j.get("note", ""), "status": j["status"], "rc": j.get("rc"),
-                       "ended": az(en), "dur_s": round(en - st) if st and en else None})
+                       "ended": az(en), "dur_s": round(en - st) if st and en else None,
+                       "reason": failure_reason(j) if j["status"] == "failed" else None})
     pause = qpath.with_name("queue.pause")
-    log = [ln for ln in tail_lines(qpath.with_name("queue_runner.log"), 4000)][-6:]
-    return {"counts": counts, "running": running, "next": nxt, "pending_total": len(pending),
+    alive = runner_alive()
+    log = tail_lines(qpath.with_name("queue_runner.log"), 8000)[-(16 if not alive else 6):]
+    stop = qpath.with_suffix(".stop")
+    bt = boot_time()
+    return {"stop_file": stop.exists(), "booted": datetime.fromtimestamp(bt, AZ).strftime("%b %d %H:%M") if bt else None,
+            "counts": counts, "running": running, "next": nxt, "pending_total": len(pending),
             "recent": recent, "paused": pause.read_text().strip() or "paused" if pause.exists() else None,
-            "runner_alive": runner_alive(), "log": log}
+            "runner_alive": alive, "log": log}
 
 
 def game_state() -> dict:
@@ -318,7 +360,7 @@ li .jid{font:13px var(--mono)}li .sub{grid-column:1/-1;color:var(--dim);font-siz
  <div class="col"><section id="running"><h2>Running now</h2></section>
   <section><h2>What the agent sees</h2><div class="frame"><img id="frame" alt="robonet monitor frame"></div><div class="keys" id="game"></div></section></div>
  <div class="col"><section><h2>Up next</h2><ul id="next"></ul></section><section><h2>Finished</h2><ul id="recent"></ul></section>
-  <section><h2>Runner log (UTC)</h2><div class="log" id="log"></div></section></div>
+  <section><h2 id="loghead">Runner log (UTC)</h2><div class="log" id="log"></div></section></div>
 </div>
 <script>
 const $=id=>document.getElementById(id), esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -368,14 +410,16 @@ async function tick(){
  $("runner").textContent=!q.runner_alive?"runner down":q.paused?"paused":busy?`running ${busy}`:"idle";
  $("counts").textContent=Object.entries(q.counts||{}).map(([k,v])=>`${v} ${k}`).join(" · ");
  const stuck=(q.next||[]).filter(n=>n.blocked);
- $("banner").innerHTML=(q.paused?`<div class="banner">Queue paused: ${esc(q.paused)}</div>`:"")+(!q.runner_alive?`<div class="banner">The queue runner is not running.</div>`:"")+
+ const why=!q.runner_alive?(q.stop_file?"it was stopped with the stop file (~/runs/queue.stop); remove the file and start the runner to continue":"no stop file, so it exited or crashed: the end of its log is below (machine up since "+esc(q.booted)+" AZ)"):"";
+ $("banner").innerHTML=(q.paused?`<div class="banner">Queue paused: ${esc(q.paused)}<br>To resume: rm ~/runs/queue.pause</div>`:"")+(!q.runner_alive?`<div class="banner">The queue runner is not running: ${why}.</div>`:"")+
+  (q.running||[]).filter(j=>j.gone).map(j=>`<div class="banner">${esc(j.id)} is marked running but its process is gone.</div>`).join("")+
   (!busy&&stuck.length?`<div class="banner">Nothing is running: ${stuck.length} queued job(s) wait on a failed or held job (${esc(stuck[0].blocked)}).</div>`:"");
  $("gpus").innerHTML=(d.gpus||[]).map(gpuCard).join("");
  $("running").innerHTML=`<h2>Running now</h2>`+(busy?q.running.map(jobCard).join(""):`<div class="idle">Nothing running</div>`);
  $("next").innerHTML=(q.next||[]).map(n=>`<li><span class="jid">${esc(n.id)}</span><span class="note ${n.blocked?"blocked":""}">${n.blocked?"blocked: "+esc(n.blocked):esc(n.gpus.join("+"))+(n.planned_s?" · "+dur(n.planned_s):"")}</span><span class="sub">${esc(n.note)}</span></li>`).join("")+
   (q.pending_total>(q.next||[]).length?`<li><span class="note">+ ${q.pending_total-q.next.length} more</span></li>`:"");
- $("recent").innerHTML=(q.recent||[]).map(r=>`<li><span class="jid">${esc(r.id)}</span><span class="pill ${r.status==="done"?"p-ok":"p-bad"}">${r.status==="done"?"done":"failed rc "+esc(r.rc)}</span><span class="sub">${esc(r.ended)} AZ · ${dur(r.dur_s)} · ${esc(r.note)}</span></li>`).join("");
- $("log").textContent=(q.log||[]).join("\n");
+ $("recent").innerHTML=(q.recent||[]).map(r=>`<li><span class="jid">${esc(r.id)}</span><span class="pill ${r.status==="done"?"p-ok":"p-bad"}">${r.status==="done"?"done":"failed rc "+esc(r.rc)}</span><span class="sub">${esc(r.ended)} AZ · ${dur(r.dur_s)} · ${esc(r.note)}</span>${r.reason?`<span class="sub blocked" style="white-space:normal">${esc(r.reason)}</span>`:""}</li>`).join("");
+ $("log").textContent=(q.log||[]).join("\n");$("loghead").textContent=q.runner_alive?"Runner log (UTC)":"Runner log (UTC) — why it stopped";
  const g=d.game;
  if(g.available){$("frame").src="/frame.png?t="+Date.now();
   $("game").innerHTML=`input: <b>${esc(g.input_source)}</b> · AI ${g.ai_alive?"<span style='color:var(--ok)'>connected</span>":"not connected"} · ${f(g.frames_per_s,1)} frames/s · ${f(g.actions_per_s,1)} actions/s · frame ${dur(g.frame_age_s)} old${g.recent_keys.length?"<br>keys: "+g.recent_keys.map(esc).join(" "):""}`}
