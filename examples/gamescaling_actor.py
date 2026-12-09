@@ -196,6 +196,13 @@ def main():
                          "a sweep every ~220 decisions, ~10 packets behind)")
     ap.add_argument("--lora-max-share", type=float, default=0.05,
                     help="--lora-pace: merge time at most this share of a decision (the decision-rate guarantee)")
+    ap.add_argument("--lora-stream", action="store_true",
+                    help="--lora-sync: merge continuously in a background thread on its own CUDA stream (1 M-weight "
+                         "row blocks), overlapping the decisions instead of taking time before each one; paced to "
+                         "one sweep per learner step, busy at most --lora-stream-duty of the time")
+    ap.add_argument("--lora-stream-duty", type=float, default=0.2,
+                    help="--lora-stream: the merge thread's busy share of wall time at most (the pacing usually "
+                         "needs far less: a ~0.3 s sweep per ~9 s learner step is ~3%%)")
     ap.add_argument("--weight-return", action="store_true",
                     help="--lora-sync: send each merged row block (fp16, with the adapter it includes) back to the "
                          "trainer (its --weight-return), so it trains on the weights played here")
@@ -301,7 +308,10 @@ def main():
                 return floor
             paced = lora_applier.paced_budget(compute_est, lora_applier.packet_s, floor)
             return max(floor, min(paced, a.lora_max_share * compute_est))
+        if a.lora_stream:
+            lora_applier.start_stream(max_duty=a.lora_stream_duty)
     lora_ms = 0.0
+    lora_busy0, lora_t0 = 0.0, time.perf_counter()
     if a.replay_dir:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -318,7 +328,9 @@ def main():
             if pipelined:
                 # capture the frame late enough that the decision lands when the current chunk ends
                 wait = executor.chunk_end - compute_est - time.perf_counter()
-                if lora_applier is not None:
+                if lora_applier is not None and a.lora_stream:
+                    lora_applier.run_deferred()  # the tied head's refresh, between decisions
+                elif lora_applier is not None:
                     # merge adapter row blocks in the wait (at least one block, so it never stalls)
                     t_m = time.perf_counter()
                     lora_applier.step(budget_s=max(lora_budget(), wait - 0.002))
@@ -326,6 +338,8 @@ def main():
                     wait -= lora_ms / 1000
                 if wait > 0:
                     time.sleep(wait)
+            elif lora_applier is not None and a.lora_stream:
+                lora_applier.run_deferred()
             elif lora_applier is not None:
                 t_m = time.perf_counter()
                 lora_applier.step(budget_s=lora_budget())
@@ -389,6 +403,10 @@ def main():
                 row["lora_sweeps"] = lora_applier.sweeps
                 if a.weight_return:
                     row["lora_returned"] = lora_applier.returned
+                if a.lora_stream:  # the merge thread's busy share since the last row
+                    now_ = time.perf_counter()
+                    row["lora_duty"] = round((lora_applier.busy_s - lora_busy0) / max(1e-6, now_ - lora_t0), 4)
+                    lora_busy0, lora_t0 = lora_applier.busy_s, now_
             if energy is not None:
                 row["dose"] = dose if a.intero_dose is None else a.intero_dose
             if a.intero:
