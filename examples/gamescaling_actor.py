@@ -41,6 +41,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sili_quartz.streaming.query_slots import QUERY_POOL
 from sili_quartz.streaming.stream_state import snapshot as stream_snapshot
 from sili_quartz.streaming.gamescaling import (
     MINECRAFT_KEYS, MINECRAFT_RULES, GameScalingPolicy, PipelinedExecutor, RobonetExecutor, StreamingPolicy,
@@ -79,7 +80,7 @@ def save_stream(snap: dict, path: Path, old: Path) -> None:
 def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, temperature: float,
                 fast: bool = True, init: Path | None = None, think_tokens: int = 0,
                 kv_turns: int | None = None, intero: bool = False, max_len: str = "8192",
-                reserve_gib: float = 1.5):
+                reserve_gib: float = 1.5, query_pool: int = 0):
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     processor = AutoProcessor.from_pretrained(model_dir)
@@ -100,8 +101,10 @@ def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, t
             n = int(max_len)
         print(f"max_len: {n} ({max_len})", flush=True)
         return StreamingPolicy(model, processor, system, history_len=history, temperature=temperature,
-                               think_tokens=think_tokens, kv_turns=kv_turns, intero=intero, max_len=n)
-    assert not think_tokens and not kv_turns and not intero, "--think-tokens / --intero need the streaming policy"
+                               think_tokens=think_tokens, kv_turns=kv_turns, intero=intero, max_len=n,
+                               query_pool=query_pool)
+    assert not think_tokens and not kv_turns and not intero and not query_pool, \
+        "--think-tokens / --intero / --query-pool need the streaming policy"
     return GameScalingPolicy(model, processor, system, history_len=history, temperature=temperature)
 
 
@@ -156,6 +159,11 @@ def main():
                          "--reserve-gib; the attention window fills it unless --kv-turns is given")
     ap.add_argument("--reserve-gib", type=float, default=1.5,
                     help="--max-len auto: GPU memory left free (the game's growth, CUDA graphs, prefill)")
+    ap.add_argument("--query-pool", type=int, default=QUERY_POOL,
+                    help="action-aware prediction: after each action, one query slot per k x k cell of the "
+                         "previous frame's merged patches (its pooled embeddings), at the start of the next "
+                         "turn, where the trainer's predictor reads its column (sili_quartz/streaming/"
+                         "query_slots.py). 0 = off (the predictor reads frame t's own patches, before the action)")
     ap.add_argument("--kv-turns", type=int, default=None,
                     help="the 6 full-attention layers keep the system prompt plus about this many recent turns "
                          "of KV (default --history, 5); longer = more carried context, more attention cost per "
@@ -213,7 +221,7 @@ def main():
         policy = load_policy(a.model, a.device, getattr(torch, a.dtype), a.history, a.temperature,
                              fast=not a.slow, init=a.init,
                              think_tokens=a.think_tokens, kv_turns=a.kv_turns, intero=a.intero,
-                             max_len=a.max_len, reserve_gib=a.reserve_gib)
+                             max_len=a.max_len, reserve_gib=a.reserve_gib, query_pool=a.query_pool)
     if a.grammar and not a.random_from:
         from sili_quartz.streaming.gamescaling import ActionGrammar
 
@@ -312,7 +320,8 @@ def main():
                    "text": action.text, "raw": completion, "dropped": action.dropped,
                    "seconds": round(policy.last_seconds, 3), "prompt_tokens": policy.last_prompt_tokens,
                    "prefill_s": round(policy.last_prefill_s, 3), "decode_s": round(policy.last_decode_s, 3),
-                   "reused": policy.last_reused, "frame_age": round(frame_age, 3)}
+                   "reused": policy.last_reused, "frame_age": round(frame_age, 3),
+                   "query_pool": getattr(policy, "query_pool", 0)}
             if getattr(policy, "sampled_tokens", None):
                 row["sampled"] = list(policy.sampled_tokens)
                 row["sampled_logp"] = [round(v, 5) for v in policy.sampled_logp]

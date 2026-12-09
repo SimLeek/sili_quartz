@@ -215,35 +215,74 @@ class PerTokenTether(nn.Module):
     def _z(x: Tensor, ref: Tensor) -> Tensor:
         return (x - ref.mean(0)) / (ref.std(0) + 1e-5)
 
-    def forward(self, hs, runs: list[tuple[int, int]]) -> dict | None:
+    def forward(self, hs, runs: list[tuple[int, int]], slots: list[tuple[int, int]] | None = None,
+                grids: list | None = None, pool: int = 1) -> dict | None:
         """OFFLINE: trains on a stored, replayed window, where frame t+1 is already in the
         sequence. An online version (live, without replay) must keep each frame's column
         prediction until the next frame arrives, then compare and backprop; it gets its own name.
 
         hs: hidden states as the model returns them (hs[i] = layer i's input, (1, L, d)).
-        runs: (start, end) token positions of each turn's image tokens, in turn order."""
-        # consecutive frames (t, t+1) with the same number of image tokens (same resolution)
-        pairs = [(runs[i], runs[i + 1]) for i in range(len(runs) - 1)
-                 if runs[i][1] - runs[i][0] == runs[i + 1][1] - runs[i + 1][0]]
-        if not pairs:
-            return None
-        # every frame-t image token position, all pairs concatenated: (pairs * tokens per frame,)
-        cur_idx = torch.cat([torch.arange(a, b) for (a, b), _ in pairs]).to(hs[0].device)
-        # the same patch's position in frame t+1, aligned element by element with cur_idx
-        nxt_idx = torch.cat([torch.arange(a, b) for _, (a, b) in pairs]).to(hs[0].device)
+        runs: (start, end) token positions of each turn's image tokens, in turn order.
+        slots (action-aware, streaming/query_slots.py): (start, end) of each query-slot block; the
+        block after action t (before frame t+1) is read instead of frame t's patches, against
+        frame t+1's input pooled over the same pool x pool cells (grids: each image's image_grid_thw row).
+        Frame t's patches come before action t, so without slots the column cannot see the action."""
+        if slots:
+            from sili_quartz.streaming.query_slots import merged_grid, pool_cells
+
+            # each slot block between image runs i and i + 1 predicts run i + 1
+            pairs = []
+            for a, b in slots:
+                i = max((j for j, (_, e) in enumerate(runs) if e <= a), default=None)
+                if i is None or i + 1 >= len(runs) or not runs[i + 1][0] >= b:
+                    continue
+                if runs[i][1] - runs[i][0] != runs[i + 1][1] - runs[i + 1][0]:
+                    continue
+                pairs.append(((a, b), runs[i], runs[i + 1], merged_grid(grids[i]), merged_grid(grids[i + 1])))
+            pairs = [p for p in pairs if p[3] == p[4]]
+            if not pairs:
+                return None
+            dev = hs[0].device
+            x_idx = torch.cat([torch.arange(a, b) for (a, b), *_ in pairs]).to(dev)
+
+            def pooled(h, which):  # frame t (1) or t + 1 (2) of every pair, pooled to the slot cells
+                return torch.cat([pool_cells(h[0, p[which][0]:p[which][1]], *p[3], pool) for p in pairs])
+
+            def xyc(lo):
+                if self.units is not None:
+                    x = torch.stack([self.units[lo + j][0, x_idx] for j in range(self.chunk)]).mean(0).float()
+                else:
+                    x = torch.stack([hs[lo + j + 1][0, x_idx] for j in range(self.chunk)]).mean(0).float()
+                return x, pooled(hs[lo], 2).detach().float(), pooled(hs[lo], 1).detach().float()
+
+            n_tok = int(x_idx.numel())
+        else:
+            # consecutive frames (t, t+1) with the same number of image tokens (same resolution)
+            pairs = [(runs[i], runs[i + 1]) for i in range(len(runs) - 1)
+                     if runs[i][1] - runs[i][0] == runs[i + 1][1] - runs[i + 1][0]]
+            if not pairs:
+                return None
+            # every frame-t image token position, all pairs concatenated: (pairs * tokens per frame,)
+            cur_idx = torch.cat([torch.arange(a, b) for (a, b), _ in pairs]).to(hs[0].device)
+            # the same patch's position in frame t+1, aligned element by element with cur_idx
+            nxt_idx = torch.cat([torch.arange(a, b) for _, (a, b) in pairs]).to(hs[0].device)
+
+            def xyc(lo):
+                # the column: each frame-t patch's token vector averaged over the chunk's layer outputs
+                # (hs[lo+1] .. hs[lo+chunk]), (patches, d); MLP hidden units instead with units="mlp"
+                if self.units is not None:
+                    x = torch.stack([self.units[lo + j][0, cur_idx] for j in range(self.chunk)]).mean(0).float()
+                else:
+                    x = torch.stack([hs[lo + j + 1][0, cur_idx] for j in range(self.chunk)]).mean(0).float()
+                # the target: the chunk's input (hs[lo]) at the same patch on frame t+1, detached;
+                # copy, the baseline: the chunk's input at the patch on frame t
+                return x, hs[lo][0, nxt_idx].detach().float(), hs[lo][0, cur_idx].detach().float()
+
+            n_tok = int(cur_idx.numel())
         losses, mses, copies, top_mses, top_copies, raw_copy = [], [], [], [], [], []
         for c in range(self.n_chunks):
             lo = c * self.chunk
-            # the column: each frame-t patch's token vector averaged over the chunk's layer outputs
-            # (hs[lo+1] .. hs[lo+chunk]), (patches, d); MLP hidden units instead with units="mlp"
-            if self.units is not None:
-                x = torch.stack([self.units[lo + k][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
-            else:
-                x = torch.stack([hs[lo + k + 1][0, cur_idx] for k in range(self.chunk)]).mean(0).float()
-            # the target: the chunk's input (hs[lo]) at the same patch on frame t+1, detached
-            y = hs[lo][0, nxt_idx].detach().float()
-            # copy, the baseline: the chunk's input at the patch on frame t
-            cur = hs[lo][0, cur_idx].detach().float()
+            x, y, cur = xyc(lo)
             if self.reduce is not None:
                 x = x.reshape(x.shape[0], -1, self.col_size).mean(-1)  # each width column's average
                 y, cur = y @ self.reduce, cur @ self.reduce
@@ -279,7 +318,7 @@ class PerTokenTether(nn.Module):
         total = torch.stack(losses).mean()
         return {"tether_loss": total, "tether_mse": float(np.mean(mses)), "tether_copy_mse": float(np.mean(copies)),
                 "tether_chunk_mse": mses, "tether_chunk_copy_mse": copies,
-                "tether_top_mse": top_mses, "tether_top_copy_mse": top_copies, "tether_tokens": int(cur_idx.numel()),
+                "tether_top_mse": top_mses, "tether_top_copy_mse": top_copies, "tether_tokens": n_tok,
                 **({"tether_raw_copy_mse": raw_copy} if raw_copy else {})}
 
 

@@ -178,6 +178,12 @@ def main() -> None:
                     help="pr+act: also hold the action entropy between 0.8x and 1/0.8x its early value "
                          "(second dual, two-sided; a direct loss on output randomness, superseded); "
                          "+in: the input-share band")
+    ap.add_argument("--query-pool", type=int, default=None,
+                    help="action-aware prediction (sili_quartz/streaming/query_slots.py): the window holds, after "
+                         "each action, one query slot per k x k cell of the previous frame, and the predictor reads "
+                         "its column there (it sees the action) against the next frame pooled the same way. "
+                         "Default: the actor's (its rows log query_pool), so the trainer's window matches the "
+                         "stream the actor played in; give it to train slots on a replay made without them")
     ap.add_argument("--stream-state", action="store_true",
                     help="start each window from the actor's saved carried state (needs the actor's "
                          "--stream-snapshot-every): the window is the exact token stream the actor fed after the "
@@ -341,6 +347,8 @@ def main() -> None:
     episodic = EpisodicNovelty() if "episodic" in drives_set else None
     rnd = RNDNovelty(d=model.config.text_config.hidden_size, seed=a.seed).to(a.device) if "rnd" in drives_set else None
     image_token = model.config.image_token_id
+    query = None  # QuerySlots, set once the actor's rows say which cell size it used
+    grid_of: dict = {}  # frame size -> image_grid_thw row
     critic_in = model.config.text_config.hidden_size + (8 if a.critic_reads == "energy" else 0)
     critic = (torch.nn.Linear(critic_in, a.critic_groups if a.critic_kind == "vector" else 1)
               .to(a.device) if a.critic else None)
@@ -381,18 +389,32 @@ def main() -> None:
 
     def window_inputs(rows: list[dict]):
         msgs = [{"role": "system", "content": [{"type": "text", "text": system}]}]
+        prev = None
         for r in rows:
             img = Image.open(replay / f"{r['n']:06d}.jpg").convert("RGB")
             # an interoception run logs the energy reading it showed after this frame: render it the same way
             extra = [{"type": "text", "text": r["intero_text"]}] if r.get("intero_text") else []
-            msgs.append({"role": "user", "content": [{"type": "text", "text": USER_TEXT}, {"type": "image", "image": img}]
-                         + extra})
+            # action-aware prediction: the previous frame's query slots open this turn, as in the actor's stream
+            slots = ""
+            if query is not None and prev is not None:
+                if prev.size not in grid_of:
+                    grid_of[prev.size] = proc.image_processor(images=[prev], return_tensors="pt")["image_grid_thw"][0].tolist()
+                slots = query.text(grid_of[prev.size])
+            msgs.append({"role": "user", "content": [{"type": "text", "text": slots + USER_TEXT},
+                                                     {"type": "image", "image": img}] + extra})
+            prev = img
             msgs.append({"role": "assistant", "content": [{"type": "text", "text": assistant_content(r)}]})
         return proc.apply_chat_template(msgs, tokenize=True, return_dict=True, return_tensors="pt").to(a.device)
 
     # wait for the actor's first windows
     while len(read_rows(run / "actor.jsonl", replay)) < a.window + 1:
         time.sleep(2)
+    q_pool = a.query_pool if a.query_pool is not None else int(read_rows(run / "actor.jsonl", replay)[-1].get("query_pool", 0))
+    if q_pool:
+        assert not a.stream_state, "--stream-state with query slots: the window's first slots come from a frame before it"
+        from sili_quartz.streaming.query_slots import QuerySlots
+
+        query = QuerySlots(model, tok, q_pool)
     # the actor measures the energy site means; use the same ones so a dose means the same
     means_path = run / "energy_means.json"
     for _ in range(60):
@@ -536,7 +558,12 @@ def main() -> None:
             res = pi(feats)
             tres = None
             if isinstance(tether, PerTokenTether):
-                tres = tether(hs, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]))
+                if query is not None:
+                    tres = tether(hs, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]),
+                                  slots=query.slot_runs(ids.tolist()), grids=inp["image_grid_thw"].tolist(),
+                                  pool=query.k)
+                else:
+                    tres = tether(hs, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]))
         # log pi of each turn's sampled action tokens, over the restricted vocabulary
         logits = out.logits[0]
         del out
@@ -818,6 +845,7 @@ def main() -> None:
                 row["tether_chunk_copy_mse"] = tres["tether_chunk_copy_mse"]
             if "tether_top_mse" in tres:
                 row["tether_top_mse"], row["tether_top_copy_mse"] = tres["tether_top_mse"], tres["tether_top_copy_mse"]
+            row["query_pool"] = query.k if query is not None else 0
             if "tether_raw_copy_mse" in tres:
                 row["tether_raw_copy_mse"] = tres["tether_raw_copy_mse"]
         if drives is not None:

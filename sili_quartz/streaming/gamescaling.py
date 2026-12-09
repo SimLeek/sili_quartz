@@ -602,7 +602,7 @@ class StreamingPolicy(GameScalingPolicy):
     def __init__(self, model, processor, system_prompt: str, kv_window: int | None = None,
                  history_len: int = 5, temperature: float = 1.0, generator=None, max_len: int = 8192,
                  max_new_tokens: int | None = None, keep_transcript: bool = False, think_tokens: int = 0,
-                 kv_turns: int | None = None, intero: bool = False):
+                 kv_turns: int | None = None, intero: bool = False, query_pool: int = 0):
         self.intero = intero  # put the energy reading (intero_text) after each frame; set before rendering
         self.intero_text = intero_text([1.0] * 8)
         super().__init__(model, processor, system_prompt, history_len=history_len, temperature=temperature,
@@ -620,9 +620,20 @@ class StreamingPolicy(GameScalingPolicy):
         self.kv_turns = kv_turns  # attention window in turns (default history_len), if kv_window is not given
         self.per_turn: int | None = None  # tokens one turn adds (measured on the first)
         self.keep_transcript = keep_transcript  # for checks: every text fed, and the frames
+        # action-aware prediction (streaming/query_slots.py): after each action, one slot per
+        # query_pool x query_pool cell of the previous frame, at the start of the next user turn
+        self.query_pool = query_pool
+        self.query = None
+        if query_pool:
+            from sili_quartz.streaming.query_slots import QuerySlots
+
+            self.query = QuerySlots(model, self.tok, query_pool)
+        self.last_grid = None
         self.reset()
 
     def reset(self) -> None:
+        if getattr(self, "query", None) is not None:
+            self.query.reset()
         self.turns = []
         self.cache = None
         self.kv_len = 0
@@ -664,6 +675,8 @@ class StreamingPolicy(GameScalingPolicy):
         dev = self.model.device
         first = self.cache is None
         text = self.first_text if first else self.owed + self.turn_text
+        if self.query is not None and not first:  # the previous frame's slots, after the action
+            text = self.owed + self.turn_text.replace(USER_TEXT, self.query.text(self.last_grid) + USER_TEXT, 1)
         if self.intero:
             text = text.replace(INTERO_MARK, self.intero_text)
         with torch.no_grad():
@@ -678,6 +691,7 @@ class StreamingPolicy(GameScalingPolicy):
                 image_grid_thw=inputs["image_grid_thw"], mm_token_type_ids=inputs["mm_token_type_ids"],
                 position_ids=positions, past_key_values=self.cache, use_cache=True)
             self.cache = out.past_key_values
+            self.last_grid = inputs["image_grid_thw"][0].tolist()
             self.kv_len += n
             self.next_pos = int(positions.max()) + 1
             self.last_positions = positions
