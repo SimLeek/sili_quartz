@@ -7,7 +7,8 @@ Question (user, 2026-12-07, PR #8): is auto_max_len's copies=3 right, or too con
 what does a bigger window cost per decision (W2, at 39,936 tokens, made 1.2-1.4 decisions/s against
 B1c's 2.3-2.4 at 8192)?
 
-One point = one process: load the model as the actor does (fp16, grammar), build StreamingPolicy
+One point = one process: load the model as the actor does (fp16 where it is fast, fp32 on the P40;
+sili_quartz/hardware.py; points measured before 2026-12-09 ran fp16 on the P40 too, grammar), build StreamingPolicy
 with this max_len, and play replay frames from a run until the attention window has been full and
 trimmed for --after-full turns. Reports:
 - per_token: KV bytes per token of the full-attention layers (what auto_max_len divides by);
@@ -75,6 +76,9 @@ def main() -> None:
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--fit", type=Path, default=None, help="fit the points in this jsonl instead of measuring")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--query-pool", type=int, default=0, help="query slots per action (0 = off; AQ runs used 2)")
+    ap.add_argument("--profile", action="store_true",
+                    help="also split each decision: vision tower, the rest of the prefill, decode (CUDA events)")
     a = ap.parse_args()
     if a.fit:
         for r in fit([json.loads(x) for x in a.fit.read_text().splitlines() if x.strip()]):
@@ -91,13 +95,34 @@ def main() -> None:
 
     dev = torch.device(a.device)
     proc = AutoProcessor.from_pretrained(a.model)
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(a.model, dtype=torch.float16).to(dev).eval()
+    from sili_quartz.hardware import fastest_dtype
+
+    dtype = fastest_dtype(dev)  # fp16 on the 2060, fp32 on the P40 (never fp16 there)
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(a.model, dtype=dtype).to(dev).eval()
     torch.cuda.synchronize(dev)
     base_reserved = torch.cuda.memory_reserved(dev)
     torch.cuda.reset_peak_memory_stats(dev)
     system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
-    pol = StreamingPolicy(model, proc, system, max_len=a.max_len)
+    pol = StreamingPolicy(model, proc, system, max_len=a.max_len, query_pool=a.query_pool)
     pol.grammar = ActionGrammar(pol.tok, pol.vocab, pol.max_new_tokens)
+    vis_ms: list[float] = []
+    if a.profile:
+        ev: dict = {}
+        vis = model.model.visual
+
+        def pre(_m, _a):
+            ev["s"] = torch.cuda.Event(enable_timing=True)
+            ev["s"].record()
+
+        def post(_m, _a, _o):
+            e = torch.cuda.Event(enable_timing=True)
+            e.record()
+            e.synchronize()
+            vis_ms.append(ev["s"].elapsed_time(e))
+
+        vis.register_forward_pre_hook(pre)
+        vis.register_forward_hook(post)
+    split: list[tuple[float, float, float]] = []  # (vision s, rest of prefill s, decode s) per full-window turn
     frames = sorted((a.frames_from / "replay").glob("0*.jpg"))
     assert frames, f"no replay frames in {a.frames_from}"
     times, full_at, i = [], None, 0
@@ -112,14 +137,21 @@ def main() -> None:
             full_at = i
         if full_at is not None and i > full_at:
             times.append(dt)
+            if a.profile:
+                v = vis_ms[-1] / 1000 if vis_ms else 0.0
+                split.append((v, pol.last_prefill_s - v, pol.last_decode_s))
         i += 1
         if time.time() - t_start > 3600:
             raise SystemExit(f"window never filled in an hour (kv_len {pol.kv_len}, window {pol.window_tokens()})")
-    row = {"gpu": torch.cuda.get_device_name(dev), "max_len": a.max_len, "per_token": kv_bytes_per_token(model),
+    row = {"gpu": torch.cuda.get_device_name(dev), "dtype": str(dtype).replace("torch.", ""), "max_len": a.max_len, "per_token": kv_bytes_per_token(model),
            "base_reserved": base_reserved, "peak_reserved": torch.cuda.max_memory_reserved(dev),
            "peak_allocated": torch.cuda.max_memory_allocated(dev), "turns": i, "full_at": full_at,
            "per_turn": pol.per_turn, "kv_len": pol.kv_len, "window": pol.window_tokens(),
-           "reaction_s": round(statistics.median(times), 4), "reaction_p90": round(sorted(times)[int(0.9 * len(times))], 4)}
+           "reaction_s": round(statistics.median(times), 4), "reaction_p90": round(sorted(times)[int(0.9 * len(times))], 4),
+           "query_pool": a.query_pool,
+           **({"vision_s": round(statistics.median(x[0] for x in split), 4),
+               "prefill_rest_s": round(statistics.median(x[1] for x in split), 4),
+               "decode_s": round(statistics.median(x[2] for x in split), 4)} if split else {})}
     print(json.dumps(row), flush=True)
     with open(a.out, "a") as fh:
         fh.write(json.dumps(row) + "\n")

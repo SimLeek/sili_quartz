@@ -206,6 +206,26 @@ Tracker (methods, status, results):
       the action.
 - [ ] Online version (store the prediction, backprop when the next frame arrives),
       named apart from the offline tethers.
+
+## Online run at ~0.2 s per decision (user goal, 2026-12-09)
+
+Training done live, decision period near 0.2 s. Now (AQ, last 3,000 decisions, 2060): reaction 0.413 s =
+prefill 0.150 s (new frame + query slots + text) + decode 0.261 s (19 tokens x 13.5 ms on the CUDA-graph
+decoder; none forced by the grammar, 6 near-certain).
+- [ ] Profile the prefill: vision tower vs language model, per frame size (5 min on the 2060 between sessions).
+- [ ] Substeps per decision follow the period: STEPS 6 at 0.4 s -> 3 at 0.2 s keeps the action's time
+      resolution and cuts decode to ~11 tokens (~0.15 s).
+- [ ] Prefill: encode the next frame on the other GPU while the action decodes, or a smaller frame.
+- [ ] Tighter action format (one token per key combination; mouse in fewer tokens): ~half the decode again;
+      the biggest change (the adapters learned the current format).
+- [ ] Online learner on the P40, always fp32 (never fp16 there: `sili_quartz/hardware.py` refuses it); the
+      2060 keeps the actor (fp16 tensor cores). The learner follows the actor's stream turn by turn and
+      backprops each turn when the next frame arrives (truncated, no window replay). Only the LoRA
+      adapters move (user, 2026-12-09): the learner sends its LoRA tensors to the online actor, which
+      applies them, and they come back; no merged-weight packets (today's WeightSync sends the merged
+      weights' changed entries in fp16). Rough cost 0.2-0.4 s per update: one update per 1-2 decisions.
+      Needs the online predictor above.
+- [ ] KVB_P40 (2026-12-07) ran fp16 on the P40: rerun at fp32 (kv_bench now picks fp32 there).
 - [ ] Curiosity rewards from the predictor: surprise (column error beyond copy) and
       learning progress (that error falling on similar scenes).
 - [ ] Per-position energy neurons (state per patch and channel).

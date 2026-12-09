@@ -84,7 +84,9 @@ def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, t
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     processor = AutoProcessor.from_pretrained(model_dir)
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(model_dir, dtype=dtype).to(device).eval()
+    from sili_quartz.hardware import check_dtype
+
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(model_dir, dtype=check_dtype(device, dtype)).to(device).eval()
     if init is not None:
         from sili_quartz.rl.continual import load_checkpoint
 

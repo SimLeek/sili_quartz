@@ -279,7 +279,9 @@ def main() -> None:
     rare[by_count[:head]] = False
 
     def load(device: str, dtype: torch.dtype):
-        return Qwen3_5ForCausalLM.from_pretrained(args.model, config=config, dtype=dtype).to(device).eval()
+        from sili_quartz.hardware import check_dtype  # fp16 only where it is fast (never on the P40)
+
+        return Qwen3_5ForCausalLM.from_pretrained(args.model, config=config, dtype=check_dtype(device, dtype)).to(device).eval()
 
     student, teacher = load("cuda:0", torch.float32), load("cuda:1", torch.float16)
     original = {k: v.detach().cpu().clone() for k, v in student.named_parameters()}
