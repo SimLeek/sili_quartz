@@ -231,7 +231,19 @@ decoder; none forced by the grammar, 6 near-certain).
 - [x] **Online sync v2** (`6e654d7`): compensated rounding (each fp16 weight keeps its rounding remainder,
       +1.5 GB on the 2060, error < half an ulp for good; test: 0.505 ulp vs stochastic 14.6 after 150 small
       merges) and pacing (merge time per decision = sweep cost x decision s / packet interval, cap 5% of a
-      decision). ON2_smoke (15 min) checks 2060 memory, sweep rate, drift; L_ON waits on it.
+      decision). ON2_smoke (15 min): 0.418 s/decision, interval 0.433, 7480 merges, lag median 1 packet
+      (max 8), drift 0.15 (max 0.19), 2060 max 5729 / 6144 MiB.
+- [x] **Weight return** (`2103021`, `--weight-return` on both sides): the actor sends each merged fp16 row
+      block back; the learner sets its fp32 base to W_actor - s B'A' + s (finals the actor has not merged),
+      so the learner trains around the weights actually played. ONW_smoke (15 min): 7867 blocks returned,
+      0 skipped, correction 1.3-2.5e-4 of |W| per step (0.13-0.35 of the learned adapter change: the fp16
+      floor), ret_s ~1 s of the ~9.8 s trainer step, interval 0.418, lag median 2 (max 12), drift 0.12
+      (max 0.17). L_ONW (2 h) queued after L_ON.
+- [x] **Stream mode** (`e0b4ddc`, actor `--lora-stream`): a worker thread merges 1M-weight blocks on its own
+      CUDA stream beside the decisions. ONC_smoke (15 min, = ONW + stream): interval 0.428, reaction 0.425
+      (ONW 0.401), lag median 2 (max 7), drift 0.14 (max 0.19), duty 0.17-0.19 of the 0.2 cap (wall time
+      per 3-5 ms block, 4x the blocks returned): no faster than merging before each decision. Kept as an
+      option; the default stays pre-decision merging.
 - Measured sync costs (LSB, P40 fp32 -> 2060 fp16, 187 matrices, 28.3 MB): d2h 9.5 ms, /dev/shm round
   trip 31 ms, h2d 1.1 ms (fp16); merge on the actor 153 ms per full sweep round-to-nearest, 516 ms with
   stochastic rounding (bench version), 4.4 / 14.9 ms per layer: ~8x the predicted 15-20 ms, the merge
