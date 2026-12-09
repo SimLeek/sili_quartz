@@ -193,7 +193,9 @@ Tracker (methods, status, results):
 - [ ] Noise floor: B1c x3 and R2 x4 (R2's first run was cut at 66 min by a false hang
       kill), queued 2026-12-06.
 - [ ] U1: uniform tether weighting (above).
-- [ ] **Action-aware prediction (10b).** The prediction is the average of layers 1-4's
+- [x] **Action-aware prediction (10b)** (2026-12-09, `streaming/query_slots.py`, `--query-pool`, default 2:
+      query slots after each action, pooled 2 x 2, in the actor's and the trainer's stream; 60 slots
+      per turn, decision time unchanged; live arms AQ x3 vs N1 x3 queued). Original note: The prediction is the average of layers 1-4's
       outputs at each patch of frame t, compared with frame t+1's input at that patch.
       Frame t's patches come before action t in the sequence, and attention is causal,
       so the prediction cannot see the action that changes the screen. Fix: per-patch
@@ -230,7 +232,11 @@ Tracker (methods, status, results):
 
 ## Critics and interoception
 
-- [ ] **Fix the critic** (user plan, in order): (a) action gap first (10b);
+- [x] **Fix the critic** (2026-12-09): (a) by 10b; (b) `--critic-pred`, a second head for the
+      predictor's skill per turn (copy error minus the column's: 0 on a still screen), advantages
+      added; (c) `rl/critic.py` WarmCritic: blended in by the kept copy's explained variance
+      (0 = no say), live head replaces it only when better; (d) already in place (198 of 200 trained
+      steps in R2_n4 start from an actor snapshot). Vector critic unchanged. User plan, in order: (a) action gap first (10b);
       (b) a critic that judges prediction accuracy as well as energy, two advantages
       both training the actor; (c) warm the critic up separately, keep its best
       versions, blend one in only once it beats the baseline; (d) start the trainer's

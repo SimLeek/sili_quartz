@@ -242,6 +242,8 @@ class PerTokenTether(nn.Module):
             pairs = [p for p in pairs if p[3] == p[4]]
             if not pairs:
                 return None
+            pair_turn = [runs.index(p[1]) for p in pairs]  # each pair predicts this turn's next frame
+            pair_n = [p[0][1] - p[0][0] for p in pairs]
             dev = hs[0].device
             x_idx = torch.cat([torch.arange(a, b) for (a, b), *_ in pairs]).to(dev)
 
@@ -258,10 +260,11 @@ class PerTokenTether(nn.Module):
             n_tok = int(x_idx.numel())
         else:
             # consecutive frames (t, t+1) with the same number of image tokens (same resolution)
-            pairs = [(runs[i], runs[i + 1]) for i in range(len(runs) - 1)
-                     if runs[i][1] - runs[i][0] == runs[i + 1][1] - runs[i + 1][0]]
+            keep_i = [i for i in range(len(runs) - 1) if runs[i][1] - runs[i][0] == runs[i + 1][1] - runs[i + 1][0]]
+            pairs = [(runs[i], runs[i + 1]) for i in keep_i]
             if not pairs:
                 return None
+            pair_turn, pair_n = keep_i, [b - a for (a, b), _ in pairs]
             # every frame-t image token position, all pairs concatenated: (pairs * tokens per frame,)
             cur_idx = torch.cat([torch.arange(a, b) for (a, b), _ in pairs]).to(hs[0].device)
             # the same patch's position in frame t+1, aligned element by element with cur_idx
@@ -308,6 +311,11 @@ class PerTokenTether(nn.Module):
                 loss = se.mean()
             k = max(1, int(self.top * ce.numel()))
             top = ce.topk(k).indices
+            if c == 0:
+                # each turn's prediction skill on its transition (copy error minus the column's, in units of
+                # the window's mean copy error): 0 on a still screen, > 0 when the change was predicted
+                skill = {t: float(cp.mean() - sp.mean()) for t, sp, cp in
+                         zip(pair_turn, se.detach().split(pair_n), ce.detach().split(pair_n))}
             losses.append(loss)
             mses.append(round(float(se.mean()), 4))
             copies.append(round(float(ce.mean()), 4))
@@ -319,6 +327,7 @@ class PerTokenTether(nn.Module):
         return {"tether_loss": total, "tether_mse": float(np.mean(mses)), "tether_copy_mse": float(np.mean(copies)),
                 "tether_chunk_mse": mses, "tether_chunk_copy_mse": copies,
                 "tether_top_mse": top_mses, "tether_top_copy_mse": top_copies, "tether_tokens": n_tok,
+                "pair_skill": skill,
                 **({"tether_raw_copy_mse": raw_copy} if raw_copy else {})}
 
 

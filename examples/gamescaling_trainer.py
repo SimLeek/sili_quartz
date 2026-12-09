@@ -63,6 +63,7 @@ from sili_quartz.rl.actor_objective import (
 )
 from sili_quartz.energy.energy import PRECISION_DEFAULT, REACTIVITY_DEFAULT, REACTIVITY_MAX
 from sili_quartz.history.predictive_info import PredictiveInfo
+from sili_quartz.rl.critic import WarmCritic
 from sili_quartz.rl.step_meter import SAMPLE_TOKENS, StepMeter, energy_site_producers
 from sili_quartz.rl.continual import (
     ContinualLoRA, RowNormBand, WeightSync, direct_params, load_checkpoint, reset_adam_state, sync_tensors, target_linears,
@@ -260,6 +261,10 @@ def main() -> None:
                          "--intero), detached from the model: advantage = r + gamma V(next) - V instead of the "
                          "per-position baseline; trained toward that TD target")
     ap.add_argument("--critic-gamma", type=float, default=0.9)
+    ap.add_argument("--critic-pred", action="store_true",
+                    help="--critic (scalar): a second head for the predictor's skill per turn (copy error minus the "
+                         "column's on the transition the action led to, from the tether: 0 on a still screen); its "
+                         "advantage is added to the energy one, so both train the actor (sili_quartz/rl/critic.py)")
     ap.add_argument("--critic-reads", choices=("context", "energy"), default="context",
                     help="context: the critic reads only the hidden state (the energy reading reaches it only "
                          "if the actor puts it in context, --intero); energy: the head also gets the 8 layer "
@@ -350,8 +355,13 @@ def main() -> None:
     query = None  # QuerySlots, set once the actor's rows say which cell size it used
     grid_of: dict = {}  # frame size -> image_grid_thw row
     critic_in = model.config.text_config.hidden_size + (8 if a.critic_reads == "energy" else 0)
-    critic = (torch.nn.Linear(critic_in, a.critic_groups if a.critic_kind == "vector" else 1)
-              .to(a.device) if a.critic else None)
+    # scalar: WarmCritic (warm-up, kept best version, blended in by explained variance; heads energy and,
+    # with --critic-pred, the predictor's skill); vector: the per-group head as before
+    assert not (a.critic_pred and a.critic_kind == "vector"), "--critic-pred needs the scalar critic"
+    if a.critic and a.critic_kind == "scalar":
+        critic = WarmCritic(critic_in, ["energy"] + (["pred"] if a.critic_pred else []), a.critic_gamma).to(a.device)
+    else:
+        critic = torch.nn.Linear(critic_in, a.critic_groups).to(a.device) if a.critic else None
     if a.critic and a.critic_reads == "energy":
         assert a.energy_reward == "setpoint", "--critic-reads energy reads the setpoint distances"
     if a.critic and a.critic_kind == "vector":
@@ -653,12 +663,15 @@ def main() -> None:
             c_in = hs[-1][0, st].detach().float()
             if a.critic_reads == "energy":
                 c_in = torch.cat([c_in, read_t], -1) if read_t is not None else None
+        adv_critic = None  # the WarmCritic's summed advantage per turn (replaces the plain normalization)
+        critic_info = {}
         if critic is not None and c_in is not None and rewards and len(turns) == len(win) and a.critic_kind == "scalar":
-            # value of each turn's state (the user turn's end, after the frame and energy reading)
-            v = critic(c_in).squeeze(-1)
-            td = {k: rewards[k] + a.critic_gamma * float(v[k + 1].detach()) - v[k] for k in rewards}
-            loss_critic = torch.stack([x.pow(2) for x in td.values()]).mean()
-            rewards = {k: float(x.detach()) for k, x in td.items()}  # the TD error is the advantage
+            # value of each turn's state (the user turn's end, after the frame and energy reading); heads:
+            # energy (the reward above) and, with --critic-pred, the predictor's skill on the transition
+            heads_r = {"energy": rewards}
+            if a.critic_pred and tres is not None and not warm:
+                heads_r["pred"] = {k: v for k, v in tres["pair_skill"].items() if k in rewards}
+            loss_critic, adv_critic, critic_info = critic.step(c_in, heads_r)
         elif critic is not None and c_in is not None and rewards and len(turns) == len(win) and groups_t is not None:
             # the whole future energy reading per layer group (lower = better), TD per group
             v = critic(c_in)  # (turns, G)
@@ -678,6 +691,8 @@ def main() -> None:
             adv_mean = 0.99 * adv_mean + 0.01 * r_mean
             adv_var = 0.99 * adv_var + 0.01 * sum((v - adv_mean) ** 2 for v in rewards.values()) / len(rewards)
             adv = {k: max(-3.0, min(3.0, (v - adv_mean) / (adv_var ** 0.5 + 1e-6))) for k, v in rewards.items()}
+            if adv_critic:
+                adv = adv_critic
             # PPO: per-token ratio against the log-prob the actor sampled with, on the
             # tokens it actually sampled (the end tag after '<' is filled in, not sampled)
             per_turn = []  # (per-token PPO loss, new log-probs, old log-probs, advantage) per matched turn
@@ -834,6 +849,7 @@ def main() -> None:
                    "dz_min_distinct": min(m["distinct"] for m in meter.info.values()),
                    "dz_flat_max": round(max(m["flat"] for m in meter.info.values()), 4)} if dzs else {}),
                **({"critic_loss": round(float(loss_critic), 4)} if loss_critic is not None else {}),
+               **{f"critic_{h}_{k}": v for h, d in critic_info.items() for k, v in d.items()},
                "grad_norm": round(grad_norm, 3), **({"grad_norm_tether": round(grad_norm_t, 3)} if grad_norm_t is not None else {}),
                "tokens": int(ids.numel()), "seconds": round(time.time() - t0, 2), "synced": synced,
                "gpu_gib": round(torch.cuda.max_memory_allocated(a.device) / 2**30, 2)}
