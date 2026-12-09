@@ -224,6 +224,19 @@ decoder; none forced by the grammar, 6 near-certain).
       decision rate holds. Run ON (= N1 + online, pairs with N1 x3) queued behind a 15-min live smoke.
       Limit: the trainer step (~11 s per 6-decision window) covers ~0.55 decisions/s of the actor's ~2.4, so
       not every decision is trained; a per-turn learner (below) is what trains each one.
+      Smoke t_ONs (15 min): 0.41 s/decision (N1: 0.41-0.43), 96 packets, 1472 matrix merges; but ~1 merge
+      unit per decision, so a full sweep took ~220 decisions (lag median ~11 packets), and the actor sat
+      0.27 (median; max 0.49) of the learned change away from the learner: stochastic rounding's noise is a
+      random walk over merges, plus one packet of lag.
+- [x] **Online sync v2** (`6e654d7`): compensated rounding (each fp16 weight keeps its rounding remainder,
+      +1.5 GB on the 2060, error < half an ulp for good; test: 0.505 ulp vs stochastic 14.6 after 150 small
+      merges) and pacing (merge time per decision = sweep cost x decision s / packet interval, cap 5% of a
+      decision). ON2_smoke (15 min) checks 2060 memory, sweep rate, drift; L_ON waits on it.
+- Measured sync costs (LSB, P40 fp32 -> 2060 fp16, 187 matrices, 28.3 MB): d2h 9.5 ms, /dev/shm round
+  trip 31 ms, h2d 1.1 ms (fp16); merge on the actor 153 ms per full sweep round-to-nearest, 516 ms with
+  stochastic rounding (bench version), 4.4 / 14.9 ms per layer: ~8x the predicted 15-20 ms, the merge
+  dominates. Unmerged adapters: +1.1 ms per token (+22 ms per 19-token decision). Round-to-nearest keeps
+  0% of a 1e-4 update, stochastic 99.97%.
 - [ ] Per-turn online learner on the P40, always fp32 (never fp16 there: `sili_quartz/hardware.py` refuses it); the
       2060 keeps the actor (fp16 tensor cores). The learner follows the actor's stream turn by turn and
       backprops each turn when the next frame arrives (truncated, no window replay). Only the LoRA
