@@ -219,20 +219,26 @@ def queue_state(qpath: Path) -> dict:
     for j in jobs:
         counts[j["status"]] = counts.get(j["status"], 0) + 1
 
-    def blocked(j, seen=None) -> str | None:
-        """The failed (or held) job this one waits on, directly or through its chain."""
-        seen = seen or set()
-        for a in j.get("after") or []:
+    def blocked(j) -> dict | None:
+        """What this job waits on that will not finish by itself: failed jobs (act on them) and held
+        jobs (deliberate), anywhere up its chain of `after` jobs."""
+        seen, stack, failed, held = set(), list(j.get("after") or []), [], []
+        while stack:
+            a = stack.pop()
             if a in seen or a not in by_id:
                 continue
             seen.add(a)
             p = by_id[a]
-            if p["status"] in ("failed", "hold"):
-                return f"{a} {p['status']}"
-            if p["status"] == "pending":
-                b = blocked(p, seen)
-                if b:
-                    return b
+            if p["status"] == "failed":
+                failed.append(a)
+            elif p["status"] == "hold":
+                held.append(a)
+            if p["status"] in ("pending", "hold"):
+                stack += p.get("after") or []
+        if failed:
+            return {"kind": "failed", "text": f"waits on failed {', '.join(sorted(failed))}"}
+        if held:
+            return {"kind": "hold", "text": f"waits on {len(held)} held job{'s' if len(held) > 1 else ''}"}
         return None
 
     running = []
@@ -413,10 +419,10 @@ async function tick(){
  const why=!q.runner_alive?(q.stop_file?"it was stopped with the stop file (~/runs/queue.stop); remove the file and start the runner to continue":"no stop file, so it exited or crashed: the end of its log is below (machine up since "+esc(q.booted)+" AZ)"):"";
  $("banner").innerHTML=(q.paused?`<div class="banner">Queue paused: ${esc(q.paused)}<br>To resume: rm ~/runs/queue.pause</div>`:"")+(!q.runner_alive?`<div class="banner">The queue runner is not running: ${why}.</div>`:"")+
   (q.running||[]).filter(j=>j.gone).map(j=>`<div class="banner">${esc(j.id)} is marked running but its process is gone.</div>`).join("")+
-  (!busy&&stuck.length?`<div class="banner">Nothing is running: ${stuck.length} queued job(s) wait on a failed or held job (${esc(stuck[0].blocked)}).</div>`:"");
+  (!busy&&stuck.length?`<div class="banner">Nothing is running: ${stuck.length} queued job(s) ${esc(stuck[0].blocked.text)}${stuck.some(n=>n.blocked.kind==="failed")?"":" (on hold on purpose)"}.</div>`:"");
  $("gpus").innerHTML=(d.gpus||[]).map(gpuCard).join("");
  $("running").innerHTML=`<h2>Running now</h2>`+(busy?q.running.map(jobCard).join(""):`<div class="idle">Nothing running</div>`);
- $("next").innerHTML=(q.next||[]).map(n=>`<li><span class="jid">${esc(n.id)}</span><span class="note ${n.blocked?"blocked":""}">${n.blocked?"blocked: "+esc(n.blocked):esc(n.gpus.join("+"))+(n.planned_s?" · "+dur(n.planned_s):"")}</span><span class="sub">${esc(n.note)}</span></li>`).join("")+
+ $("next").innerHTML=(q.next||[]).map(n=>`<li><span class="jid">${esc(n.id)}</span><span class="note" style="${n.blocked?`color:var(--${n.blocked.kind==="failed"?"bad":"warn"})`:""}">${n.blocked?esc(n.blocked.text):esc(n.gpus.join("+"))+(n.planned_s?" · "+dur(n.planned_s):"")}</span><span class="sub">${esc(n.note)}</span></li>`).join("")+
   (q.pending_total>(q.next||[]).length?`<li><span class="note">+ ${q.pending_total-q.next.length} more</span></li>`:"");
  $("recent").innerHTML=(q.recent||[]).map(r=>`<li><span class="jid">${esc(r.id)}</span><span class="pill ${r.status==="done"?"p-ok":"p-bad"}">${r.status==="done"?"done":"failed rc "+esc(r.rc)}</span><span class="sub">${esc(r.ended)} AZ · ${dur(r.dur_s)} · ${esc(r.note)}</span>${r.reason?`<span class="sub blocked" style="white-space:normal">${esc(r.reason)}</span>`:""}</li>`).join("");
  $("log").textContent=(q.log||[]).join("\n");$("loghead").textContent=q.runner_alive?"Runner log (UTC)":"Runner log (UTC) — why it stopped";
