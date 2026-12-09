@@ -116,3 +116,77 @@ def test_stream_window_reproduces_the_actors_sampled_log_probs_on_the_real_model
     print(f"stream window vs actor log-probs: {len(d)} tokens, mean |diff| {d.mean():.4f}, max {d.max():.4f}; "
           f"without the trim mask the logits differ by up to {(logits - logits_unmasked).abs().max():.3f}")
     assert d.mean() < 0.02 and d.max() < 0.2
+
+
+def test_continue_snapshot_carries_the_stream_turn_by_turn():
+    """Turn by turn through frozen caches, each next snapshot from the recorded end state: the logits of a
+    third chunk equal one uninterrupted stream's (the online learner carries the stream itself)."""
+    from sili_quartz.streaming.stream_state import continue_snapshot, frozen_cache, snapshot
+
+    model, cfg = _tiny()
+    model.eval()
+    parts = [torch.randint(0, 128, (1, n), device=DEV) for n in (40, 24, 16)]
+    with torch.no_grad():
+        full = model(input_ids=torch.cat(parts, 1)).logits[:, 64:]
+        out0 = model(input_ids=parts[0], use_cache=True)
+        snap = {"layers": snapshot(out0.past_key_values, cfg.layer_types), "next_pos": 40, "owed": "", "n": 0,
+                "kv_len": 40, "sink": 4, "window": 1000}
+        cache = frozen_cache(snap["layers"], cfg)
+        model(input_ids=parts[1], past_key_values=cache, position_ids=torch.arange(40, 64, device=DEV)[None],
+              use_cache=True)
+        snap = continue_snapshot(cache, snap, 24, 64, "", 1)
+        third = model(input_ids=parts[2], past_key_values=frozen_cache(snap["layers"], cfg),
+                      position_ids=torch.arange(64, 80, device=DEV)[None], use_cache=True).logits
+    assert snap["kv_len"] == 64 and snap["next_pos"] == 64
+    assert torch.allclose(third, full, atol=1e-4)
+
+
+def test_per_turn_stream_reproduces_the_actors_log_probs_on_the_real_model():
+    """The online learner's view: one turn per forward from its own carried snapshot (exact_tail, then
+    continue_snapshot), turns 3-6 give the log-probs the actor sampled with, as the one-window replay does."""
+    import os
+    from pathlib import Path
+
+    model_dir = Path(os.environ.get("GS_MODEL_DIR", os.path.expanduser("~/models/GameScaling-0.8B-work")))
+    if not (model_dir / "config.json").exists():
+        pytest.skip(f"no model at {model_dir}")
+    from PIL import Image
+    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+
+    from sili_quartz.streaming.gamescaling import (
+        MINECRAFT_KEYS, MINECRAFT_RULES, PREFILL_DIRECT, USER_TEXT, StreamingPolicy, action_vocab, build_system_prompt,
+    )
+    from sili_quartz.streaming.stream_state import continue_snapshot, owed_after, snapshot, stream_window, turn_text
+
+    proc = AutoProcessor.from_pretrained(model_dir)
+    tok = proc.tokenizer
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(model_dir, dtype=torch.float32).to(DEV).eval()
+    system = build_system_prompt("Minecraft", MINECRAFT_RULES, MINECRAFT_KEYS)
+    pol = StreamingPolicy(model, proc, system, temperature=1.0, kv_turns=1,
+                          generator=torch.Generator(device=DEV).manual_seed(0))
+    g = torch.Generator().manual_seed(0)
+    frames = [Image.fromarray((torch.rand(360, 640, 3, generator=g) * 255).byte().numpy()) for _ in range(6)]
+    rows, snap = [], None
+    for i, f in enumerate(frames):
+        _, completion = pol.act(f)
+        rows.append({"sampled": list(pol.sampled_tokens), "sampled_logp": list(pol.sampled_logp), "raw": completion})
+        if i == 1:
+            snap = {"layers": snapshot(pol.cache, pol.decoder.types), "next_pos": pol.next_pos, "owed": pol.owed,
+                    "kv_len": pol.kv_len, "sink": pol.sink, "window": pol.window_tokens(), "n": 1}
+    ttext = turn_text(proc, system, USER_TEXT, PREFILL_DIRECT)
+    vocab = torch.tensor(action_vocab(tok), device=DEV)
+    diffs = []
+    for k in range(2, 6):
+        inp, turns, targets = stream_window(model, proc, snap, [rows[k]], [frames[k]], ttext, exact_tail=True)
+        with torch.no_grad():
+            logits = model(**inp).logits[0].float()
+        t = turns[0]
+        assert [int(targets[p]) for p in t["action"]] == rows[k]["sampled"]
+        lp = logits[torch.tensor(t["action"], device=DEV) - 1][:, vocab].log_softmax(-1)
+        idx = torch.tensor([int((vocab == targets[p]).nonzero()) for p in t["action"]], device=DEV)
+        diffs.append((lp.gather(1, idx[:, None])[:, 0] - torch.tensor(rows[k]["sampled_logp"], device=DEV)).abs())
+        snap = continue_snapshot(inp["past_key_values"], snap, inp["input_ids"].shape[1],
+                                 int(inp["position_ids"].max()) + 1, owed_after(rows[k], tok), k)
+    d = torch.cat(diffs)
+    print(f"per-turn stream vs actor log-probs: {len(d)} tokens, mean |diff| {d.mean():.4f}, max {d.max():.4f}")
+    assert d.mean() < 0.02 and d.max() < 0.2

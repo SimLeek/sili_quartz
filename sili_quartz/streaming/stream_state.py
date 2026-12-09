@@ -12,7 +12,9 @@ forward: each layer returns the saved state joined with the window's new
 tokens and never writes back. So the forward and the gradient-checkpoint
 replay read the same state, and the window's gradient reaches how the
 state is read (and stored, within the window); the saved state itself is a
-constant.
+constant. The frozen cache also records the state the forward ends in, so
+`continue_snapshot` gives the next turn's snapshot (the per-turn online
+learner carries the stream itself, one turn per step).
 """
 
 from __future__ import annotations
@@ -41,11 +43,15 @@ class _FrozenLinear(LinearAttentionLayer):
         self.has_previous_state[0] = True
         self.conv_kernel_size[0] = conv.shape[-1]
         self.dtype, self.device = conv.dtype, conv.device
+        self.next_conv = self.next_rec = None  # the state after this forward (never read back)
 
     def update_conv_state(self, conv_states, state_idx: int = 0, **kwargs):
-        return torch.cat([self.conv_states[state_idx].to(conv_states.dtype), conv_states], dim=-1)
+        full = torch.cat([self.conv_states[state_idx].to(conv_states.dtype), conv_states], dim=-1)
+        self.next_conv = full[..., -self.conv_kernel_size[state_idx]:].detach()
+        return full
 
     def update_recurrent_state(self, recurrent_states, state_idx: int = 0, **kwargs):
+        self.next_rec = recurrent_states.detach()
         return recurrent_states
 
 
@@ -55,10 +61,32 @@ class _FrozenKV(DynamicLayer):
         self.keys, self.values = k, v
         self.dtype, self.device = k.dtype, k.device
         self.is_initialized = True
+        self.next_k = self.next_v = None  # the KV after this forward (never read back)
 
     def update(self, key_states, value_states, *args, **kwargs):
-        return (torch.cat([self.keys.to(key_states.dtype), key_states], dim=-2),
-                torch.cat([self.values.to(value_states.dtype), value_states], dim=-2))
+        k = torch.cat([self.keys.to(key_states.dtype), key_states], dim=-2)
+        v = torch.cat([self.values.to(value_states.dtype), value_states], dim=-2)
+        self.next_k, self.next_v = k.detach(), v.detach()
+        return k, v
+
+
+def continue_snapshot(cache: DynamicCache, snap: dict, n_fed: int, next_pos: int, owed: str, n: int) -> dict:
+    """The snapshot after a forward from `snap` (through its frozen `cache`) that fed n_fed tokens: the
+    recorded end states, the attention KV trimmed to the sink plus the window as the actor trims it."""
+    from sili_quartz.streaming.gamescaling import torch_cat_keep
+
+    sink, window = snap["sink"], snap["window"]
+    layers = []
+    for layer, old in zip(cache.layers, snap["layers"]):
+        if "rec" in old:
+            layers.append({"conv": layer.next_conv.clone(), "rec": layer.next_rec.clone()})
+        else:
+            k, v = layer.next_k, layer.next_v
+            if k.shape[-2] > sink + window:
+                k, v = torch_cat_keep(k, sink, window), torch_cat_keep(v, sink, window)
+            layers.append({"k": k.clone(), "v": v.clone()})
+    return {**snap, "layers": layers, "next_pos": next_pos, "owed": owed, "n": n,
+            "kv_len": min(snap["kv_len"] + n_fed, sink + window)}
 
 
 def frozen_cache(snap: list[dict], config, device=None, dtype=None) -> DynamicCache:
@@ -110,8 +138,8 @@ def owed_after(row: dict, tok, action_end: str = "<|action_end|>") -> str:
     return raw[len(held):] if raw.startswith(held) else action_end
 
 
-def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, ttext: str,
-                  think_ids: dict | None = None) -> tuple[dict, list[dict], "torch.Tensor"]:
+def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, ttext: str | list[str],
+                  think_ids: dict | None = None, exact_tail: bool = False) -> tuple[dict, list[dict], "torch.Tensor"]:
     """The token stream the actor fed for `rows` (the decisions right after the
     snapshot), as one forward's inputs continuing from the snapshot.
 
@@ -122,14 +150,18 @@ def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, 
     token) and 'think' (positions of the thought tokens). targets = input ids
     with each turn's last sampled token at its 'action' end, so log-probs are
     of what was sampled. think_ids: {"open": [...], "close": [...], "after_end":
-    [...], "end": id} to rebuild thoughts."""
+    [...], "end": id} to rebuild thoughts. ttext: one text for every turn, or one per row (the
+    query slots before a turn's text depend on the previous frame). exact_tail: feed the last turn as
+    the actor did too (its last sampled token owed to the next turn), so the end state continues the
+    actor's stream; targets then has one more entry, the last sampled token past the window's end."""
     tok = processor.tokenizer
     dev = model.device
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
     owed, pos0 = snap["owed"], snap["next_pos"]
     ids, pv, grids, mm, positions, turns, overrides, starts = [], [], [], [], [], [], [], []
     for k, (r, frame) in enumerate(zip(rows, frames)):
-        enc = processor(text=[owed + ttext], images=[frame], return_tensors="pt")
+        enc = processor(text=[owed + (ttext if isinstance(ttext, str) else ttext[k])], images=[frame],
+                        return_tensors="pt")
         prompt = enc["input_ids"][0].tolist()
         fed, think = [], []
         if r.get("thought") and think_ids:
@@ -138,7 +170,7 @@ def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, 
             think = list(range(start, start + len(th)))
             fed += think_ids["open"] + th + (think_ids["after_end"] if th[-1] == think_ids["end"] else think_ids["close"])
         sampled = list(r.get("sampled") or [])
-        last = k == len(rows) - 1
+        last = k == len(rows) - 1 and not exact_tail
         fed += sampled if last else sampled[:-1]  # the window's last turn: feed all, so every target is in range
         chunk = prompt + fed
         mt = torch.cat([enc["mm_token_type_ids"][0], torch.zeros(len(fed), dtype=enc["mm_token_type_ids"].dtype)])
@@ -151,7 +183,7 @@ def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, 
         turns.append({"state": state, "action": list(range(a0, a0 + len(sampled))),
                       "think": [base + q for q in think]})
         if sampled and not last:
-            overrides.append((a0 + len(sampled) - 1, sampled[-1]))
+            overrides.append((a0 + len(sampled) - 1, sampled[-1]))  # = the next turn's first position
         ids += chunk
         pv.append(enc["pixel_values"])
         grids.append(enc["image_grid_thw"])
@@ -160,7 +192,7 @@ def stream_window(model, processor, snap: dict, rows: list[dict], frames: list, 
         pos0 = int((rel + pos0).max()) + 1
         owed = owed_after(r, tok)
     input_ids = torch.tensor([ids], device=dev)
-    targets = input_ids[0].clone()
+    targets = torch.cat([input_ids[0], input_ids.new_zeros(1)]) if exact_tail else input_ids[0].clone()
     for p, t in overrides:
         targets[p] = t
     if "window" in snap:

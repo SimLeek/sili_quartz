@@ -208,7 +208,7 @@ class PerTokenTether(nn.Module):
 
     def reset(self) -> None:
         """Clear the online cache (step / step_slots): the next frame is a first frame."""
-        self.prev_pred: list[Tensor] | None = None  # frame t's column per chunk, graph kept for the backward
+        self.prev_pred: list[Tensor] | None = None  # step: frame t's column per chunk, graph kept for the backward
         self.prev_copy: list[Tensor] | None = None  # frame t's chunk input per chunk (the copy baseline)
         self.prev_shape = None  # what frame t + 1 must match to be scored (token count, slot grid)
 
@@ -265,6 +265,7 @@ class PerTokenTether(nn.Module):
         for loss, err, copy_err, raw in scored:
             top = copy_err.topk(max(1, int(self.top * copy_err.numel()))).indices
             losses.append(loss)
+            err, copy_err = err.detach(), copy_err.detach()
             errs.append(round(float(err.mean()), 4))
             copies.append(round(float(copy_err.mean()), 4))
             top_errs.append(round(float(err[top].mean()), 4))
@@ -299,16 +300,26 @@ class PerTokenTether(nn.Module):
         return self._online(hidden_states, targets, int(image_idx.numel()), preds, targets)
 
     def step_slots(self, hidden_states, slot_idx: Tensor, image_idx: Tensor, grid, pool: int = 1) -> dict | None:
-        """ONLINE, action-aware (streaming/query_slots.py): as step, with the column read at this turn's
-        query slots (after its action) and the target this frame's chunk input pooled over the slots'
-        pool x pool cells. grid: this frame's image_grid_thw row; a different grid starts over."""
+        """ONLINE, action-aware (streaming/query_slots.py). In the stream a turn opens with the query slots
+        for the previous frame (after the previous action), then its own frame: the column at the slots
+        predicts this frame, so the pair is inside one turn and its loss is returned now (no graph kept
+        across calls). Target: this frame's chunk input pooled over the slots' pool x pool cells (detached);
+        copy: the previous frame's, kept from the previous call. Returns None on a first frame or a grid
+        change. grid: this frame's image_grid_thw row."""
         from sili_quartz.streaming.query_slots import merged_grid, pool_cells
 
         g = merged_grid(grid)
         targets = [pool_cells(hidden_states[c * self.chunk][0, image_idx], *g, pool).detach().float()
                    for c in range(self.n_chunks)]
-        preds = [self._column(hidden_states, c * self.chunk, slot_idx) for c in range(self.n_chunks)]
-        return self._online(hidden_states, targets, (int(slot_idx.numel()), g), preds, targets)
+        out = None
+        shape = ("slots", g)  # the copy is valid for a frame of the same grid
+        if self.prev_copy is not None and self.prev_shape == shape and slot_idx.numel():
+            preds = [self._column(hidden_states, c * self.chunk, slot_idx) for c in range(self.n_chunks)]
+            scored = [self._score(c, preds[c], targets[c], self.prev_copy[c]) for c in range(self.n_chunks)]
+            out = self._report(scored, int(slot_idx.numel()))
+            out["pair_skill"] = float(scored[0][2].detach().mean() - scored[0][1].detach().mean())
+        self.prev_pred, self.prev_copy, self.prev_shape = None, targets, shape
+        return out
 
     def forward(self, hidden_states, runs: list[tuple[int, int]], slots: list[tuple[int, int]] | None = None,
                 grids: list | None = None, pool: int = 1) -> dict | None:

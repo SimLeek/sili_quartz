@@ -640,22 +640,25 @@ def test_online_tether_starts_over_on_a_resolution_change_and_reset():
     assert tether.step(_frame_hidden_states(4, 7, 6, 3), torch.arange(7)) is None
 
 
-def test_online_tether_slots_match_offline_slots():
-    """step_slots(): the column at turn t's query slots (after action t) against frame t+1 pooled to the
-    slots' cells, each chunk against its own input; equals the offline slots branch on the same two turns."""
+def test_online_tether_slots_score_within_the_turn_as_offline():
+    """step_slots(): a stream turn is [slots for the previous frame, this frame]; the column at the slots is
+    scored against this frame pooled to the slots' cells in the same call (each chunk against its own
+    input), the previous frame pooled as the copy. Equal to the offline slots branch on [frame, slots, frame]."""
     from sili_quartz.rl.actor_objective import PerTokenTether
     from sili_quartz.streaming.query_slots import n_slots
 
     n_layers, chunk, d, pool = 4, 2, 6, 2
     grid = (1, 8, 12)  # 4 x 6 merged patches -> 2 x 3 slot cells
     P, S = 24, n_slots(grid, pool)
-    turns = [_frame_hidden_states(n_layers, P + S, d, seed) for seed in (5, 6)]  # frame then its slots
-    image_idx, slot_idx = torch.arange(P), torch.arange(P, P + S)
+    first = _frame_hidden_states(n_layers, P, d, 5)  # turn 1: its frame (no slots before it)
+    second = _frame_hidden_states(n_layers, S + P, d, 6)  # turn 2: slots for frame 1, then frame 2
     online = PerTokenTether(n_layers, chunk=chunk)
-    assert online.step_slots(turns[0], slot_idx, image_idx, grid, pool) is None
-    out = online.step_slots(turns[1], slot_idx, image_idx, grid, pool)
-    two = [torch.cat([a, b], 1) for a, b in zip(*turns)]
-    ref = PerTokenTether(n_layers, chunk=chunk)(two, [(0, P), (P + S, 2 * P + S)], slots=[(P, P + S)],
+    assert online.step_slots(first, torch.arange(0), torch.arange(P), grid, pool) is None
+    out = online.step_slots(second, torch.arange(S), torch.arange(S, S + P), grid, pool)
+    out["tether_loss"].backward()
+    assert all(second[i].grad is not None for i in range(1, n_layers + 1))
+    whole = [torch.cat([a, b], 1) for a, b in zip(first, second)]
+    ref = PerTokenTether(n_layers, chunk=chunk)(whole, [(0, P), (P + S, 2 * P + S)], slots=[(P, P + S)],
                                                 grids=[grid, grid], pool=pool)
     assert abs(float(ref["tether_loss"]) - float(out["tether_loss"])) < 1e-5
     assert ref["tether_chunk_mse"] == out["tether_chunk_mse"]

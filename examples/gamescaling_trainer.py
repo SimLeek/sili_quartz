@@ -189,6 +189,12 @@ def main() -> None:
                     help="online learning: every step trains on the newest window of play (the actor's latest "
                          "decisions), never an older one from the replay; waits for new decisions when it has "
                          "caught up. Use with --lora-sync so each step's update reaches the actor right away")
+    ap.add_argument("--per-turn", action="store_true",
+                    help="online learner, one turn per step: carries the actor's stream itself (from the actor's "
+                         "stream snapshots, its --stream-snapshot-every), trains turn t when turn t+1 arrives "
+                         "(t's forward with the graph, t+1's without: the next frame, energy and value are t's "
+                         "targets), one backward and optimizer step per turn, no window replay; jumps to a newer "
+                         "actor snapshot when it falls behind")
     ap.add_argument("--lora-sync", action="store_true",
                     help="send the LoRA adapters (fp32) and the directly trained parameters to the actor after every "
                          "step through /dev/shm (sili_quartz/rl/lora_sync.py); the actor (its --lora-sync) merges "
@@ -302,7 +308,9 @@ def main() -> None:
     ap.add_argument("--init", type=Path, default=None,
                     help="start from a trainer checkpoint, e.g. a previous run's last; the actor needs the same "
                          "--init. The health anchors (row-norm band, floors) are measured from these weights")
-    ap.add_argument("--merge-every", type=int, default=8)
+    ap.add_argument("--merge-every", type=int, default=None,
+                    help="steps between LoRA merges (each resets the adapters' Adam state); default 8 windows, "
+                         "or with --per-turn the same transitions: 8 x (window - 1) turns")
     ap.add_argument("--seconds", type=float, default=0.0)
     ap.add_argument("--steps", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -310,6 +318,8 @@ def main() -> None:
                     help="seconds between reasoning probes of the trained weights (0 = off)")
     ap.add_argument("--probe-samples", type=int, default=6)
     a = ap.parse_args()
+    if a.merge_every is None:
+        a.merge_every = 8 * (a.window - 1) if a.per_turn else 8
 
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
@@ -499,6 +509,94 @@ def main() -> None:
     assert not (a.online and a.stream_state), "--online takes the newest window; --stream-state picks saved states"
     last_end = None  # --online: the newest decision of the last trained window
 
+    def apply_update(loss, loss_t) -> tuple[float, float | None]:
+        """The backward(s) and optimizer step(s): the policy loss through opt; the tether loss (--lr-tether) as
+        its own gradient at the same weights, through opt_t or the policy optimizer's second moment."""
+        opt.zero_grad(set_to_none=True)
+        meter.before_update()
+        grad_norm_t = None
+        if loss_t is not None:
+            # both gradients at the current weights, then each optimizer steps on its own
+            shared = tether_params
+            energy.inject = False  # energy's gradients go in once, with the policy's backward below
+            try:
+                g_t = torch.autograd.grad(loss_t, shared, retain_graph=loss.requires_grad, allow_unused=True)
+            finally:
+                energy.inject = True
+            if loss.requires_grad:
+                loss.backward()
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                [p for g in opt.param_groups for p in g["params"]], a.clip)) if loss.requires_grad else 0.0
+            if loss.requires_grad:
+                opt.step()
+            for p in shared:
+                p.grad = None
+            for p, g in zip(shared, g_t):
+                p.grad = g
+            grad_norm_t = float(torch.nn.utils.clip_grad_norm_(shared, a.clip))
+            if opt_t is not None:
+                opt_t.step()
+                opt_t.zero_grad(set_to_none=True)
+            else:  # shared preconditioning: the policy optimizer's second moment, no new state
+                with torch.no_grad():
+                    beta2 = opt.param_groups[0]["betas"][1]
+                    for p in shared:
+                        if p.grad is None:
+                            continue
+                        st = opt.state.get(p, {})
+                        v = st.get("exp_avg_sq")
+                        # never below the tether gradient's own size: where the policy's second moment is
+                        # ~0 (no policy gradient yet, e.g. warm-up) the step would explode; this caps each
+                        # element's step at lr (a sign step), and real policy statistics set the scale
+                        if v is None:
+                            denom = p.grad.abs() + 1e-8
+                        else:
+                            denom = torch.maximum((v / (1 - beta2 ** float(st["step"]))).sqrt(), p.grad.abs()) + 1e-8
+                        p.add_(p.grad / denom, alpha=-tether_lr[id(p)])
+                        p.grad = None
+        elif loss.requires_grad:
+            loss.backward()
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                [p for g in opt.param_groups for p in g["params"]], a.clip))
+            opt.step()
+        else:
+            grad_norm = 0.0
+        return grad_norm, grad_norm_t
+
+    def finish_step() -> tuple[str | None, dict, int]:
+        """After a step: weight return, publish (and merge every --merge-every steps), checkpoint."""
+        nonlocal last_ckpt
+        renormed = 0
+        synced = None
+        ret = returner.apply() if returner is not None else {}  # between steps: the base = the actor's weights
+        if publisher is not None:  # warm-up too: a merge needs its epoch's final adapters published
+            # every step: the adapters as they are now (before a merge: also that epoch's final adapters)
+            publisher.publish(final=step % a.merge_every == 0)
+            synced = f"lora_{publisher.seq}"
+        if step % a.merge_every == 0:
+            changed = lora.merge()
+            reset_adam_state(opt, list(lora.parameters()))
+            if opt_t is not None:
+                reset_adam_state(opt_t, list(lora.parameters()))
+            renormed = 0
+            if band is not None:
+                moved, renormed = band.step()
+                changed = sorted(set(changed) | set(moved))
+            if publisher is not None:
+                publisher.publish()  # the new epoch: B = 0, A redrawn
+                synced = f"lora_{publisher.seq}"
+            else:
+                path = sync.write(changed + list(direct), meta={"step": step})
+                synced = path.name if path else None
+            actor_dose = dose_now() if a.actor_dose is None else a.actor_dose
+            write_atomic(run / "dose.json", json.dumps({"dose": actor_dose, "step": step}))
+        if time.time() - last_ckpt > a.checkpoint_every:
+            last_ckpt = time.time()
+            ck = run / "checkpoints"
+            ck.mkdir(exist_ok=True)
+            torch.save({n: t.detach().cpu().half() for n, t in synced_tensors.items()}, ck / f"step_{step:06d}.pt")  # cast on the CPU, not the P40
+        return synced, ret, renormed
+
     def probe() -> None:
         """What the model being trained thinks on the newest frame (evaluation only;
         RUN/probes.jsonl). No history: with past turns the model copies their empty
@@ -516,10 +614,271 @@ def main() -> None:
             with open(run / "probes.jsonl", "a") as fh:
                 fh.write(json.dumps({"t": round(time.time(), 1), "step": step, "decision": rows_[-1]["n"],
                                      "sample": k, "dose": d0, **res}) + "\n")
+    def run_per_turn() -> None:
+        """--per-turn: the online learner. One turn per step, from the learner's own carried stream state:
+        turn t's forward with the graph, turn t+1's without (t+1's frame is the target of t's prediction,
+        its energy gives t's reward, its state the critic's next value), one backward, one optimizer step,
+        then t+1's snapshot starts the next step. The graph never outlives its step, so merges, weight
+        return and the optimizer change the weights only between forwards. No window replay; when an actor
+        snapshot newer than the learner's turn exists, the learner fell behind and jumps to it."""
+        nonlocal step, last_probe
+        from sili_quartz.streaming.gamescaling import INTERO_MARK  # noqa: F401  (intero runs unsupported)
+        from sili_quartz.streaming.query_slots import merged_grid, pool_cells
+        from sili_quartz.streaming.stream_state import continue_snapshot, owed_after
+
+        assert a.reward != "mi" and a.w_rep == 0, "--per-turn: the predictive-information arm is window-only"
+        assert critic is None or (a.critic_kind == "scalar" and a.critic_reads == "hidden"), \
+            "--per-turn: the scalar critic reading the hidden state"
+        assert rnd is None and band is None, "--per-turn: --reward rnd and --renorm are window-only"
+        assert isinstance(tether, PerTokenTether) or tether is None
+        model.gradient_checkpointing_disable()  # one turn's graph fits; energy then runs once per forward
+        enc_ = lambda x: tok.encode(x, add_special_tokens=False)  # noqa: E731
+        think_ids_ = {"open": enc_(THINK_OPEN), "close": enc_(THINK_CLOSE), "after_end": enc_(THINK_AFTER_END),
+                      "end": tok.convert_tokens_to_ids("</think>")}
+        frame_of = lambda n: Image.open(replay / f"{n:06d}.jpg").convert("RGB")  # noqa: E731
+        snap, base_text, trained, jumps = None, None, 0, 0
+
+        def grid_of_frame(img) -> list[int]:
+            return proc.image_processor(images=[img], return_tensors="pt")["image_grid_thw"][0].tolist()
+
+        @torch.no_grad()
+        def slot_source(img, grid) -> torch.Tensor:  # a frame's pooled input, what the next turn's slots read
+            pv = proc.image_processor(images=[img], return_tensors="pt")["pixel_values"].to(a.device)
+            feats = model.model.get_image_features(pv, torch.tensor([grid], device=a.device)).pooler_output[0]
+            return pool_cells(feats.float(), *merged_grid(grid), query.k)
+
+        def jump(by_n: dict) -> dict | None:
+            """The newest actor snapshot newer than the learner's turn whose next two decisions are logged."""
+            mine = -1 if snap is None else snap["n"]
+            for q in sorted(replay.glob("stream_*.pt"), key=lambda q: -int(q.stem.split("_")[1])):
+                n_s = int(q.stem.split("_")[1])
+                if n_s <= mine:
+                    return None
+                if n_s + 1 not in by_n or n_s + 2 not in by_n:
+                    continue
+                try:
+                    s_ = torch.load(q, map_location=a.device, weights_only=True)
+                except (OSError, RuntimeError, EOFError):
+                    continue  # dropped from the ring meanwhile
+                img = frame_of(n_s)
+                s_["grid"] = grid_of_frame(img)
+                if query is not None:
+                    s_["slot_src"] = slot_source(img, s_["grid"])
+                return s_
+            return None
+
+        def turn_input(s_, row):
+            text = base_text
+            if query is not None:  # the previous frame's slots open the turn, as in the actor's stream
+                text = text.replace(USER_TEXT, query.text(s_["grid"]) + USER_TEXT, 1)
+                query.prev = s_["slot_src"]
+            img = frame_of(row["n"])
+            inp, turns_, tids_ = stream_window(model, proc, s_, [row], [img], text, think_ids_, exact_tail=True)
+            return inp, turns_[0], tids_, img
+
+        def drive_of(ids_list, turn) -> tuple[float | None, float | None]:
+            if not ("energy" in drives_set and energy.trace):
+                return None, None
+            runs_ = image_runs(ids_list, image_token, [turn["state"]])
+            d_ = energy_drive(energy.trace, runs_, site_w)
+            g_ = energy_drive(energy.trace_signed, runs_, site_w) if energy.trace_signed else None
+            energy.trace, energy.trace_signed = {}, {}
+            return (d_[0] if d_ else None), (g_[0] if g_ else None)
+
+        while (not a.seconds or time.time() - t_start < a.seconds) and (not a.steps or step < a.steps):
+            if a.probe_every and time.time() - last_probe > a.probe_every:
+                last_probe = time.time()
+                probe()
+            t0 = time.time()
+            rows = read_rows(run / "actor.jsonl", replay)
+            by_n = {r["n"]: r for r in rows}
+            fresh = jump(by_n)
+            if fresh is not None:
+                snap, jumps = fresh, jumps + 1
+                if tether is not None:
+                    tether.reset()
+            if snap is None or snap["n"] + 2 not in by_n:
+                time.sleep(0.05)
+                continue
+            row_t, row_n = by_n[snap["n"] + 1], by_n[snap["n"] + 2]
+            assert not row_t.get("intero_text"), "--per-turn: interoception runs are unsupported"
+            if not row_t.get("sampled") or not row_n.get("sampled"):
+                snap = None  # a turn without logged tokens: the stream cannot be followed; wait for a snapshot
+                continue
+            if base_text is None:
+                base_text = turn_text(proc, system, USER_TEXT,
+                                      PREFILL_REASONING if row_t.get("think_text") else PREFILL_DIRECT)
+            d = dose_now()
+            energy.enabled = d > 0
+            energy.set_dose(cost_scale=d, noise_scale=d)
+            # turn t, with the graph
+            inp, turn, tids, img_t = turn_input(snap, row_t)
+            ids = inp["input_ids"][0]
+            ids_list = ids.tolist()
+            th = turn["think"] if row_t.get("thought") else []
+            keep_act = [p - 1 for p in turn["action"]]
+            keep = torch.tensor(keep_act + [p - 1 for p in th], device=a.device)
+            energy.begin_step(seed=a.seed * 1_000_003 + step, at_rest=False)
+            meter.begin_step()
+            out = model(**inp, output_hidden_states=True, logits_to_keep=keep)
+            hs, logits = out.hidden_states, out.logits[0]
+            del out
+            grid_t = inp["image_grid_thw"][0].tolist()
+            nxt = continue_snapshot(inp["past_key_values"], snap, len(ids_list), int(inp["position_ids"].max()) + 1,
+                                    owed_after(row_t, tok), row_t["n"])
+            nxt["grid"] = grid_t
+            if query is not None:
+                nxt["slot_src"] = query.prev
+            drive_t, gap_t = drive_of(ids_list, turn)
+            energy_aux, energy_kl = energy.aux_loss(), energy.kl_loss()
+            energy.end_step()
+            states_after_t = energy.snapshot_states()
+            # turn t+1, without: targets for turn t
+            with torch.no_grad():
+                inp_n, turn_n, _, _ = turn_input(nxt, row_n)
+                hs_n = model(**inp_n, output_hidden_states=True, logits_to_keep=1).hidden_states
+            drive_n, _ = drive_of(inp_n["input_ids"][0].tolist(), turn_n)
+            energy.load_states(states_after_t, a.device)  # the next step's turn t+1 starts from after t again
+            # rewards for turn t
+            per_drive: dict[str, dict[int, float]] = {}
+            if "energy" in drives_set and drive_t is not None and drive_n is not None:
+                per_drive["energy"] = {0: drive_t - drive_n}  # energy is carried, never reset: no position baseline
+            if episodic is not None:
+                run_t = image_runs(ids_list, image_token, [turn["state"]])[0]
+                run_n = image_runs(inp_n["input_ids"][0].tolist(), image_token, [turn_n["state"]])[0]
+                reps = torch.stack([hs[a.novelty_layer][0, run_t[0]:run_t[1]].mean(0),
+                                    hs_n[a.novelty_layer][0, run_n[0]:run_n[1]].mean(0)]).detach().float()
+                per_drive["episodic"] = {0: episodic(reps, [row_t["n"], row_n["n"]])[1]}
+            rewards = mix(per_drive) if per_drive and all(per_drive.values()) else {}
+            # the prediction of turn t's next frame
+            tres = None
+            if tether is not None:
+                img_run = image_runs(ids_list, image_token, [turn["state"]])[0]
+                img_idx = torch.arange(*img_run, device=a.device)
+                if query is not None:  # the slots opening turn t predict turn t's frame: one turn
+                    slot_run = [r_ for r_ in query.slot_runs(ids_list) if r_[1] <= img_run[0]]
+                    slot_idx = torch.arange(*slot_run[-1], device=a.device) if slot_run else img_idx[:0]
+                    tres = tether.step_slots(hs, slot_idx, img_idx, grid_t, pool=query.k)
+                else:  # frame t's patches predict frame t+1's input: t with the graph, t+1 as the target
+                    run_n = image_runs(inp_n["input_ids"][0].tolist(), image_token, [turn_n["state"]])[0]
+                    tether.reset()
+                    tether.step(hs, img_idx)
+                    tres = tether.step(hs_n, torch.arange(*run_n, device=a.device))
+            # the critic: one transition
+            loss_critic, adv, critic_info = None, {}, {}
+            c_t = hs[-1][0, turn["state"]].detach().float()
+            c_n = hs_n[-1][0, turn_n["state"]].detach().float()
+            if critic is not None and rewards:
+                heads_r = {"energy": rewards[0]}
+                if a.critic_pred and tres is not None:
+                    heads_r["pred"] = tres["pair_skill"]
+                loss_critic, adv0, critic_info = critic.step_one(c_t, heads_r, c_n)
+                adv = {0: adv0} if adv0 is not None else {}
+            elif rewards:
+                adv_mean_var[0] = 0.99 * adv_mean_var[0] + 0.01 * rewards[0]
+                adv_mean_var[1] = 0.99 * adv_mean_var[1] + 0.01 * (rewards[0] - adv_mean_var[0]) ** 2
+                adv = {0: max(-3.0, min(3.0, (rewards[0] - adv_mean_var[0]) / (adv_mean_var[1] ** 0.5 + 1e-6)))}
+            # PPO on turn t's sampled tokens
+            n_act = len(keep_act)
+            act_logits = (output_energy(energy, logits[:n_act, vocab].float(), cols_t) if cols
+                          else logits[:n_act, vocab].float())
+            pos = torch.tensor(turn["action"], device=a.device)
+            tgt = vocab_index[tids[pos]]
+            ok = tgt >= 0
+            allowed = turn_mask(grammar, tgt.tolist()).to(a.device) if grammar is not None else None
+            lp_all, plp = masked_log_probs(act_logits, allowed)
+            if allowed is not None:
+                lp_all = lp_all.clamp(min=-30.0)
+            lp_tok = torch.where(ok, lp_all.gather(1, tgt.clamp(min=0)[:, None])[:, 0],
+                                 torch.zeros_like(tgt, dtype=torch.float))
+            ent = -plp.sum(-1)[ok].mean()
+            loss_pg = torch.zeros((), device=a.device)
+            matched = think_matched = 0
+            sampled, old = row_t.get("sampled"), row_t.get("sampled_logp")
+            if 0 in adv and tids[pos].tolist() == sampled:
+                matched = 1
+                new_lp, old_lp = lp_tok, torch.tensor(old, device=a.device)
+                if th and len(row_t.get("thought_logp") or []) == len(th):
+                    think_matched = 1
+                    lp_th = logits[n_act:][:, think_vocab].float().log_softmax(-1)
+                    new_lp = torch.cat([lp_th.gather(1, think_index[tids[torch.tensor(th, device=a.device)]][:, None])[:, 0],
+                                        new_lp])
+                    old_lp = torch.cat([torch.tensor(row_t["thought_logp"], device=a.device), old_lp])
+                ratio = torch.exp(new_lp - old_lp)
+                loss_pg = -torch.min(ratio * adv[0], ratio.clamp(1 - a.ppo_eps, 1 + a.ppo_eps) * adv[0]).mean()
+            # health
+            pr = participation_ratio(hs[CENTRE][0])
+            lam = dual.lam
+            loss_h = (lam * torch.relu(dual.floor - pr) / dual.floor) if dual.floor else torch.zeros((), device=a.device)
+            share = None
+            if dual_in.enabled:
+                share = input_share(hs, a.tether_chunk).mean()
+                if dual_in.floor:
+                    loss_h = loss_h + dual_in.penalty(share)
+            loss = a.w_pg * loss_pg + a.w_health * loss_h
+            if loss_critic is not None:
+                loss = loss + loss_critic
+            if energy_aux is not None or energy_kl is not None:
+                loss = loss + 0.0 * hs[-1].float().mean()  # the backward reaches every energy site
+            loss_t = None
+            if tres is not None:
+                if a.lr_tether is None:
+                    loss = loss + a.w_tether * tres["tether_loss"]
+                else:
+                    loss_t = a.w_tether * tres["tether_loss"]
+            grad_norm, grad_norm_t = apply_update(loss, loss_t)
+            shares = energy.setpoint_shares() if energy_aux is not None else {}
+            dzs = meter.after_update()
+            del hs, hs_n, logits, loss, loss_t
+            step += 1
+            trained += 1
+            dual.update(float(pr))
+            if share is not None:
+                share_now[0] = float(share)
+                dual_in.update(float(share))
+            synced, ret, _ = finish_step()
+            snap = nxt
+            row = {"t": round(time.time(), 3), "step": step, "per_turn": True, "turn": row_t["n"],
+                   "newest_decision": rows[-1]["n"], "behind": rows[-1]["n"] - row_n["n"], "jumps": jumps,
+                   "reward_mean": round(rewards[0], 4) if rewards else None,
+                   **({f"reward_{k}": round(v[0], 4) for k, v in per_drive.items() if v}),
+                   "logp_mean": round(float(lp_tok[ok].mean()), 3), "loss_pg": round(float(loss_pg), 4),
+                   "ppo_turns": matched, "think_turns": think_matched, "pr": round(float(pr), 3),
+                   "floor": dual.floor, "lam": round(lam, 4), "ent": round(float(ent), 4), "dose": round(d, 4),
+                   "energy_changed": energy.changed_count() if d > 0 else 0,
+                   "energy_intervened": energy.intervened_count() if d > 0 else 0,
+                   **({"energy_aux": round(float(energy_aux), 3)} if energy_aux is not None else {}),
+                   **({"energy_kl": round(float(energy_kl), 4)} if energy_kl is not None else {}),
+                   **({"energy_gap": round(gap_t, 4)} if gap_t is not None else {}),
+                   **({"sp_share_max": round(max(shares.values()), 3)} if shares else {}),
+                   **({"dz_max": round(max(dzs.values()), 4)} if dzs else {}),
+                   **({"critic_loss": round(float(loss_critic), 4)} if loss_critic is not None else {}),
+                   **{f"critic_{h}_{k}": v for h, d_ in critic_info.items() for k, v in d_.items()},
+                   "grad_norm": round(grad_norm, 3),
+                   **({"grad_norm_tether": round(grad_norm_t, 3)} if grad_norm_t is not None else {}),
+                   "tokens": len(ids_list), "seconds": round(time.time() - t0, 3), "synced": synced,
+                   "gpu_gib": round(torch.cuda.max_memory_allocated(a.device) / 2**30, 2), **ret}
+            if drive_t is not None:
+                row["drive"] = [round(drive_t, 4), round(drive_n, 4) if drive_n is not None else None]
+            if tres is not None:
+                row.update({k: tres[k] for k in ("tether_mse", "tether_copy_mse", "tether_chunk_mse",
+                                                 "tether_chunk_copy_mse", "tether_top_mse", "tether_top_copy_mse",
+                                                 "tether_raw_copy_mse", "pair_skill") if k in tres})
+                row["query_pool"] = query.k if query is not None else 0
+            if share is not None:
+                row["share"] = round(float(share), 4)
+            with open(log_path, "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+            if step <= 3 or step % 50 == 0:
+                print(json.dumps(row), flush=True)
+
     print(json.dumps({"arm": a.arm, "dose": a.dose, "lora_params": sum(p.numel() for p in lora.parameters()),
                       "direct_params": sum(p.numel() for p in direct.values())}), flush=True)
 
-    while (not a.seconds or time.time() - t_start < a.seconds) and (not a.steps or step < a.steps):
+    adv_mean_var = [0.0, 1.0]  # --per-turn without a critic: the reward's running mean and variance
+    if a.per_turn:
+        run_per_turn()
+    while not a.per_turn and (not a.seconds or time.time() - t_start < a.seconds) and (not a.steps or step < a.steps):
         if a.probe_every and time.time() - last_probe > a.probe_every:
             last_probe = time.time()
             probe()
@@ -788,55 +1147,7 @@ def main() -> None:
 
         if loss_nov is not None and not warm:
             loss = loss + loss_nov  # trains the RND predictor only (its input is detached)
-        opt.zero_grad(set_to_none=True)
-        meter.before_update()
-        grad_norm_t = None
-        if loss_t is not None:
-            # both gradients at the current weights, then each optimizer steps on its own
-            shared = tether_params
-            energy.inject = False  # energy's gradients go in once, with the policy's backward below
-            try:
-                g_t = torch.autograd.grad(loss_t, shared, retain_graph=loss.requires_grad, allow_unused=True)
-            finally:
-                energy.inject = True
-            if loss.requires_grad:
-                loss.backward()
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(
-                [p for g in opt.param_groups for p in g["params"]], a.clip)) if loss.requires_grad else 0.0
-            if loss.requires_grad:
-                opt.step()
-            for p in shared:
-                p.grad = None
-            for p, g in zip(shared, g_t):
-                p.grad = g
-            grad_norm_t = float(torch.nn.utils.clip_grad_norm_(shared, a.clip))
-            if opt_t is not None:
-                opt_t.step()
-                opt_t.zero_grad(set_to_none=True)
-            else:  # shared preconditioning: the policy optimizer's second moment, no new state
-                with torch.no_grad():
-                    beta2 = opt.param_groups[0]["betas"][1]
-                    for p in shared:
-                        if p.grad is None:
-                            continue
-                        st = opt.state.get(p, {})
-                        v = st.get("exp_avg_sq")
-                        # never below the tether gradient's own size: where the policy's second moment is
-                        # ~0 (no policy gradient yet, e.g. warm-up) the step would explode; this caps each
-                        # element's step at lr (a sign step), and real policy statistics set the scale
-                        if v is None:
-                            denom = p.grad.abs() + 1e-8
-                        else:
-                            denom = torch.maximum((v / (1 - beta2 ** float(st["step"]))).sqrt(), p.grad.abs()) + 1e-8
-                        p.add_(p.grad / denom, alpha=-tether_lr[id(p)])
-                        p.grad = None
-        elif loss.requires_grad:
-            loss.backward()
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(
-                [p for g in opt.param_groups for p in g["params"]], a.clip))
-            opt.step()
-        else:
-            grad_norm = 0.0
+        grad_norm, grad_norm_t = apply_update(loss, loss_t)
         shares = energy.setpoint_shares() if energy_aux is not None else {}
         dzs = meter.after_update()
         energy.end_step()
@@ -847,34 +1158,7 @@ def main() -> None:
             dual_in.update(float(share))
         if bored is not None and res["mi"] is not None:
             bored.update(r_mean)
-        synced = None
-        ret = returner.apply() if returner is not None else {}  # between steps: the base = the actor's weights
-        if publisher is not None:  # warm-up too: a merge needs its epoch's final adapters published
-            # every step: the adapters as they are now (before a merge: also that epoch's final adapters)
-            publisher.publish(final=step % a.merge_every == 0)
-            synced = f"lora_{publisher.seq}"
-        if step % a.merge_every == 0:
-            changed = lora.merge()
-            reset_adam_state(opt, list(lora.parameters()))
-            if opt_t is not None:
-                reset_adam_state(opt_t, list(lora.parameters()))
-            renormed = 0
-            if band is not None:
-                moved, renormed = band.step()
-                changed = sorted(set(changed) | set(moved))
-            if publisher is not None:
-                publisher.publish()  # the new epoch: B = 0, A redrawn
-                synced = f"lora_{publisher.seq}"
-            else:
-                path = sync.write(changed + list(direct), meta={"step": step})
-                synced = path.name if path else None
-            actor_dose = dose_now() if a.actor_dose is None else a.actor_dose
-            write_atomic(run / "dose.json", json.dumps({"dose": actor_dose, "step": step}))
-        if time.time() - last_ckpt > a.checkpoint_every:
-            last_ckpt = time.time()
-            ck = run / "checkpoints"
-            ck.mkdir(exist_ok=True)
-            torch.save({n: t.detach().cpu().half() for n, t in synced_tensors.items()}, ck / f"step_{step:06d}.pt")  # cast on the CPU, not the P40
+        synced, ret, renormed = finish_step()
         row = {"t": round(time.time(), 3), "step": step, "warm": warm, "decision_end": win[-1]["n"],
                "newest_decision": rows[-1]["n"], "mi": None if res["mi"] is None else round(float(res["mi"]), 4),
                "reward_mean": round(r_mean, 4), "logp_mean": round(float(lps.mean()), 3),
