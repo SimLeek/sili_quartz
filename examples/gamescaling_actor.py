@@ -196,6 +196,9 @@ def main():
                          "a sweep every ~220 decisions, ~10 packets behind)")
     ap.add_argument("--lora-max-share", type=float, default=0.05,
                     help="--lora-pace: merge time at most this share of a decision (the decision-rate guarantee)")
+    ap.add_argument("--weight-return", action="store_true",
+                    help="--lora-sync: send each merged row block (fp16, with the adapter it includes) back to the "
+                         "trainer (its --weight-return), so it trains on the weights played here")
     ap.add_argument("--lora-rounding", choices=("compensated", "stochastic"), default="compensated",
                     help="--lora-sync: compensated keeps each fp16 weight's rounding remainder (+2 B/weight on the "
                          "actor GPU, error < half an ulp for good); stochastic: unbiased, error grows per merge")
@@ -289,6 +292,7 @@ def main():
         assert a.replay_dir, "--lora-sync finds the trainer's adapters by the run name (--replay-dir's parent)"
         tied_ = {"lm_head.weight", "model.language_model.embed_tokens.weight"}
         lora_applier = LoraApplier(policy.model, lora_sync_dir(a.replay_dir.parent.name), rounding=a.lora_rounding,
+                                   return_weights=a.weight_return,
                                    on_applied=lambda name: policy.decoder.refresh_head() if name in tied_ else None)
 
         def lora_budget() -> float:
@@ -383,6 +387,8 @@ def main():
                 row["lora_unit_ms"] = round(lora_applier.unit_s * 1000, 3)
                 row["lora_packet_s"] = round(lora_applier.packet_s, 2)
                 row["lora_sweeps"] = lora_applier.sweeps
+                if a.weight_return:
+                    row["lora_returned"] = lora_applier.returned
             if energy is not None:
                 row["dose"] = dose if a.intero_dose is None else a.intero_dose
             if a.intero:

@@ -130,3 +130,56 @@ def test_paced_budget_fits_a_sweep_in_one_packet(tmp_path):
     assert units == 2  # two matrices, each one row block
     assert abs(app.paced_budget(0.4, 0.01, 0.0) - units * 0.002 * 0.4 / 0.01) < 1e-12
     assert app.paced_budget(0.4, 9.0, 0.003) == 0.003
+
+
+def test_weight_return_sets_the_learner_base_to_the_played_weights(tmp_path, monkeypatch):
+    """The actor (fp16) returns its merged row blocks while it lags, including across missed merges; after
+    each return the learner's effective weight (base + adapter) moves only by the actor's rounding
+    (the formula accounts for the adapters the actor has or has not merged: a wrong or missing term moves
+    it by a whole adapter, tens of thousands of ulps when the finals were views), and once the actor has
+    merged everything the learner plays exactly the actor's weights."""
+    import sili_quartz.rl.lora_sync as ls
+    from sili_quartz.rl.lora_sync import WeightReturn
+
+    monkeypatch.setattr(ls, "ROW_BLOCK", 64)
+    torch.manual_seed(0)
+    actor = Tiny().half()
+    learner = copy.deepcopy(actor).float()
+    lora = ContinualLoRA({"a": learner.a, "b": learner.b}, rank=4)
+    pub = LoraPublisher(lora, {"norm": learner.norm}, tmp_path)
+    app = LoraApplier(actor, tmp_path, background=False, return_weights=True)
+    ret = WeightReturn(lora, pub, tmp_path, background=False)
+    applied = 0
+    prev = {n: getattr(actor, n).weight.float().clone() for n in ("a", "b")}
+    for step in range(1, 30):
+        train_step(lora, learner)
+        merge = step % 5 == 0
+        pub.publish(final=merge)
+        if merge:
+            lora.merge()
+            pub.publish()
+        if step % 7 != 0 and not 14 <= step <= 21:  # the actor lags through two merges
+            app.poll()
+            app.step(min_units=2)
+        app.returner.flush()
+        ret.poll()
+        before = {n: effective(learner, lora, n).clone() for n in ("a", "b")}
+        info = ret.apply()
+        applied += info["ret_blocks"]
+        for n in ("a", "b"):
+            # the learner takes the played fp16 weight, not the actor's remainder R: a returned row moves by
+            # R(at its previous merge) - R(now), at most half an ulp at each of the two magnitudes
+            played = getattr(actor, n).weight.float()
+            bound = 0.5 * (ulp16(prev[n]) + ulp16(played)) * 1.01
+            moved = (effective(learner, lora, n) - before[n]).abs()
+            ok = (played.abs() > 1e-2) & (prev[n].abs() > 1e-2)
+            assert (moved <= bound)[ok].all(), (step, n, (moved / bound)[ok].max())
+            prev[n] = played.clone()
+    assert applied > 10 and ret.skipped == 0
+    app.poll()
+    app.drain()
+    app.returner.flush()
+    ret.poll()
+    ret.apply()
+    for n in ("a", "b"):
+        assert torch.allclose(effective(learner, lora, n), getattr(actor, n).weight.float(), atol=1e-6)

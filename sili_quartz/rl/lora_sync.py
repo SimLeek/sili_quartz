@@ -26,6 +26,18 @@ merges per matrix). A matrix keeps
 the target it started with until all its row blocks are done; the full model refreshes every
 (units / blocks per decision) decisions. Directly trained parameters (norms, biases, ...) are copied
 whole from each new packet (absolute values, ~0.5 M numbers).
+
+Weight return (actor -> learner, `return_weights=True` / `WeightReturn`): the actor's merged weights are what
+it plays (fp16, rounded), so the learner trains its adapters on those. After merging a row block the actor
+writes it back (fp16, with the adapter it merged: epoch e', A', B'[rows]) to SYNC_DIR/back/, one file per
+block, newest wins. Between optimizer steps the learner (epoch E, fp32) sets its base rows to
+
+    W_base = W_actor - scale * B' A'                                   (e' == E)
+    W_base = W_actor + scale * ( [B_f(e') A_f(e') - B' A'] + sum_{e'<e<E} B_f(e) A_f(e) )    (e' < E)
+
+so its effective weight W_base + scale * B A is the actor's played weight plus the update the actor has
+not merged yet. The size of each correction, |W_base(new) - W_base(old)|, is the actor-learner drift,
+measured all the time. Amortized like the merges: one row block (~8 MB fp16) at a time on both sides.
 """
 
 from __future__ import annotations
@@ -38,6 +50,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+KEEP_FINALS = 16  # epochs of final adapters the learner keeps for returned blocks (older blocks are skipped)
 ROW_BLOCK = 4_000_000  # weights per merge unit (the head, 248k x 1024, is ~64 units)
 MANTISSA = {torch.float16: 10, torch.bfloat16: 7}
 MIN_EXP = {torch.float16: -14, torch.bfloat16: -126}
@@ -78,13 +91,15 @@ class LoraPublisher:
             p.unlink()
         self.names = {name.replace(".", "_"): name for name in lora.targets}
         self.seq = 0
+        self.finals: dict[int, dict] = {}  # epoch -> final packet (WeightReturn needs the recent ones)
 
     @torch.no_grad()
     def packet(self) -> dict:
         return {"seq": self.seq, "epoch": self.lora.merges, "scale": self.lora.scale, "names": self.names,
-                "A": {k: v.detach().float().cpu() for k, v in self.lora.A.items()},
-                "B": {k: v.detach().float().cpu() for k, v in self.lora.B.items()},
-                "direct": {n: p.detach().float().cpu() for n, p in self.direct.items()}}
+                # copies, never views of the live tensors (kept as finals; merge() zeroes B and redraws A in place)
+                "A": {k: v.detach().to("cpu", torch.float32, copy=True) for k, v in self.lora.A.items()},
+                "B": {k: v.detach().to("cpu", torch.float32, copy=True) for k, v in self.lora.B.items()},
+                "direct": {n: p.detach().to("cpu", torch.float32, copy=True) for n, p in self.direct.items()}}
 
     def publish(self, final: bool = False) -> None:
         """The current adapters as the live packet; final=True also keeps them as this epoch's final
@@ -93,6 +108,9 @@ class LoraPublisher:
         pkt = self.packet()
         if final:
             _save_atomic(pkt, self.dir / f"final_{pkt['epoch']:05d}.pt")
+            self.finals[pkt["epoch"]] = pkt
+            for e in [e for e in self.finals if e < pkt["epoch"] - KEEP_FINALS]:
+                del self.finals[e]
         _save_atomic(pkt, self.dir / "live.pt")
 
 
@@ -100,8 +118,11 @@ class LoraApplier:
     """Actor side: merges the learner's adapters into `model`'s weights in place, a row block at a time."""
 
     def __init__(self, model: nn.Module, sync_dir: Path, on_applied=None, background: bool = True,
-                 generator: torch.Generator | None = None, rounding: str = "compensated"):
+                 generator: torch.Generator | None = None, rounding: str = "compensated",
+                 return_weights: bool = False):
         assert rounding in ("compensated", "stochastic"), rounding
+        self.returner = _BlockWriter(Path(sync_dir) / "back") if return_weights else None
+        self.returned = 0
         self.rounding = rounding
         self.resid: dict[int, torch.Tensor] = {}  # id(param) -> rounding remainder (compensated, half dtypes)
         self.unit_s = 0.0  # running mean seconds per merge unit (GPU work included)
@@ -164,6 +185,8 @@ class LoraApplier:
 
     def stop(self) -> None:
         self._stop.set()
+        if self.returner is not None:
+            self.returner.stop()
 
     # -- merging -------------------------------------------------------------------------------
     @torch.no_grad()
@@ -238,6 +261,12 @@ class LoraApplier:
             p[rows] = w
         else:
             p[rows] = stochastic_round(p[rows].float() + j["scale"] * d, p.dtype, self.gen)
+        if self.returner is not None:  # the played rows back to the learner, with the adapter they include
+            E, A, B, seq = j["target"]
+            self.returner.put(j["key"], rows.start, {"key": j["key"], "row0": rows.start, "epoch": E, "seq": seq,
+                                                     "W": p[rows].detach().to("cpu", copy=True), "A": A,
+                                                     "B": B[rows].clone()})
+            self.returned += 1
         j["row"] = rows.stop
         if j["row"] >= p.shape[0]:
             E, A, B, seq = j["target"]
@@ -305,3 +334,125 @@ class LoraApplier:
         if self.live is None or not self.applied_seq:
             return None
         return self.live["seq"] - min(self.applied_seq.get(k, 0) for k in self.keys)
+
+
+class _BlockWriter:
+    """Background writer of returned row blocks (newest per block wins; the decision loop never waits on disk)."""
+
+    def __init__(self, out_dir: Path):
+        self.dir = Path(out_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.pending: dict[tuple[str, int], dict] = {}
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self._stop = threading.Event()
+        self.written = 0
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def put(self, key: str, row0: int, blk: dict) -> None:
+        with self.lock:
+            self.pending[(key, row0)] = blk
+        self.wake.set()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.wake.wait(0.2)
+            self.wake.clear()
+            self.flush()
+
+    def flush(self) -> None:
+        while True:
+            with self.lock:
+                if not self.pending:
+                    return
+                (key, row0), blk = self.pending.popitem()
+            _save_atomic(blk, self.dir / f"{key}__{row0:09d}.pt")
+            self.written += 1
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.wake.set()
+        self._thread.join(timeout=5)
+        self.flush()
+
+
+class WeightReturn:
+    """Learner side of the weight return: loads the actor's returned row blocks in the background and, on
+    `apply()` (between optimizer steps), sets the learner's base rows from them (see the module docstring)."""
+
+    def __init__(self, lora, publisher: LoraPublisher, sync_dir: Path, background: bool = True):
+        self.lora, self.pub = lora, publisher
+        self.dir = Path(sync_dir) / "back"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        for f in self.dir.glob("*.pt*"):
+            f.unlink()
+        self.weights = {name.replace(".", "_"): lin.weight for name, lin in lora.targets.items()}
+        self.pending: dict[tuple[str, int], tuple[float, dict]] = {}
+        self.lock = threading.Lock()
+        self.applied = self.skipped = 0
+        self._stop = threading.Event()
+        self._thread = None
+        if background:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.poll()
+            except (OSError, RuntimeError, EOFError):
+                pass
+            self._stop.wait(0.1)
+
+    def poll(self) -> None:
+        for f in self.dir.glob("*.pt"):
+            claimed = f.with_name(f.name + ".claimed")
+            try:
+                os.replace(f, claimed)  # claim it: a newer block written meanwhile gets its own file
+                t = claimed.stat().st_mtime
+                blk = torch.load(claimed, map_location="cpu", weights_only=False)
+                claimed.unlink()
+            except (OSError, RuntimeError, EOFError):
+                continue
+            with self.lock:
+                self.pending[(blk["key"], blk["row0"])] = (t, blk)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    @torch.no_grad()
+    def apply(self) -> dict:
+        """Set the base rows of every pending block. Returns counts, the drift measure (correction norm over
+        the base rows' norm, and over the live adapter's norm on those rows) and the blocks' mean age."""
+        t0 = time.perf_counter()
+        with self.lock:
+            items, self.pending = list(self.pending.values()), {}
+        E, s = self.lora.merges, self.lora.scale
+        corr2 = base2 = adapt2 = 0.0
+        ages, now, n = [], time.time(), 0
+        for t, blk in items:
+            key, e = blk["key"], blk["epoch"]
+            W = self.weights.get(key)
+            if W is None or e > E or any(x not in self.pub.finals for x in range(e, E)):
+                self.skipped += 1
+                continue
+            dev = W.device
+            rows = slice(blk["row0"], blk["row0"] + blk["W"].shape[0])
+            new = blk["W"].to(dev, torch.float32) - s * (blk["B"].to(dev) @ blk["A"].to(dev))
+            for x in range(e, E):  # epochs merged into the learner's base since: their final adapters
+                f = self.pub.finals[x]
+                new += s * (f["B"][key][rows].to(dev) @ f["A"][key].to(dev))
+            old = W[rows]
+            corr2 += float((new - old.float()).pow(2).sum())
+            base2 += float(old.float().pow(2).sum())
+            adapt2 += float((s * (self.lora.B[key][rows] @ self.lora.A[key])).pow(2).sum())
+            W[rows] = new.to(W.dtype)
+            ages.append(now - t)
+            n += 1
+        self.applied += n
+        return {"ret_blocks": n, "ret_skipped": self.skipped,
+                "ret_corr_rel": round((corr2 / base2) ** 0.5, 7) if base2 else None,
+                "ret_corr_vs_adapter": round((corr2 / adapt2) ** 0.5, 4) if adapt2 else None,
+                "ret_age_s": round(sum(ages) / len(ages), 2) if ages else None,
+                "ret_s": round(time.perf_counter() - t0, 3)}

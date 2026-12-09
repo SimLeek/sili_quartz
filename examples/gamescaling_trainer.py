@@ -194,6 +194,10 @@ def main() -> None:
                          "step through /dev/shm (sili_quartz/rl/lora_sync.py); the actor (its --lora-sync) merges "
                          "them layer by layer in its idle time, keeping its decision rate. Replaces the merged-weight "
                          "packets (--sync-dir) sent every --merge-every steps")
+    ap.add_argument("--weight-return", action="store_true",
+                    help="--lora-sync: take the actor's played weights back (row blocks, fp16, as it merges them; its "
+                         "--weight-return) and set the base under the adapters from them between steps, so the "
+                         "adapters train on exactly the weights the actor plays; logs the correction (= drift)")
     ap.add_argument("--stream-state", action="store_true",
                     help="start each window from the actor's saved carried state (needs the actor's "
                          "--stream-snapshot-every): the window is the exact token stream the actor fed after the "
@@ -486,6 +490,12 @@ def main() -> None:
         assert band is None, "--lora-sync sends adapters; --renorm's row moves are not adapters"
         publisher = LoraPublisher(lora, direct, lora_sync_dir(run.name))
         publisher.publish()  # epoch 0, the starting adapters
+    returner = None
+    if a.weight_return:
+        from sili_quartz.rl.lora_sync import WeightReturn
+
+        assert publisher is not None, "--weight-return needs --lora-sync"
+        returner = WeightReturn(lora, publisher, lora_sync_dir(run.name))
     assert not (a.online and a.stream_state), "--online takes the newest window; --stream-state picks saved states"
     last_end = None  # --online: the newest decision of the last trained window
 
@@ -838,6 +848,7 @@ def main() -> None:
         if bored is not None and res["mi"] is not None:
             bored.update(r_mean)
         synced = None
+        ret = returner.apply() if returner is not None else {}  # between steps: the base = the actor's weights
         if publisher is not None:  # warm-up too: a merge needs its epoch's final adapters published
             # every step: the adapters as they are now (before a merge: also that epoch's final adapters)
             publisher.publish(final=step % a.merge_every == 0)
@@ -894,7 +905,7 @@ def main() -> None:
                **{f"critic_{h}_{k}": v for h, d in critic_info.items() for k, v in d.items()},
                "grad_norm": round(grad_norm, 3), **({"grad_norm_tether": round(grad_norm_t, 3)} if grad_norm_t is not None else {}),
                "tokens": int(ids.numel()), "seconds": round(time.time() - t0, 2), "synced": synced,
-               "gpu_gib": round(torch.cuda.max_memory_allocated(a.device) / 2**30, 2)}
+               "gpu_gib": round(torch.cuda.max_memory_allocated(a.device) / 2**30, 2), **ret}
         if tres is not None:
             row["tether_mse"] = round(tres["tether_mse"], 4)
             row["tether_copy_mse"] = round(tres["tether_copy_mse"], 4)
