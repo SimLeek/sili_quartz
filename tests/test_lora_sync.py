@@ -183,38 +183,3 @@ def test_weight_return_sets_the_learner_base_to_the_played_weights(tmp_path, mon
     ret.apply()
     for n in ("a", "b"):
         assert torch.allclose(effective(learner, lora, n), getattr(actor, n).weight.float(), atol=1e-6)
-
-
-def test_stream_mode_merges_in_the_background_and_defers_callbacks(tmp_path):
-    """--lora-stream: a worker thread merges continuously (no step() calls from the decision loop); the actor
-    still ends exactly at the learner's weights, and on_applied only runs from run_deferred()."""
-    import time as _time
-
-    torch.manual_seed(0)
-    actor = Tiny()
-    learner = copy.deepcopy(actor)
-    lora = ContinualLoRA({"a": learner.a, "b": learner.b}, rank=4)
-    pub = LoraPublisher(lora, {"norm": learner.norm}, tmp_path)
-    called = []
-    app = LoraApplier(actor, tmp_path, background=False, on_applied=called.append)
-    app.start_stream(max_duty=1.0, row_block=64)
-    for step in range(1, 13):
-        train_step(lora, learner)
-        merge = step % 4 == 0
-        pub.publish(final=merge)
-        if merge:
-            lora.merge()
-            pub.publish()
-        app.poll()
-        _time.sleep(0.02)
-    app.poll()
-    deadline = _time.time() + 10
-    while (app.lag() != 0 or app.job is not None) and _time.time() < deadline:
-        _time.sleep(0.01)
-    assert not called  # deferred: nothing ran on the worker thread
-    assert app.run_deferred() > 0 and called
-    app.stop()
-    app.drain()
-    for name in ("a", "b"):
-        assert torch.allclose(getattr(actor, name).weight, effective(learner, lora, name), atol=1e-5)
-    assert app.busy_s > 0 and app.units_done > 0

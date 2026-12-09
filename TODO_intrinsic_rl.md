@@ -239,11 +239,17 @@ decoder; none forced by the grammar, 6 near-certain).
       0 skipped, correction 1.3-2.5e-4 of |W| per step (0.13-0.35 of the learned adapter change: the fp16
       floor), ret_s ~1 s of the ~9.8 s trainer step, interval 0.418, lag median 2 (max 12), drift 0.12
       (max 0.17). L_ONW (2 h) queued after L_ON.
-- [x] **Stream mode** (`e0b4ddc`, actor `--lora-stream`): a worker thread merges 1M-weight blocks on its own
-      CUDA stream beside the decisions. ONC_smoke (15 min, = ONW + stream): interval 0.428, reaction 0.425
-      (ONW 0.401), lag median 2 (max 7), drift 0.14 (max 0.19), duty 0.17-0.19 of the 0.2 cap (wall time
-      per 3-5 ms block, 4x the blocks returned): no faster than merging before each decision. Kept as an
-      option; the default stays pre-decision merging.
+- [x] ~~**Stream mode**~~ (`e0b4ddc`, reverted): a worker thread merged 1M-weight blocks on its own CUDA
+      stream beside the decisions, to hide the ~20 ms pre-decision merge. ONC_smoke (15 min, = ONW +
+      stream): interval 0.428, reaction 0.425 (ONW 0.401), lag median 2 (max 7), drift 0.14 (max 0.19),
+      the thread busy 0.17-0.19 of wall time against a 0.2 cap (3-5 ms per block where ~0.5 ms was
+      expected, 4x the blocks returned). It bought no speed and likely cost some. Probable causes (not
+      profiled): a second CUDA stream on one GPU interleaves rather than adds compute, the worker's Python
+      contends for the GIL with the decision loop, and each returned block's d2h copy waits on the GPU.
+      These hold on any single NVIDIA GPU with a Python actor, so it was deleted rather than kept as an option.
+      Revisit for the C++ actor: no GIL there, and returned blocks can go through pinned async copies, which
+      leaves only the GPU sharing; the merge's own GPU time is small (~3% of wall time by the sweep cost),
+      so it may then pay. Profile the GPU time of merge vs decision first.
 - Measured sync costs (LSB, P40 fp32 -> 2060 fp16, 187 matrices, 28.3 MB): d2h 9.5 ms, /dev/shm round
   trip 31 ms, h2d 1.1 ms (fp16); merge on the actor 153 ms per full sweep round-to-nearest, 516 ms with
   stochastic rounding (bench version), 4.4 / 14.9 ms per layer: ~8x the predicted 15-20 ms, the merge

@@ -130,10 +130,6 @@ class LoraApplier:
         self.params = dict(model.named_parameters(remove_duplicate=False))
         self.dir = Path(sync_dir)
         self.on_applied = on_applied  # on_applied(param name) after a matrix is fully merged
-        self.row_block = ROW_BLOCK
-        self.deferred: list[str] = []  # stream mode: on_applied names for run_deferred()
-        self._worker = None
-        self.busy_s = 0.0  # stream mode: worker time spent merging (GPU work included)
         self.gen = generator
         self.live: dict | None = None
         self.finals: dict[int, dict] = {}
@@ -189,10 +185,6 @@ class LoraApplier:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._worker is not None:
-            self._worker.join(timeout=10)
-            self._worker = None
-            self.run_deferred()
         if self.returner is not None:
             self.returner.stop()
 
@@ -230,7 +222,7 @@ class LoraApplier:
         dev = p.device
         parts = [(B.to(dev), A.to(dev), s) for B, A, s in parts]
         return {"key": key, "name": name, "param": p, "parts": parts, "row": 0,
-                "rows": max(1, self.row_block // p.shape[1]), "target": (E, live["A"][key], live["B"][key], live["seq"]),
+                "rows": max(1, ROW_BLOCK // p.shape[1]), "target": (E, live["A"][key], live["B"][key], live["seq"]),
                 "scale": live["scale"]}
 
     @torch.no_grad()
@@ -284,22 +276,15 @@ class LoraApplier:
             self.job = None
             self._drop_finals()
             if self.on_applied is not None:
-                if self._worker is not None:  # stream mode: the decision loop runs it between decisions
-                    with self.lock:
-                        self.deferred.append(j["name"])
-                else:
-                    self.on_applied(j["name"])
+                self.on_applied(j["name"])
         return True
 
     def _drop_finals(self) -> None:
         if not self.state or len(self.state) < len(self.keys):
             return
         lowest = min(s[0] for s in self.state.values())
-        with self.lock:  # the loader thread adds finals meanwhile
-            old = [e for e in self.finals if e < lowest]
-            for e in old:
-                del self.finals[e]
-        for e in old:
+        for e in [e for e in self.finals if e < lowest]:
+            del self.finals[e]
             try:
                 (self.dir / f"final_{e:05d}.pt").unlink()
             except OSError:
@@ -325,16 +310,11 @@ class LoraApplier:
 
     def total_units(self) -> int:
         """Merge units in one full sweep (every adapted matrix once)."""
-        live = self.live
-        if live is None:
+        if self.live is None:
             return 0
-        if getattr(self, "_units_cache", (None, 0))[0] == (live["seq"], self.row_block):
-            return self._units_cache[1]
-        n = sum(-(-self.params[live["names"][k] + ".weight"].shape[0]
-                  // max(1, self.row_block // self.params[live["names"][k] + ".weight"].shape[1]))
-                for k in live["A"])
-        self._units_cache = ((live["seq"], self.row_block), n)
-        return n
+        return sum(-(-self.params[self.live["names"][k] + ".weight"].shape[0]
+                     // max(1, ROW_BLOCK // self.params[self.live["names"][k] + ".weight"].shape[1]))
+                   for k in self.live["A"])
 
     def paced_budget(self, decision_s: float, packet_s: float, floor_s: float) -> float:
         """Merge time per decision that finishes a full sweep within one packet interval (so the actor's
@@ -343,58 +323,6 @@ class LoraApplier:
         if not self.unit_s or not packet_s:
             return floor_s
         return max(floor_s, self.total_units() * self.unit_s * decision_s / packet_s)
-
-    # -- stream mode: merging continuously beside the decisions -------------------------------
-    def start_stream(self, max_duty: float = 0.2, row_block: int = 1_000_000) -> None:
-        """Merge in a background thread on its own CUDA stream, overlapping the decisions instead of
-        taking time before each one. Paced to one full sweep per learner step (packet interval), never
-        busier than max_duty of wall time. Smaller row blocks (1 M weights: ~0.5 ms, ~16 MB of fp32
-        temporaries) keep it continuous and light on the actor GPU's memory. on_applied is deferred:
-        call run_deferred() from the decision loop (the tied head's refresh touches the decoder's graph)."""
-        self.row_block = row_block
-        dev = next((p.device for p in self.params.values() if p.is_cuda), None)
-        self._stream = torch.cuda.Stream(device=dev) if dev is not None else None
-        self._max_duty = max_duty
-        self._worker = threading.Thread(target=self._stream_loop, daemon=True)
-        self._worker.start()
-
-    def _stream_loop(self) -> None:
-        import contextlib
-
-        ctx = torch.cuda.stream(self._stream) if self._stream is not None else contextlib.nullcontext()
-        with ctx:
-            while not self._stop.is_set():
-                t0 = time.perf_counter()
-                try:
-                    did = self._unit()
-                except (RuntimeError, KeyError) as e:  # a packet replaced mid-read; next round
-                    print(f"lora stream: {e!r}", flush=True)
-                    did = False
-                if not did:
-                    self._stop.wait(0.02)
-                    continue
-                if self._stream is not None:  # wait for the GPU without holding the GIL in a spin
-                    ev = torch.cuda.Event()
-                    ev.record(self._stream)
-                    while not ev.query():
-                        time.sleep(0.0003)
-                dt = time.perf_counter() - t0
-                self.busy_s += dt
-                self.units_done += 1
-                self.unit_s += (dt - self.unit_s) * (1.0 / min(self.units_done, 200))
-                # pace: a sweep per packet interval (a little faster, to catch up), duty at most max_duty
-                rest = dt * (1.0 / self._max_duty - 1.0)
-                if self.packet_s and self.live is not None:
-                    rest = max(rest, 0.8 * self.packet_s / max(1, self.total_units()) - dt)
-                self._stop.wait(rest)
-
-    def run_deferred(self) -> int:
-        """Stream mode: run the deferred on_applied calls (from the decision loop, between decisions)."""
-        with self.lock:
-            names, self.deferred = self.deferred, []
-        for n in names:
-            self.on_applied(n)
-        return len(names)
 
     def drain(self) -> None:
         """Merge until every matrix holds the newest packet (tests, shutdown)."""
