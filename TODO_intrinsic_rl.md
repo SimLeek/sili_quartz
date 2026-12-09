@@ -12,6 +12,26 @@ Runs go through `tools/run_queue.py` (`~/runs/queue.json` on the training machin
 Runs are 2 h each by default (the defaults below); several can be queued and any
 new arm can be slotted in after the run in progress.
 
+## Run plan (queued 2026-12-08, snapshot 4067900; ~4-5 days on Bee)
+
+Order, each live run 2 h through `train_session3.sh`, one after another, all after the new-defaults
+smoke test (DEF_smoke, 10 min offline on B1c's replay):
+1. **RPT_G0** (merge-blocking): `tools/report.py` on B1c x3, R2 x4, U1, W1, W2, R2e, R5, last
+   checkpoints. Gives the noise floor, W1 against B1c (closes "Code changes"), the first real report
+   and eval suite (closes "Evaluation"), and the unread U1 / R2e / R5 readings.
+2. **G1, new defaults** (N1 x3): R2's configuration with the 2026-12-08 defaults: setpoint 0.03 per
+   token (R2 ran at 1e-5 summed = 0.027), both KLs at 0.05 (R2: none), wake 1e-2, step meter.
+   Against R2 x4 this is the KLs' effect; the three repeats are the new noise floor.
+3. **G2, energy arms** (two seeds each): KL off / population only / per-unit only; setpoint 0.01 and
+   0.1 per token; step trust 0.07; wake off; dose fixed:16 and fixed:66.
+4. **G3**: uniform tether weighting (U1) and energy to the critic only (R2e) on the new defaults,
+   two seeds each.
+5. **RPT_G123** (new runs + R2 x4) and **RPT_G0_all** (every checkpoint, curves).
+Differences between arms are only the listed flag (same snapshot, dose, length, actor flags).
+Not queued, because they need code first: action-aware prediction (10b), the critic fixes, critic
+groups on the fixed critic, live p < 1. After the first readings: third seeds where two seeds
+disagree, and offline A8b-family runs read with probe v4 (graph-dead vs conditional).
+
 ## Kept on the model (proven or mostly proven)
 
 Evidence in [3-results.md](docs/energy-controller/3-results.md); one run each unless
