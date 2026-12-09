@@ -28,6 +28,7 @@ HOME = Path.home()
 AZ = timezone(timedelta(hours=-7))  # Arizona: UTC-7, no daylight saving
 SAMPLE_S = 5
 HISTORY = 720  # GPU samples kept: an hour at 5 s
+VERSION = str(round(os.stat(__file__).st_mtime))  # the page reloads itself when this changes
 TRAINER_KEYS = ("step", "warm", "tether_mse", "tether_copy_mse", "reward_mean", "energy_kl", "pr", "ent",
                 "grad_norm", "seconds", "gpu_gib", "query_pool", "critic_energy_beta", "critic_pred_beta")
 
@@ -306,7 +307,7 @@ def make_handler(gh: GpuHistory, qpath: Path):
                 self.send(200, page, "text/html; charset=utf-8")
             elif path == "/api":
                 now = time.time()
-                body = {"now": datetime.fromtimestamp(now, AZ).strftime("%a %b %d  %H:%M:%S"), "t": now,
+                body = {"version": VERSION, "now": datetime.fromtimestamp(now, AZ).strftime("%a %b %d  %H:%M:%S"), "t": now,
                         "host": os.uname().nodename, "gpus": gh.snapshot(), "queue": queue_state(qpath),
                         "game": game_state()}
                 self.send(200, json.dumps(body).encode(), "application/json")
@@ -410,6 +411,7 @@ function jobCard(j){
  ${a?`<div class="kv" style="margin-top:8px"><span>actor</span><b>${a.per_min} decisions / min · ${f(a.seconds,2)} s each · ${f(a.prompt_tokens,0)} tokens${a.query_pool?" · slots k="+a.query_pool:""}</b><span>last action</span><b>${esc(a.action)}</b></div>`:""}</div>`}
 async function tick(){
  let d;try{d=await (await fetch("/api",{cache:"no-store"})).json()}catch(e){$("runner").className="pill p-bad";$("runner").textContent="dashboard offline";return}
+ if(window.V&&d.version!==window.V){location.reload();return}window.V=d.version;
  const q=d.queue;$("clock").textContent=d.now+" AZ";
  const busy=(q.running||[]).length;
  $("runner").className="pill "+(!q.runner_alive?"p-bad":q.paused?"p-warn":busy?"p-ok":"p-warn");
