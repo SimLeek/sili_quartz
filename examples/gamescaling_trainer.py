@@ -185,6 +185,15 @@ def main() -> None:
                          "its column there (it sees the action) against the next frame pooled the same way. "
                          "Default: the actor's (its rows log query_pool), so the trainer's window matches the "
                          "stream the actor played in; give it to train slots on a replay made without them")
+    ap.add_argument("--online", action="store_true",
+                    help="online learning: every step trains on the newest window of play (the actor's latest "
+                         "decisions), never an older one from the replay; waits for new decisions when it has "
+                         "caught up. Use with --lora-sync so each step's update reaches the actor right away")
+    ap.add_argument("--lora-sync", action="store_true",
+                    help="send the LoRA adapters (fp32) and the directly trained parameters to the actor after every "
+                         "step through /dev/shm (sili_quartz/rl/lora_sync.py); the actor (its --lora-sync) merges "
+                         "them layer by layer in its idle time, keeping its decision rate. Replaces the merged-weight "
+                         "packets (--sync-dir) sent every --merge-every steps")
     ap.add_argument("--stream-state", action="store_true",
                     help="start each window from the actor's saved carried state (needs the actor's "
                          "--stream-snapshot-every): the window is the exact token stream the actor fed after the "
@@ -381,7 +390,9 @@ def main() -> None:
             {"params": list(lora.parameters()), "lr": a.lr_tether, "weight_decay": 0.0},
             {"params": list(direct.values()), "lr": a.lr_tether / 5, "weight_decay": 0.0},
         ])
-    sync = WeightSync(sync_tensors(linears, direct), run / "sync")
+    # --lora-sync sends adapters instead (and skips this fp16 copy of every synced weight)
+    synced_tensors = sync_tensors(linears, direct)  # what checkpoints hold: the merged weights + direct params
+    sync = None if a.lora_sync else WeightSync(synced_tensors, run / "sync")
     dual = Dual(enabled=a.arm != "A1-lam")
     bored = Boredom() if a.arm == "A1+bored" else None
     dual_in = Dual(enabled=a.health == "pr+in" and a.arm != "A1-lam", two_sided=True)
@@ -468,6 +479,15 @@ def main() -> None:
     adv_mean, adv_var, step, t_start = 0.0, 1.0, 0, time.time()
     last_ckpt = t_start
     last_probe = 0.0
+    publisher = None
+    if a.lora_sync:
+        from sili_quartz.rl.lora_sync import LoraPublisher, lora_sync_dir
+
+        assert band is None, "--lora-sync sends adapters; --renorm's row moves are not adapters"
+        publisher = LoraPublisher(lora, direct, lora_sync_dir(run.name))
+        publisher.publish()  # epoch 0, the starting adapters
+    assert not (a.online and a.stream_state), "--online takes the newest window; --stream-state picks saved states"
+    last_end = None  # --online: the newest decision of the last trained window
 
     def probe() -> None:
         """What the model being trained thinks on the newest frame (evaluation only;
@@ -521,8 +541,16 @@ def main() -> None:
             del snap
             ids = inp["input_ids"][0]
         else:
-            end = random.randrange(a.window, len(recent) + 1)
-            win = recent[end - a.window:end]
+            if a.online:
+                # the newest window, once there is a decision it has not trained on
+                if len(recent) < a.window or recent[-1]["n"] == last_end:
+                    time.sleep(0.1)
+                    continue
+                win = recent[-a.window:]
+                last_end = win[-1]["n"]
+            else:
+                end = random.randrange(a.window, len(recent) + 1)
+                win = recent[end - a.window:end]
             inp = window_inputs(win)
             ids = inp["input_ids"][0]
             tids = ids  # the targets: the tokens at each position (the stream window overrides the held-back ones)
@@ -810,6 +838,10 @@ def main() -> None:
         if bored is not None and res["mi"] is not None:
             bored.update(r_mean)
         synced = None
+        if publisher is not None:  # warm-up too: a merge needs its epoch's final adapters published
+            # every step: the adapters as they are now (before a merge: also that epoch's final adapters)
+            publisher.publish(final=step % a.merge_every == 0)
+            synced = f"lora_{publisher.seq}"
         if step % a.merge_every == 0:
             changed = lora.merge()
             reset_adam_state(opt, list(lora.parameters()))
@@ -819,15 +851,19 @@ def main() -> None:
             if band is not None:
                 moved, renormed = band.step()
                 changed = sorted(set(changed) | set(moved))
-            path = sync.write(changed + list(direct), meta={"step": step})
-            synced = path.name if path else None
+            if publisher is not None:
+                publisher.publish()  # the new epoch: B = 0, A redrawn
+                synced = f"lora_{publisher.seq}"
+            else:
+                path = sync.write(changed + list(direct), meta={"step": step})
+                synced = path.name if path else None
             actor_dose = dose_now() if a.actor_dose is None else a.actor_dose
             write_atomic(run / "dose.json", json.dumps({"dose": actor_dose, "step": step}))
         if time.time() - last_ckpt > a.checkpoint_every:
             last_ckpt = time.time()
             ck = run / "checkpoints"
             ck.mkdir(exist_ok=True)
-            torch.save({n: t.detach().half().cpu() for n, t in sync.tensors.items()}, ck / f"step_{step:06d}.pt")
+            torch.save({n: t.detach().cpu().half() for n, t in synced_tensors.items()}, ck / f"step_{step:06d}.pt")  # cast on the CPU, not the P40
         row = {"t": round(time.time(), 3), "step": step, "warm": warm, "decision_end": win[-1]["n"],
                "newest_decision": rows[-1]["n"], "mi": None if res["mi"] is None else round(float(res["mi"]), 4),
                "reward_mean": round(r_mean, 4), "logp_mean": round(float(lps.mean()), 3),
@@ -882,6 +918,14 @@ def main() -> None:
             fh.write(json.dumps(row) + "\n")
         if step <= 3 or step % 10 == 0:
             print(json.dumps(row), flush=True)
+    if publisher is not None:
+        # the learner's effective weights at the end (merged + current adapter), for the actor-drift check
+        # (tools/probes/lora_drift.py against the actor's lora_actor_final.pt); fp32 math here, cast on the CPU
+        with torch.no_grad():
+            eff = {name + ".weight": (lin.weight.float() + lora.scale * lora.B[name.replace(".", "_")].float()
+                                      @ lora.A[name.replace(".", "_")].float()).cpu().half()
+                   for name, lin in linears.items()}
+        torch.save({"seq": publisher.seq, "weights": eff}, run / "lora_learner_final.pt")
 
 
 if __name__ == "__main__":

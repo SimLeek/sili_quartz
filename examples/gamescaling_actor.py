@@ -183,6 +183,13 @@ def main():
     ap.add_argument("--seed", type=int, default=0, help="seed for --random-from")
     ap.add_argument("--replay-dir", type=Path, default=None, help="save each decision's frame here (JPEG)")
     ap.add_argument("--sync-dir", type=Path, default=None, help="apply the trainer's weight updates from here")
+    ap.add_argument("--lora-sync", action="store_true",
+                    help="online learning: merge the trainer's LoRA adapters (its --lora-sync, /dev/shm/sq_lora_<run>, "
+                         "the run = --replay-dir's parent) into the weights layer by layer, in the wait before each "
+                         "decision (stochastic rounding), so the decision rate holds while it learns")
+    ap.add_argument("--lora-budget-ms", type=float, default=3.0,
+                    help="--lora-sync: merge time spent per decision at least (also when the wait is shorter): "
+                         "3 ms is < 1%% of a 0.4 s decision and about 10 row blocks (~25 decisions per full sweep)")
     ap.add_argument("--init", type=Path, default=None,
                     help="start from a trainer checkpoint (the trainer must get the same --init)")
     ap.add_argument("--energy", action="store_true", help="energy on the model, dose from --dose-file")
@@ -266,6 +273,14 @@ def main():
         tied = {"lm_head.weight", "model.language_model.embed_tokens.weight"}
         applier = SyncApplier(policy.model, a.sync_dir, per_call=16, delete_applied=True,
                               on_applied=lambda name: policy.decoder.refresh_head() if name in tied else None)
+    lora_applier = None
+    if a.lora_sync:
+        from sili_quartz.rl.lora_sync import LoraApplier, lora_sync_dir
+
+        assert a.replay_dir, "--lora-sync finds the trainer's adapters by the run name (--replay-dir's parent)"
+        tied_ = {"lm_head.weight", "model.language_model.embed_tokens.weight"}
+        lora_applier = LoraApplier(policy.model, lora_sync_dir(a.replay_dir.parent.name),
+                                   on_applied=lambda name: policy.decoder.refresh_head() if name in tied_ else None)
     if a.replay_dir:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -282,8 +297,15 @@ def main():
             if pipelined:
                 # capture the frame late enough that the decision lands when the current chunk ends
                 wait = executor.chunk_end - compute_est - time.perf_counter()
+                if lora_applier is not None:
+                    # merge adapter row blocks in the wait (at least one block, so it never stalls)
+                    t_m = time.perf_counter()
+                    lora_applier.step(budget_s=max(a.lora_budget_ms / 1000, wait - 0.002))
+                    wait -= time.perf_counter() - t_m
                 if wait > 0:
                     time.sleep(wait)
+            elif lora_applier is not None:
+                lora_applier.step(budget_s=a.lora_budget_ms / 1000)
             if applier is not None:
                 applier.step()
             if a.intero:
@@ -333,6 +355,10 @@ def main():
                 row["thought_logp"] = [round(v, 5) for v in policy.thought_logp]
             if applier is not None:
                 row["synced_updates"] = applier.applied_updates
+            if lora_applier is not None:
+                row["lora_packets"] = lora_applier.packets
+                row["lora_matrices"] = lora_applier.applied_matrices
+                row["lora_lag"] = lora_applier.lag()
             if energy is not None:
                 row["dose"] = dose if a.intero_dose is None else a.intero_dose
             if a.intero:
@@ -346,6 +372,18 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if lora_applier is not None and a.replay_dir:
+            # the actor's merged weights at the end, for the drift check against the learner's
+            lora_applier.stop()
+            try:
+                lora_applier.poll()
+                lora_applier.drain()
+                names = {lora_applier.live["names"][k] + ".weight" for k in lora_applier.keys} if lora_applier.live else set()
+                torch.save({"seq": min(lora_applier.applied_seq.values(), default=0),
+                            "weights": {n: lora_applier.params[n].detach().cpu() for n in names}},
+                           a.replay_dir.parent / "lora_actor_final.pt")
+            except (OSError, RuntimeError, KeyError) as e:
+                print(f"lora_actor_final not saved: {e}", flush=True)
         if pipelined:
             time.sleep(0.25)
             executor.stop()

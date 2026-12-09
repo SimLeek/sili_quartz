@@ -1,0 +1,260 @@
+"""Online learning: the learner's LoRA adapters reach the actor every step, merged layer by layer in the
+actor's idle time, so it keeps its decision rate while it learns.
+
+Learner (P40, fp32): `LoraPublisher.publish()` after every optimizer step writes the adapters (A, B per
+adapted matrix, fp32, ~30 MB) and the directly trained parameters to shared memory (/dev/shm). Before a
+ReLoRA merge it also writes that epoch's final adapters (`final=True`), then merges (B -> 0, A redrawn).
+
+Actor (2060, fp16): `LoraApplier.step(budget_s)` merges a few row blocks of one matrix at a time into
+the actor's own weights, while time remains in `budget_s` (the wait before the next decision; at least
+one block, so updates never stall). Per matrix it keeps the adapter it last merged (epoch e', A', B')
+and moves to the newest (epoch E, A, B):
+
+    W += scale * ( [B_f(e') A_f(e') - B' A']          finish the old epoch (its final adapters)
+                   + sum_{e'<e<E} B_f(e) A_f(e)        epochs it missed entirely
+                   + B A )                             the new epoch's adapter
+    (E == e': W += scale * (B A - B' A'))
+
+computed in fp32 per row block and rounded to the weight's dtype stochastically (round-to-nearest fp16
+drops a 1e-4 relative update entirely; stochastic rounding keeps it in expectation). A matrix keeps
+the target it started with until all its row blocks are done; the full model refreshes every
+(units / blocks per decision) decisions. Directly trained parameters (norms, biases, ...) are copied
+whole from each new packet (absolute values, ~0.5 M numbers).
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+import torch
+from torch import nn
+
+ROW_BLOCK = 4_000_000  # weights per merge unit (the head, 248k x 1024, is ~64 units)
+MANTISSA = {torch.float16: 10, torch.bfloat16: 7}
+MIN_EXP = {torch.float16: -14, torch.bfloat16: -126}
+
+
+def lora_sync_dir(run_name: str) -> Path:
+    return Path("/dev/shm") / f"sq_lora_{run_name}"
+
+
+def stochastic_round(x: torch.Tensor, dtype: torch.dtype, generator: torch.Generator | None = None) -> torch.Tensor:
+    """fp32 -> dtype, rounding up or down with probability by distance (unbiased). fp32 passes through."""
+    if dtype not in MANTISSA:
+        return x.to(dtype)
+    x = x.float()
+    e = torch.floor(torch.log2(x.abs().clamp_min(2.0 ** (MIN_EXP[dtype] - MANTISSA[dtype]))))
+    ulp = torch.exp2(e.clamp_min(MIN_EXP[dtype]) - MANTISSA[dtype])  # grid spacing at x (subnormals: fixed)
+    q = x / ulp
+    f = torch.floor(q)
+    u = torch.rand(x.shape, device=x.device, generator=generator) if generator is not None else torch.rand_like(x)
+    return ((f + (u < (q - f)).float()) * ulp).to(dtype)
+
+
+def _save_atomic(obj, path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+class LoraPublisher:
+    """Learner side. lora: ContinualLoRA (A, B ParameterDicts keyed name.replace('.', '_'), .targets,
+    .scale, .merges); direct: name -> parameter (absolute values sent)."""
+
+    def __init__(self, lora, direct: dict[str, nn.Parameter], out_dir: Path):
+        self.lora, self.direct = lora, direct
+        self.dir = Path(out_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        for p in self.dir.glob("*.pt*"):  # a previous run under the same name
+            p.unlink()
+        self.names = {name.replace(".", "_"): name for name in lora.targets}
+        self.seq = 0
+
+    @torch.no_grad()
+    def packet(self) -> dict:
+        return {"seq": self.seq, "epoch": self.lora.merges, "scale": self.lora.scale, "names": self.names,
+                "A": {k: v.detach().float().cpu() for k, v in self.lora.A.items()},
+                "B": {k: v.detach().float().cpu() for k, v in self.lora.B.items()},
+                "direct": {n: p.detach().float().cpu() for n, p in self.direct.items()}}
+
+    def publish(self, final: bool = False) -> None:
+        """The current adapters as the live packet; final=True also keeps them as this epoch's final
+        adapters (call right before lora.merge())."""
+        self.seq += 1
+        pkt = self.packet()
+        if final:
+            _save_atomic(pkt, self.dir / f"final_{pkt['epoch']:05d}.pt")
+        _save_atomic(pkt, self.dir / "live.pt")
+
+
+class LoraApplier:
+    """Actor side: merges the learner's adapters into `model`'s weights in place, a row block at a time."""
+
+    def __init__(self, model: nn.Module, sync_dir: Path, on_applied=None, background: bool = True,
+                 generator: torch.Generator | None = None):
+        self.params = dict(model.named_parameters(remove_duplicate=False))
+        self.dir = Path(sync_dir)
+        self.on_applied = on_applied  # on_applied(param name) after a matrix is fully merged
+        self.gen = generator
+        self.live: dict | None = None
+        self.finals: dict[int, dict] = {}
+        self.lock = threading.Lock()
+        self.state: dict[str, tuple[int, torch.Tensor | None, torch.Tensor | None]] = {}  # key -> (epoch, A', B')
+        self.keys: list[str] = []
+        self.cursor = 0
+        self.job = None  # the matrix being merged: (key, param, delta parts, target, next row)
+        self.applied_matrices = self.sweeps = self.packets = 0
+        self.applied_seq: dict[str, int] = {}
+        self._last_mtime = 0.0
+        self._direct_seq = -1
+        self._stop = threading.Event()
+        self._thread = None
+        if background:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    # -- loading -------------------------------------------------------------------------------
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.poll()
+            except (OSError, RuntimeError, EOFError):
+                pass  # a file being replaced; next poll
+            self._stop.wait(0.05)
+
+    def poll(self) -> None:
+        """Load new final packets and a newer live packet (cheap when nothing changed)."""
+        for p in sorted(self.dir.glob("final_*.pt")):
+            e = int(p.stem.split("_")[1])
+            if e not in self.finals and (not self.state or e >= min(s[0] for s in self.state.values())):
+                pkt = torch.load(p, map_location="cpu", weights_only=False)
+                with self.lock:
+                    self.finals[e] = pkt
+        live = self.dir / "live.pt"
+        if live.exists():
+            m = live.stat().st_mtime
+            if m != self._last_mtime:
+                pkt = torch.load(live, map_location="cpu", weights_only=False)
+                with self.lock:
+                    if self.live is None or pkt["seq"] > self.live["seq"]:
+                        self.live = pkt
+                        self.packets += 1
+                self._last_mtime = m
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # -- merging -------------------------------------------------------------------------------
+    @torch.no_grad()
+    def _apply_direct(self, live: dict) -> None:
+        for n, v in live["direct"].items():
+            p = self.params.get(n)
+            if p is not None:
+                p.copy_(v.to(p.device, p.dtype))
+        self._direct_seq = live["seq"]
+
+    def _start(self, key: str, live: dict):
+        """Delta parts (list of (B, A, sign)) taking this matrix from its merged adapter to the live one;
+        None if it is already there or a needed final packet is not loaded yet."""
+        epoch, A0, B0 = self.state.get(key, (0, None, None))
+        E = live["epoch"]
+        parts = []
+        if E == epoch:
+            if self.applied_seq.get(key) == live["seq"]:
+                return None
+            if B0 is not None:
+                parts.append((B0, A0, -1.0))
+        else:
+            for e in range(epoch, E):
+                f = self.finals.get(e)
+                if f is None:
+                    return None  # wait for it
+                if e == epoch and B0 is not None:
+                    parts.append((B0, A0, -1.0))
+                parts.append((f["B"][key], f["A"][key], 1.0))
+        parts.append((live["B"][key], live["A"][key], 1.0))
+        name = live["names"][key] + ".weight"
+        p = self.params[name]
+        dev = p.device
+        parts = [(B.to(dev), A.to(dev), s) for B, A, s in parts]
+        return {"key": key, "name": name, "param": p, "parts": parts, "row": 0,
+                "rows": max(1, ROW_BLOCK // p.shape[1]), "target": (E, live["A"][key], live["B"][key], live["seq"]),
+                "scale": live["scale"]}
+
+    @torch.no_grad()
+    def _unit(self) -> bool:
+        """Merge one row block; returns False when there is nothing to do."""
+        if self.job is None:
+            with self.lock:
+                live = self.live
+            if live is None:
+                return False
+            if live["seq"] != self._direct_seq:
+                self._apply_direct(live)
+            if not self.keys:
+                self.keys = sorted(live["A"])
+            for _ in range(len(self.keys)):
+                key = self.keys[self.cursor]
+                self.cursor = (self.cursor + 1) % len(self.keys)
+                if self.cursor == 0:
+                    self.sweeps += 1
+                self.job = self._start(key, live)
+                if self.job is not None:
+                    break
+            if self.job is None:
+                return False
+        j = self.job
+        p, r0 = j["param"], j["row"]
+        rows = slice(r0, min(r0 + j["rows"], p.shape[0]))
+        d = sum(s * (B[rows] @ A) for B, A, s in j["parts"])
+        p[rows] = stochastic_round(p[rows].float() + j["scale"] * d, p.dtype, self.gen)
+        j["row"] = rows.stop
+        if j["row"] >= p.shape[0]:
+            E, A, B, seq = j["target"]
+            self.state[j["key"]] = (E, A, B)
+            self.applied_seq[j["key"]] = seq
+            self.applied_matrices += 1
+            self.job = None
+            self._drop_finals()
+            if self.on_applied is not None:
+                self.on_applied(j["name"])
+        return True
+
+    def _drop_finals(self) -> None:
+        if not self.state or len(self.state) < len(self.keys):
+            return
+        lowest = min(s[0] for s in self.state.values())
+        for e in [e for e in self.finals if e < lowest]:
+            del self.finals[e]
+            try:
+                (self.dir / f"final_{e:05d}.pt").unlink()
+            except OSError:
+                pass
+
+    def step(self, budget_s: float = 0.0, min_units: int = 1) -> int:
+        """Merge row blocks until budget_s has passed (GPU work included), at least min_units."""
+        t0, n = time.perf_counter(), 0
+        while True:
+            if not self._unit():
+                break
+            n += 1
+            if n >= min_units:
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                if time.perf_counter() - t0 >= budget_s:
+                    break
+        return n
+
+    def drain(self) -> None:
+        """Merge until every matrix holds the newest packet (tests, shutdown)."""
+        while self._unit():
+            pass
+
+    def lag(self) -> int | None:
+        """Packets between the newest and the oldest matrix's merged one."""
+        if self.live is None or not self.applied_seq:
+            return None
+        return self.live["seq"] - min(self.applied_seq.get(k, 0) for k in self.keys)
