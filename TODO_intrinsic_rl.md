@@ -140,7 +140,9 @@ noted, so read the size of each gap against the noise floor once it is measured.
         functions (2026-12-08): both KLs, on by default at PRECISION_DEFAULT (`--energy-precision`),
         soft count scaled to each site's mean activity, density measured per site on its first call.
         Also on by default in energy_hooks (review: every part trains by default; opt out with 0).
-  - [ ] Port the differentiable KL back to sili__new (its KL is still a hard-count value).
+  - [x] Port the differentiable KL back to sili__new: SimLeek/sili__new#60 (open; soft-count KLs,
+        per-unit KL, wake 1e-2, and since 2026-12-08 the per-token setpoint error, 647d2ba). This
+        repo's parity tests pass against that branch.
   - [x] `fire_wake_gradient` in ScanEnergy (training's energy), default 1e-2 (`--energy-wake`, 0 = off): a forced-fired neuron outputs a
         constant there, so the firing teaches its weights nothing. In the sim (SiLU, lr 1e-1) wake
         1e-2 made full energy the most stable arm (fvu 0.224, sd 0.010, vs 0.513, sd 0.269 without);

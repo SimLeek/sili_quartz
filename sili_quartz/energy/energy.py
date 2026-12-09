@@ -47,11 +47,10 @@ Differences from sili:
 - `rng` is a torch.Generator, and `noise` can be passed in (the parity tests give sili and torch the
   same draw).
 - Top-p ties can resolve differently (numpy argpartition vs torch.topk).
-- The KLs use a soft count and have a gradient; sili's population KL is a logged hard count. The
-  helpers are shared with tools/sims/kl_duplicates.py. All leading dims of h count as tokens and the
-  last dim as units. Porting this back to sili__new is a TODO.
-- sili__new now matches these defaults (soft KLs, unit_precision = precision, wake 1e-2, the
-  reactivity check; SimLeek/sili__new#60).
+- The KLs use a soft count and have a gradient. The helpers are shared with
+  tools/sims/kl_duplicates.py. All leading dims of h count as tokens and the last dim as units.
+- sili__new matches these defaults on SimLeek/sili__new#60 (open): soft KLs, unit_precision =
+  precision, wake 1e-2, the per-token setpoint error and its check.
 
 As in sili there is no batch dimension: the caller iterates batches and time.
 """
