@@ -218,7 +218,13 @@ decoder; none forced by the grammar, 6 near-certain).
 - [ ] Prefill: encode the next frame on the other GPU while the action decodes, or a smaller frame.
 - [ ] Tighter action format (one token per key combination; mouse in fewer tokens): ~half the decode again;
       the biggest change (the adapters learned the current format).
-- [ ] Online learner on the P40, always fp32 (never fp16 there: `sili_quartz/hardware.py` refuses it); the
+- [x] **Online learning v1** (2026-12-09, `62e2f7a`): trainer `--online` (newest window every step) +
+      `--lora-sync` (adapters + direct params to /dev/shm every step, epoch finals before merges); actor
+      `--lora-sync` merges row blocks in the wait before each decision (>= 3 ms, stochastic rounding), so the
+      decision rate holds. Run ON (= N1 + online, pairs with N1 x3) queued behind a 15-min live smoke.
+      Limit: the trainer step (~11 s per 6-decision window) covers ~0.55 decisions/s of the actor's ~2.4, so
+      not every decision is trained; a per-turn learner (below) is what trains each one.
+- [ ] Per-turn online learner on the P40, always fp32 (never fp16 there: `sili_quartz/hardware.py` refuses it); the
       2060 keeps the actor (fp16 tensor cores). The learner follows the actor's stream turn by turn and
       backprops each turn when the next frame arrives (truncated, no window replay). Only the LoRA
       adapters move (user, 2026-12-09): the learner sends its LoRA tensors to the online actor, which
