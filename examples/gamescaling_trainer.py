@@ -61,7 +61,7 @@ from sili_quartz.rl.actor_objective import (
     setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
-from sili_quartz.energy.energy import REACTIVITY_DEFAULT, REACTIVITY_MAX
+from sili_quartz.energy.energy import PRECISION_DEFAULT, REACTIVITY_DEFAULT, REACTIVITY_MAX
 from sili_quartz.history.predictive_info import PredictiveInfo
 from sili_quartz.rl.step_meter import SAMPLE_TOKENS, StepMeter, energy_site_producers
 from sili_quartz.rl.continual import (
@@ -202,6 +202,10 @@ def main() -> None:
                          "neurons of |dz| / std z, logged as dz_*) is scaled back to it; 0 = measure only. "
                          "The sim kept layers open at <= ~0.07 and closed them at >= ~0.1 at any setpoint "
                          "strength (docs/results/2026-12-08-setpoint-lr.md); the direction is untouched")
+    ap.add_argument("--energy-precision", type=float, default=PRECISION_DEFAULT,
+                    help="weight of both energy KLs (population and per-unit, energy.PRECISION_DEFAULT): duplicate "
+                         "neurons that co-fire, and copies of frequent features. Soft count per site, scaled to the "
+                         "site's mean activity, density measured on the site's first call. 0 = off")
     ap.add_argument("--energy-reactivity-limit", type=float, default=REACTIVITY_MAX,
                     help="raise if --energy-reactivity exceeds this (0 = no limit, for ablations); warns above "
                          "energy.REACTIVITY_WARN. In the duplicates sim the code collapsed above ~0.3 at every window "
@@ -409,6 +413,7 @@ def main() -> None:
                          n_choice=len(cols), col=a.energy_col)
     energy.reactivity = a.energy_reactivity
     energy.reactivity_limit = a.energy_reactivity_limit or None
+    energy.precision = a.energy_precision
     n_mlp = len(mlp_means)  # sites 0 .. n_mlp - 1 are the MLP outputs
     meter = StepMeter(energy_site_producers(model, lora, len(energy.sites)), lora, trust=a.step_trust or None)
     energy.wake_gradient = a.energy_wake
@@ -680,7 +685,8 @@ def main() -> None:
         if loss_critic is not None:
             loss = loss + loss_critic
         energy_aux = energy.aux_loss() if not warm else None
-        if energy_aux is not None:
+        energy_kl = energy.kl_loss() if not warm else None
+        if energy_aux is not None or energy_kl is not None:
             # its gradient is added in the backward at each energy site (closed form, no graph kept);
             # a zero-weighted term on the last hidden state makes the backward reach every layer
             loss = loss + 0.0 * hs[-1].float().mean()
@@ -780,6 +786,7 @@ def main() -> None:
                "dose": round(d, 4), "energy_changed": energy.changed_count() if d > 0 else 0,
                "energy_intervened": energy.intervened_count() if d > 0 else 0,
                **({"energy_aux": round(float(energy_aux), 3)} if energy_aux is not None else {}),
+               **({"energy_kl": round(float(energy_kl), 4)} if energy_kl is not None else {}),
                # the setpoint's share of each energy site's gradient: max over sites, mean over
                # the MLP sites, and the last block's MLP site (the one with no task gradient at --w-pg 0)
                **({"sp_share_max": round(max(shares.values()), 3),

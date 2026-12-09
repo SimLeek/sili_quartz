@@ -116,8 +116,10 @@ noted, so read the size of each gap against the noise floor once it is measured.
         imports them, so its result is a claim about this code); the sim's "energy" arm runs
         both priors from inside EnergyDynamics. energy_hooks keeps precision 0 (dense
         pretrained sites; the old hard-count KL had no gradient, so that is the old training).
-  - [ ] The same in the scan energy (`energy_scan.py`, what training runs), from the shared
-        functions.
+  - [x] The same in the scan energy (`energy_scan.py`, what training runs), from the shared
+        functions (2026-12-08): both KLs, on by default at PRECISION_DEFAULT (`--energy-precision`),
+        soft count scaled to each site's mean activity, density measured per site on its first call.
+        Also on by default in energy_hooks (review: every part trains by default; opt out with 0).
   - [ ] Port the differentiable KL back to sili__new (its KL is still a hard-count value).
   - [x] `fire_wake_gradient` in ScanEnergy (training's energy), default 1e-2 (`--energy-wake`, 0 = off): a forced-fired neuron outputs a
         constant there, so the firing teaches its weights nothing. In the sim (SiLU, lr 1e-1) wake

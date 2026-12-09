@@ -66,7 +66,7 @@ def test_hook_state_carries_across_calls_like_one_call():
 def test_set_dose_changes_live_dose_and_grad_passes_kept():
     lin = nn.Identity()
     en = ScanEnergy([ScanSite(lin, mean=1.0, cost=0.03)])
-    en.reactivity = 0.0  # opt out of the default setpoint gradient: this checks the plain pass-through
+    en.reactivity = en.precision = 0.0  # opt out of the default setpoint and KL gradients: plain pass-through
     h = (torch.randn(1, 5, 8) * 0.5).requires_grad_(True)
     lin(h).sum().backward()
     assert h.grad is not None and torch.all((h.grad == 0) | (h.grad == 1))
@@ -298,4 +298,51 @@ def test_inject_off_adds_no_energy_gradient():
     assert torch.equal(_setpoint_grad(site, en, up), torch.zeros(1, 1, 2))
     en.inject = True
     assert _setpoint_grad(site, en, up).abs().sum() > 0
+    en.remove()
+
+
+def _kl_site(n=6, t=50):
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = nn.Identity()
+    en = ScanEnergy([ScanSite(site, mean=0.5, scale=1.0, cost=1e-6)], decay_div=40.0)  # cost ~0: all kept
+    en.reactivity, en.wake_gradient = 0.0, 0.0
+    en.begin_step(seed=1, at_rest=True)
+    torch.manual_seed(0)
+    x = (torch.randn(1, t, n) * 0.3).requires_grad_(True)
+    return site, en, x
+
+
+def test_kl_gradient_is_the_shared_functions_on_the_soft_count():
+    """ScanEnergy's KL gradient equals autograd of energy.population_kl + unit_kl on
+    soft_active(|x| / (scale * mean)), at the density measured on the first call."""
+    import torch
+
+    from sili_quartz.energy.energy import PRECISION_DEFAULT, population_kl, soft_active, unit_kl
+    from sili_quartz.energy.energy_scan import KL_THRESHOLD, KL_WIDTH
+
+    site, en, x = _kl_site()
+    assert en.precision == PRECISION_DEFAULT > 0  # on by default
+    site(x).backward(torch.zeros(1, 50, 6))
+    d = en.densities[0]
+    assert 0.02 <= d <= 0.8
+    x2 = x.detach().clone().requires_grad_(True)
+    act = soft_active(x2[0].abs() / 0.5, KL_THRESHOLD, KL_WIDTH)
+    want = PRECISION_DEFAULT * (population_kl(act, d) + unit_kl(act, d))
+    want.backward()
+    assert torch.allclose(x.grad, x2.grad, atol=1e-7) and x.grad.abs().sum() > 0
+    assert torch.allclose(en.kl_loss(), want.detach())
+    en.remove()
+
+
+def test_kl_off_adds_nothing():
+    import torch
+
+    site, en, x = _kl_site()
+    en.precision = 0.0
+    site(x).backward(torch.zeros(1, 50, 6))
+    assert torch.equal(x.grad, torch.zeros_like(x)) and en.kl_loss() is None
     en.remove()

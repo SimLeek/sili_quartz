@@ -16,9 +16,9 @@ call's tokens, state kept on the GPU between calls.
 - Gradients without a graph: the setpoint error and the wake gradient are computed in closed form
   and added in the backward (`_AddGrad`). aux_loss() is the setpoint error's value, setpoint_shares()
   its share of each site's gradient, for logging.
-- No KL yet, of either kind (both are needed: bend_proofs/kl_duplicates): adding them, from the
-  shared functions in energy.py, is in TODO_intrinsic_rl.md. The parts and their trade-offs:
-  energy.py's module docstring.
+- Both KLs (bend_proofs/kl_duplicates), from the shared functions in energy.py, on a soft count
+  scaled to each site's mean activity; density measured per site on its first call. kl_loss() is
+  their value. The parts and their trade-offs: energy.py's module docstring.
 
 `energy_scan_reference` is the plain-torch loop the kernel is tested against.
 """
@@ -30,7 +30,8 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
-from sili_quartz.energy.energy import REACTIVITY_DEFAULT, REACTIVITY_MAX, REACTIVITY_WARN, WAKE_GRADIENT, check_reactivity
+from sili_quartz.energy.energy import (PRECISION_DEFAULT, REACTIVITY_DEFAULT, REACTIVITY_MAX, REACTIVITY_WARN,
+                                      WAKE_GRADIENT, check_reactivity, population_kl, soft_active, unit_kl)
 
 try:
     import triton
@@ -40,6 +41,10 @@ except ImportError:  # CPU-only test machines
 
 
 ACTIVATION_THRESHOLD = 1e-4
+# KL soft count: a kept entry is active when |x| is above KL_THRESHOLD x its site's mean activity (each
+# site's own scale, so one setting fits every site), width KL_THRESHOLD / 5 as energy.py's soft_active
+KL_THRESHOLD, KL_WIDTH = 0.1, 0.02
+DENSITY_RANGE = (0.02, 0.8)  # a measured KL density is clamped here (<= 0.8 p, p = 1)
 
 
 def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0,
@@ -113,29 +118,31 @@ def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float 
 
 
 class _AddGrad(torch.autograd.Function):
-    """Identity forward; backward adds energy's closed-form gradients to whatever flows back: the
+    """Identity forward; backward adds energy's precomputed gradients to whatever flows back: the
     setpoint error's (its share |sp| / (|sp| + |g|) of the site's gradient recorded in
-    owner.share_stats) and the wake gradient. Skipped while owner.inject is False (a second backward over the same graph, e.g. the tether's, must not add them again).
+    owner.share_stats), the wake gradient and the KLs'. Skipped while owner.inject is False (a second backward over the same graph, e.g. the tether's, must not add them again).
     Inside a checkpointed layer it is recomputed with the forward, so nothing is kept across the step."""
 
     @staticmethod
-    def forward(ctx, x, sp, wake, owner, i):
-        ctx.save_for_backward(sp, wake)
+    def forward(ctx, x, sp, wake, kl, owner, i):
+        ctx.save_for_backward(sp, wake, kl)
         ctx.owner, ctx.i = owner, i
         return x.view_as(x)
 
     @staticmethod
     def backward(ctx, g):
-        sp, wake = ctx.saved_tensors
+        sp, wake, kl = ctx.saved_tensors
         owner = ctx.owner
         if not owner.inject:
-            return g, None, None, None, None
+            return g, None, None, None, None, None
         extra = wake.to(g.dtype) if wake.numel() else torch.zeros_like(g)
+        if kl.numel():
+            extra = extra + kl.to(g.dtype)
         if sp.numel():
             ns, ng = sp.float().norm(), g.float().norm()
             owner.share_stats.setdefault(ctx.i, []).append(ns / (ns + ng + 1e-30))
             extra = extra + sp.to(g.dtype)
-        return g + extra, None, None, None, None
+        return g + extra, None, None, None, None, None
 
 
 @dataclass
@@ -145,6 +152,7 @@ class ScanSite:
     scale: float = 1.0
     cost: float = 0.03
     flat_tokens: bool = False  # the module outputs (tokens, n), e.g. the vision merger
+    density: float | None = None  # the KL's target active share; None = measured on the first call
 
 
 class ScanEnergy:
@@ -152,8 +160,8 @@ class ScanEnergy:
 
     The parts, their defaults and trade-offs are in `energy.py`'s module docstring. Here: forced
     fire and shut-off, the setpoint error (`reactivity`, checked by `check_reactivity`), and the wake
-    gradient (`wake_gradient`, default energy.WAKE_GRADIENT), both added in the backward. No KL yet
-    and no top-p ceiling (p = 1): TODO_intrinsic_rl.md.
+    gradient (`wake_gradient`, default energy.WAKE_GRADIENT) and both KLs (`precision`,
+    `unit_precision`, default energy.PRECISION_DEFAULT), all added in the backward. No top-p ceiling (p = 1).
 
     The dose at multiplier m: cost = base*m_cost, drive = cost*mean*m_drive,
     exploration = min(0.001, base*mean/4)*m_noise, decay = drive/decay_div,
@@ -191,6 +199,16 @@ class ScanEnergy:
         # moved by the setpoint alone (as intended: energy-driven exploration), at Adam's full step size
         self.share_stats: dict[int, list[Tensor]] = {}
         self.inject = True  # False: the backward adds no energy gradients (a second backward, _AddGrad)
+        # both KLs (energy.py's population_kl and unit_kl, shared with the sim), on a soft count: a kept
+        # entry counts soft_active(|x| / (scale * mean)), a fired or held shut-off entry counts 1 with no
+        # gradient (its output is a constant). Rows = tokens x batch rows, units = the site's neurons.
+        # Gradient computed per call on the detached input and added in the backward. density: the site's
+        # own active share on its first call (energy.py's guide: match the data's real activity), clamped
+        # to DENSITY_RANGE, unless ScanSite.density sets it. 0 = off.
+        self.precision = PRECISION_DEFAULT
+        self.unit_precision: float | None = None  # None = precision (both KLs, as EnergyDynamics)
+        self.densities: list[float | None] = [s.density for s in sites]
+        self.kl_terms: list[Tensor] = []
         # trace_mode "share": trace[site] = share of each position's neurons forced or shut off;
         # "setpoint": mean over the position's neurons of |energy - setpoint| (energy after the
         # token's activity cost), the setpoint distance used as the energy reward
@@ -245,6 +263,10 @@ class ScanEnergy:
         Its gradient is already added in the backward of every site the backward reaches."""
         return torch.stack(self.aux_terms).sum() if self.aux_terms else None
 
+    def kl_loss(self) -> Tensor | None:
+        """Both KLs' value in this step's forward, for logging (their gradient is added in the backward)."""
+        return torch.stack(self.kl_terms).sum() if self.kl_terms else None
+
     def setpoint_shares(self) -> dict[int, float]:
         """Site -> the setpoint's share of the site's gradient, mean over this step's backwards
         (empty when the setpoint is off). Syncs."""
@@ -253,6 +275,7 @@ class ScanEnergy:
     def begin_step(self, seed: int, at_rest: bool = True) -> None:
         """Training: start a step (one replayed window). at_rest: energy starts at 0."""
         self.aux_terms = []  # also drops terms a checkpointed recompute added during the last backward
+        self.kl_terms = []
         self.share_stats = {}
         self.step_seed = seed
         self.snapshots = [None] * len(self.sites)
@@ -294,6 +317,8 @@ class ScanEnergy:
         grad_on = torch.is_grad_enabled() and x.requires_grad
         want_aux = self.reactivity > 0 and grad_on
         want_wake = self.wake_gradient > 0 and grad_on and self.effects
+        u_prec = self.precision if self.unit_precision is None else self.unit_precision
+        want_kl = (self.precision > 0 or u_prec > 0) and grad_on and self.effects
         if want_aux:
             check_reactivity(self.reactivity, self.reactivity_limit, f"ScanEnergy site {i}", warn=not self._reactivity_warned)
             self._reactivity_warned = self._reactivity_warned or self.reactivity > REACTIVITY_WARN
@@ -318,9 +343,13 @@ class ScanEnergy:
                     self.wake_signs[i] = (torch.randint(0, 2, (b * n,), generator=gen) * 2 - 1).float().to(x.device)
                 wake_g = self.wake_gradient * fired.float() * self.wake_signs[i]
             if sp_g.numel() or wake_g.numel():
-                x = _AddGrad.apply(x, sp_g, wake_g, self, i)
+                x = _AddGrad.apply(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), self, i)
         else:
             gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
+        if want_kl:
+            kl_g = self._kl_grad(i, x.detach(), gate, const, t, b, n)
+            x = _AddGrad.apply(x, x.new_zeros(0, dtype=torch.float32), x.new_zeros(0, dtype=torch.float32), kl_g,
+                               self, i)
         if not self.effects:
             out = x
         elif self.col > 1 and n % self.col == 0:
@@ -343,6 +372,27 @@ class ScanEnergy:
                 self.trace[i] = hit.float().mean(-1).detach()
         out = out.reshape(t, b, n).transpose(0, 1)
         return out[:, 0] if one_step else out
+
+    def _kl_grad(self, i: int, x: Tensor, gate: Tensor, const: Tensor, t: int, b: int, n: int) -> Tensor:
+        """Both KLs on this call's soft count, their value kept in kl_terms; returns d KL / d x."""
+        site = self.sites[i]
+        u_prec = self.precision if self.unit_precision is None else self.unit_precision
+        with torch.enable_grad():
+            xs = x.float().requires_grad_(True)
+            soft = soft_active(xs.abs() / (site.scale * site.mean), KL_THRESHOLD, KL_WIDTH)
+            act = (soft * gate.float() + (const != 0).float()).reshape(t, b, n).reshape(t * b, n)
+            if self.densities[i] is None:
+                lo, hi = DENSITY_RANGE
+                self.densities[i] = min(max(float(act.detach().mean()), lo), hi)
+            d = self.densities[i]
+            kl = act.sum() * 0
+            if self.precision > 0:
+                kl = kl + self.precision * population_kl(act, d)
+            if u_prec > 0:
+                kl = kl + u_prec * unit_kl(act, d)
+            (g,) = torch.autograd.grad(kl, xs)
+        self.kl_terms.append(kl.detach())
+        return g
 
     def _hook(self, i: int):
         def hook(_module, _args, output):

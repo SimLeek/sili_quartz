@@ -3,7 +3,8 @@
 Two implementations share these parts:
 - `EnergyDynamics` (here): the torch port of sili__new `sili/energy.py`, reference and tests.
 - `energy_scan.ScanEnergy`: the fast GPU version that the actor and trainer run. It uses p = 1, no
-  wake gate and fire-resets-to-zero, and has no KL yet (TODO_intrinsic_rl.md).
+  wake gate and fire-resets-to-zero; its KLs use these shared functions on a soft count scaled to
+  each site's mean activity, with the density measured per site.
 
 Design rationale per parameter: sili__new `docs/research/energy.rst`. Invariants (|e| <= 2 is
 positively invariant, etc.): sili__new `energy-proofs.md`. Every part answers a different general
