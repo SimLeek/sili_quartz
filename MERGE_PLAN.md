@@ -95,9 +95,10 @@ Feature: Energy's KL prior and neuron separation                            # us
     Then TODO_intrinsic_rl.md has: a differentiable KL in the scan energy (soft count), both
          kinds as arms (population, per-unit, both), the stochastic "duplicates die out"
          simulation, and the neuron-redundancy probe column
-  Scenario: Per-unit KL in energy, off by default                            # done (energy.py unit_precision=0)
+  Scenario: Per-unit KL in energy, on by default                             # done (d32b462; review 2026-12-08 turned it on)
     When the per-unit rate KL is added beside the population KL, with comments citing the proof
-    Then unit_precision defaults to 0 and the behavior is exactly the old one (test)
+    Then both KLs default to PRECISION_DEFAULT in EnergyDynamics, NeuronEnergy and ScanEnergy (the trainer)
+    And precision 0 / unit_precision 0 opt out, and the old behaviour is exactly that (tests)
 ```
 
 ## After the merge (in TODO_intrinsic_rl.md)

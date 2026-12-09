@@ -206,6 +206,9 @@ def main() -> None:
                     help="weight of both energy KLs (population and per-unit, energy.PRECISION_DEFAULT): duplicate "
                          "neurons that co-fire, and copies of frequent features. Soft count per site, scaled to the "
                          "site's mean activity, density measured on the site's first call. 0 = off")
+    ap.add_argument("--energy-unit-precision", type=float, default=None,
+                    help="weight of the per-unit KL alone (default: --energy-precision, both KLs at one weight); "
+                         "with --energy-precision 0 this is the per-unit-only arm, and 0 here the population-only arm")
     ap.add_argument("--energy-reactivity-limit", type=float, default=REACTIVITY_MAX,
                     help="raise if --energy-reactivity exceeds this (0 = no limit, for ablations); warns above "
                          "energy.REACTIVITY_WARN. In the duplicates sim the code collapsed above ~0.3 at every window "
@@ -414,6 +417,7 @@ def main() -> None:
     energy.reactivity = a.energy_reactivity
     energy.reactivity_limit = a.energy_reactivity_limit or None
     energy.precision = a.energy_precision
+    energy.unit_precision = a.energy_unit_precision
     n_mlp = len(mlp_means)  # sites 0 .. n_mlp - 1 are the MLP outputs
     meter = StepMeter(energy_site_producers(model, lora, len(energy.sites)), lora, trust=a.step_trust or None)
     energy.wake_gradient = a.energy_wake
