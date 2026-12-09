@@ -223,7 +223,13 @@ decoder; none forced by the grammar, 6 near-certain).
       backprops each turn when the next frame arrives (truncated, no window replay). Only the LoRA
       adapters move (user, 2026-12-09): the learner sends its LoRA tensors to the online actor, which
       applies them, and they come back; no merged-weight packets (today's WeightSync sends the merged
-      weights' changed entries in fp16). Rough cost 0.2-0.4 s per update: one update per 1-2 decisions.
+      weights' changed entries in fp16, ~1.5 GB per merge through disk). Rough cost 0.2-0.4 s per update:
+      one update per 1-2 decisions. Sync budget, amortized by layer (and finer: per matrix, between
+      decode tokens): 7.4 M LoRA params = 29.6 MB fp32, 0.93 MB per layer; predicted ~15-20 ms GPU time
+      for a whole update (merge on the actor dominates), ~0.6 ms per layer; unmerged adapters would add
+      ~40 ms to every decision, so merge. Merging into fp16 needs stochastic rounding (nearest keeps 0%
+      of a 1e-4 update, stochastic 99.8%) plus a rolling exact resync of one layer to bound drift.
+      `tools/probes/lora_sync_bench.py` measures it (LSB, queued after N1).
       Needs the online predictor above.
 - [ ] KVB_P40 (2026-12-07) ran fp16 on the P40: rerun at fp32 (kv_bench now picks fp32 there).
 - [ ] Curiosity rewards from the predictor: surprise (column error beyond copy) and
