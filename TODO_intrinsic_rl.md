@@ -32,6 +32,12 @@ Not queued, because they need code first: action-aware prediction (10b), the cri
 groups on the fixed critic, live p < 1. After the first readings: third seeds where two seeds
 disagree, and offline A8b-family runs read with probe v4 (graph-dead vs conditional).
 
+## Last before merge (user, 2026-12-09 review)
+
+- [ ] Names, not acronyms, for variables in every file this PR changes (`sp_g` -> `setpoint_grad`, `hs` ->
+      `hidden_states`, ...); known acronyms stay (`kl`). Add linting to the repo (ruff config, as sili__new
+      has; there is none today) with an acronym-variable check that allows `kl`. Lowest priority: last.
+
 ## Kept on the model (proven or mostly proven)
 
 Evidence in [3-results.md](docs/energy-controller/3-results.md); one run each unless
@@ -204,8 +210,10 @@ Tracker (methods, status, results):
       grid of query slots (cheaper, coarser). Not frame t+1's own patches (copy).
       First tournament arm once built; also gives the critic a read position after
       the action.
-- [ ] Online version (store the prediction, backprop when the next frame arrives),
-      named apart from the offline tethers.
+- [x] Online version (`dbf2201`, `8ac244b`): PerTokenTether.step (frame t's column scored when frame t+1
+      arrives) and step_slots (in the stream the slots for the previous frame open the turn, before its own
+      frame, so that pair is inside one turn). Used by the per-turn learner below; online is meant to be
+      the default here (user, 2026-12-09: offline methods need proof of benefit before use).
 
 ## Online run at ~0.2 s per decision (user goal, 2026-12-09)
 
@@ -255,7 +263,14 @@ decoder; none forced by the grammar, 6 near-certain).
   stochastic rounding (bench version), 4.4 / 14.9 ms per layer: ~8x the predicted 15-20 ms, the merge
   dominates. Unmerged adapters: +1.1 ms per token (+22 ms per 19-token decision). Round-to-nearest keeps
   0% of a 1e-4 update, stochastic 99.97%.
-- [ ] Per-turn online learner on the P40, always fp32 (never fp16 there: `sili_quartz/hardware.py` refuses it); the
+- [~] **Per-turn online learner** (`8ac244b`, trainer `--per-turn`; actor needs `--stream-snapshot-every`).
+      One turn per step from the learner's own carried stream: turn t's forward with the graph, turn t+1's
+      without (its frame, energy and state are t's targets), one backward and optimizer step. Holding t's
+      graph until t+1 instead breaks on every in-place weight change between (optimizer, merge, weight
+      return), so the no-grad forward of t+1 (~+33% compute) buys exactness. Critic per transition
+      (RunningNorm/_EV chunk-invariant, step_one). Jumps to a newer actor snapshot when behind. PT_smoke
+      (15 min, N1 config + weight return) queued; then make it the default and move AQ/N1 arms onto it.
+- [ ] (original note) Per-turn online learner on the P40, always fp32 (never fp16 there: `sili_quartz/hardware.py` refuses it); the
       2060 keeps the actor (fp16 tensor cores). The learner follows the actor's stream turn by turn and
       backprops each turn when the next frame arrives (truncated, no window replay). Only the LoRA
       adapters move (user, 2026-12-09): the learner sends its LoRA tensors to the online actor, which
