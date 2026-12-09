@@ -15,8 +15,14 @@ and moves to the newest (epoch E, A, B):
                    + B A )                             the new epoch's adapter
     (E == e': W += scale * (B A - B' A'))
 
-computed in fp32 per row block and rounded to the weight's dtype stochastically (round-to-nearest fp16
-drops a 1e-4 relative update entirely; stochastic rounding keeps it in expectation). A matrix keeps
+computed in fp32 per row block and rounded to the weight's dtype. Round-to-nearest alone drops a 1e-4
+relative fp16 update entirely. Default (compensated): each half-precision weight keeps its rounding
+remainder R (same dtype, on the same device, +2 bytes per weight); a merge rounds W + R + update to
+nearest and keeps the new remainder, so nothing is lost and the error stays under half a unit in the
+last place however many merges come. Stochastic rounding (rounding="stochastic") also keeps updates in
+expectation, but its error is a random walk: one rounding's noise per merge, growing with the square
+root of the merge count (online smoke t_ONs: actor-learner distance 0.27 of the learned change after ~8
+merges per matrix). A matrix keeps
 the target it started with until all its row blocks are done; the full model refreshes every
 (units / blocks per decision) decisions. Directly trained parameters (norms, biases, ...) are copied
 whole from each new packet (absolute values, ~0.5 M numbers).
@@ -94,7 +100,12 @@ class LoraApplier:
     """Actor side: merges the learner's adapters into `model`'s weights in place, a row block at a time."""
 
     def __init__(self, model: nn.Module, sync_dir: Path, on_applied=None, background: bool = True,
-                 generator: torch.Generator | None = None):
+                 generator: torch.Generator | None = None, rounding: str = "compensated"):
+        assert rounding in ("compensated", "stochastic"), rounding
+        self.rounding = rounding
+        self.resid: dict[int, torch.Tensor] = {}  # id(param) -> rounding remainder (compensated, half dtypes)
+        self.unit_s = 0.0  # running mean seconds per merge unit (GPU work included)
+        self.units_done = 0
         self.params = dict(model.named_parameters(remove_duplicate=False))
         self.dir = Path(sync_dir)
         self.on_applied = on_applied  # on_applied(param name) after a matrix is fully merged
@@ -109,6 +120,8 @@ class LoraApplier:
         self.applied_matrices = self.sweeps = self.packets = 0
         self.applied_seq: dict[str, int] = {}
         self._last_mtime = 0.0
+        self._last_packet_t = 0.0
+        self.packet_s = 0.0
         self._direct_seq = -1
         self._stop = threading.Event()
         self._thread = None
@@ -140,6 +153,11 @@ class LoraApplier:
                 pkt = torch.load(live, map_location="cpu", weights_only=False)
                 with self.lock:
                     if self.live is None or pkt["seq"] > self.live["seq"]:
+                        now = time.perf_counter()
+                        if self.live is not None:  # seconds per learner step (mean over the last ~10 packets)
+                            gap = (now - self._last_packet_t) / max(1, pkt["seq"] - self.live["seq"])
+                            self.packet_s = gap if not self.packet_s else self.packet_s + 0.1 * (gap - self.packet_s)
+                        self._last_packet_t = now
                         self.live = pkt
                         self.packets += 1
                 self._last_mtime = m
@@ -210,7 +228,16 @@ class LoraApplier:
         p, r0 = j["param"], j["row"]
         rows = slice(r0, min(r0 + j["rows"], p.shape[0]))
         d = sum(s * (B[rows] @ A) for B, A, s in j["parts"])
-        p[rows] = stochastic_round(p[rows].float() + j["scale"] * d, p.dtype, self.gen)
+        if self.rounding == "compensated" and p.dtype in MANTISSA:
+            R = self.resid.get(id(p))
+            if R is None:
+                R = self.resid[id(p)] = torch.zeros_like(p)
+            x = p[rows].float() + R[rows].float() + j["scale"] * d
+            w = x.to(p.dtype)
+            R[rows] = (x - w.float()).to(R.dtype)
+            p[rows] = w
+        else:
+            p[rows] = stochastic_round(p[rows].float() + j["scale"] * d, p.dtype, self.gen)
         j["row"] = rows.stop
         if j["row"] >= p.shape[0]:
             E, A, B, seq = j["target"]
@@ -246,7 +273,27 @@ class LoraApplier:
                     torch.cuda.synchronize()
                 if time.perf_counter() - t0 >= budget_s:
                     break
+        if n:
+            dt = (time.perf_counter() - t0) / n
+            self.units_done += n
+            self.unit_s += (dt - self.unit_s) * min(1.0, n / min(self.units_done, 200))
         return n
+
+    def total_units(self) -> int:
+        """Merge units in one full sweep (every adapted matrix once)."""
+        if self.live is None:
+            return 0
+        return sum(-(-self.params[self.live["names"][k] + ".weight"].shape[0]
+                     // max(1, ROW_BLOCK // self.params[self.live["names"][k] + ".weight"].shape[1]))
+                   for k in self.live["A"])
+
+    def paced_budget(self, decision_s: float, packet_s: float, floor_s: float) -> float:
+        """Merge time per decision that finishes a full sweep within one packet interval (so the actor's
+        weights are never more than ~2 packets behind): sweep seconds * decision_s / packet_s, at least
+        floor_s (before the first measurements: floor_s)."""
+        if not self.unit_s or not packet_s:
+            return floor_s
+        return max(floor_s, self.total_units() * self.unit_s * decision_s / packet_s)
 
     def drain(self) -> None:
         """Merge until every matrix holds the newest packet (tests, shutdown)."""

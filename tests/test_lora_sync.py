@@ -2,6 +2,7 @@
 
 import copy
 
+import pytest
 import torch
 from torch import nn
 
@@ -22,13 +23,13 @@ def effective(t: Tiny, lora: ContinualLoRA, name: str) -> torch.Tensor:
     return getattr(t, name).weight + lora.scale * lora.B[k] @ lora.A[k]
 
 
-def setup(tmp_path, dtype=torch.float32):
+def setup(tmp_path, dtype=torch.float32, rounding="compensated"):
     torch.manual_seed(0)
     actor = Tiny().to(dtype)
     learner = copy.deepcopy(actor).float()
     lora = ContinualLoRA({"a": learner.a, "b": learner.b}, rank=4)
     pub = LoraPublisher(lora, {"norm": learner.norm}, tmp_path)
-    app = LoraApplier(actor, tmp_path, background=False, generator=torch.Generator().manual_seed(1))
+    app = LoraApplier(actor, tmp_path, background=False, generator=torch.Generator().manual_seed(1), rounding=rounding)
     return actor, learner, lora, pub, app
 
 
@@ -63,8 +64,9 @@ def test_actor_matches_the_learner_through_merges_and_missed_epochs(tmp_path, mo
     assert lora.merges == 4 and not list(tmp_path.glob("final_*.pt"))  # consumed finals are deleted
 
 
-def test_fp16_actor_follows_within_rounding(tmp_path):
-    actor, learner, lora, pub, app = setup(tmp_path, torch.float16)
+@pytest.mark.parametrize("rounding", ["compensated", "stochastic"])
+def test_fp16_actor_follows_within_rounding(tmp_path, rounding):
+    actor, learner, lora, pub, app = setup(tmp_path, torch.float16, rounding)
     for step in range(1, 13):
         train_step(lora, learner)
         merge = step % 4 == 0
@@ -90,3 +92,41 @@ def test_stochastic_round_is_unbiased_and_lands_on_the_grid():
     assert torch.equal(x.half(), w16)  # round-to-nearest loses it entirely
     assert torch.allclose(r.mean(0), x, rtol=2e-5)  # stochastic rounding keeps it in expectation
     assert torch.equal(r.half().float(), r)  # every value is an fp16 number
+
+
+def ulp16(w: torch.Tensor) -> torch.Tensor:
+    w = w.half().abs()
+    return (torch.nextafter(w, torch.full_like(w, 65504.0)) - w).float()
+
+
+def test_compensated_error_stays_under_half_an_ulp_while_stochastic_walks(tmp_path):
+    """Many small merges (the online run's regime: each packet moves weights by well under an fp16 ulp):
+    the compensated actor stays within half an ulp of the learner, the stochastic one drifts as a random walk."""
+    errs = {}
+    for rounding in ("compensated", "stochastic"):
+        d = tmp_path / rounding
+        actor, learner, lora, pub, app = setup(d, torch.float16, rounding)
+        for _ in range(150):
+            with torch.no_grad():
+                for k in lora.B:
+                    lora.B[k].add_(torch.randn_like(lora.B[k]) * 1e-4)  # far below an ulp per step
+            pub.publish()
+            app.poll()
+            app.drain()
+        want = effective(learner, lora, "a")
+        big = want.abs() > 1e-2  # normal fp16 range for the remainder too (tiny weights: subnormal grid)
+        errs[rounding] = ((actor.a.weight.float() - want).abs() / ulp16(want))[big].max().item()
+    assert errs["compensated"] <= 0.51, errs  # one nearest rounding of the exact value (+ the remainder's own fp16 step)
+    assert errs["stochastic"] > 2.0, errs  # ~sqrt(150) roundings' worth of noise
+
+
+def test_paced_budget_fits_a_sweep_in_one_packet(tmp_path):
+    actor, learner, lora, pub, app = setup(tmp_path)
+    assert app.paced_budget(0.4, 9.0, 0.003) == 0.003  # nothing measured yet: the floor
+    pub.publish()
+    app.poll()
+    app.unit_s = 0.002
+    units = app.total_units()
+    assert units == 2  # two matrices, each one row block
+    assert abs(app.paced_budget(0.4, 0.01, 0.0) - units * 0.002 * 0.4 / 0.01) < 1e-12
+    assert app.paced_budget(0.4, 9.0, 0.003) == 0.003

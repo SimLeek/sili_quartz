@@ -186,10 +186,19 @@ def main():
     ap.add_argument("--lora-sync", action="store_true",
                     help="online learning: merge the trainer's LoRA adapters (its --lora-sync, /dev/shm/sq_lora_<run>, "
                          "the run = --replay-dir's parent) into the weights layer by layer, in the wait before each "
-                         "decision (stochastic rounding), so the decision rate holds while it learns")
+                         "decision, so the decision rate holds while it learns")
     ap.add_argument("--lora-budget-ms", type=float, default=3.0,
-                    help="--lora-sync: merge time spent per decision at least (also when the wait is shorter): "
-                         "3 ms is < 1%% of a 0.4 s decision and about 10 row blocks (~25 decisions per full sweep)")
+                    help="--lora-sync: merge time spent per decision at least (also when the wait is shorter)")
+    ap.add_argument("--lora-pace", action=argparse.BooleanOptionalAction, default=True,
+                    help="--lora-sync: raise the per-decision merge time so a full sweep of the model fits in one "
+                         "learner step (measured: merge unit time, decision time, packet interval), capped by "
+                         "--lora-max-share; off: --lora-budget-ms only (online smoke t_ONs: ~1 unit/decision, "
+                         "a sweep every ~220 decisions, ~10 packets behind)")
+    ap.add_argument("--lora-max-share", type=float, default=0.05,
+                    help="--lora-pace: merge time at most this share of a decision (the decision-rate guarantee)")
+    ap.add_argument("--lora-rounding", choices=("compensated", "stochastic"), default="compensated",
+                    help="--lora-sync: compensated keeps each fp16 weight's rounding remainder (+2 B/weight on the "
+                         "actor GPU, error < half an ulp for good); stochastic: unbiased, error grows per merge")
     ap.add_argument("--init", type=Path, default=None,
                     help="start from a trainer checkpoint (the trainer must get the same --init)")
     ap.add_argument("--energy", action="store_true", help="energy on the model, dose from --dose-file")
@@ -279,8 +288,16 @@ def main():
 
         assert a.replay_dir, "--lora-sync finds the trainer's adapters by the run name (--replay-dir's parent)"
         tied_ = {"lm_head.weight", "model.language_model.embed_tokens.weight"}
-        lora_applier = LoraApplier(policy.model, lora_sync_dir(a.replay_dir.parent.name),
+        lora_applier = LoraApplier(policy.model, lora_sync_dir(a.replay_dir.parent.name), rounding=a.lora_rounding,
                                    on_applied=lambda name: policy.decoder.refresh_head() if name in tied_ else None)
+
+        def lora_budget() -> float:
+            floor = a.lora_budget_ms / 1000
+            if not a.lora_pace:
+                return floor
+            paced = lora_applier.paced_budget(compute_est, lora_applier.packet_s, floor)
+            return max(floor, min(paced, a.lora_max_share * compute_est))
+    lora_ms = 0.0
     if a.replay_dir:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -300,12 +317,15 @@ def main():
                 if lora_applier is not None:
                     # merge adapter row blocks in the wait (at least one block, so it never stalls)
                     t_m = time.perf_counter()
-                    lora_applier.step(budget_s=max(a.lora_budget_ms / 1000, wait - 0.002))
-                    wait -= time.perf_counter() - t_m
+                    lora_applier.step(budget_s=max(lora_budget(), wait - 0.002))
+                    lora_ms = (time.perf_counter() - t_m) * 1000
+                    wait -= lora_ms / 1000
                 if wait > 0:
                     time.sleep(wait)
             elif lora_applier is not None:
-                lora_applier.step(budget_s=a.lora_budget_ms / 1000)
+                t_m = time.perf_counter()
+                lora_applier.step(budget_s=lora_budget())
+                lora_ms = (time.perf_counter() - t_m) * 1000
             if applier is not None:
                 applier.step()
             if a.intero:
@@ -359,6 +379,10 @@ def main():
                 row["lora_packets"] = lora_applier.packets
                 row["lora_matrices"] = lora_applier.applied_matrices
                 row["lora_lag"] = lora_applier.lag()
+                row["lora_ms"] = round(lora_ms, 2)
+                row["lora_unit_ms"] = round(lora_applier.unit_s * 1000, 3)
+                row["lora_packet_s"] = round(lora_applier.packet_s, 2)
+                row["lora_sweeps"] = lora_applier.sweeps
             if energy is not None:
                 row["dose"] = dose if a.intero_dose is None else a.intero_dose
             if a.intero:
