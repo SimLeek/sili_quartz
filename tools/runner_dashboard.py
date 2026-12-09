@@ -134,10 +134,32 @@ def az(ts: float | None) -> str | None:
     return datetime.fromtimestamp(ts, AZ).strftime("%H:%M") if ts else None
 
 
+PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\] elapsed (\S+) \| left (~?\S+)[^|]*(?:\| now: (.*))?")
+
+
+def log_progress(job: dict) -> dict | None:
+    """The last line of a job's queue log (progress bars rewrite one line with \\r); tools/report.py's
+    '[done/total] elapsed .. | left .. | now: ..' parsed into fields."""
+    if not job.get("log"):
+        return None
+    lines = tail_lines(Path(job["log"]), 6000)
+    segs = [x.replace("\x1b[K", "").strip() for ln in lines for x in ln.split("\r")]
+    segs = [x for x in segs if x]
+    if not segs:
+        return None
+    last = segs[-1]
+    m = PROGRESS_RE.search(last)
+    if not m:
+        return {"line": last[-200:]}
+    return {"line": last[-200:], "done": int(m.group(1)), "total": int(m.group(2)), "elapsed": m.group(3),
+            "left": m.group(4), "now": (m.group(5) or "").strip()[:120]}
+
+
 def job_metrics(job: dict) -> dict:
     d = run_dir(job)
     out: dict = {"run_dir": str(d) if d else None}
     if not d:
+        out["progress"] = log_progress(job)
         return out
     rows = tail_json(d / "trainer.jsonl", 1_500_000)
     if rows:
@@ -407,7 +429,8 @@ function jobCard(j){
  <div class="metric"><span>energy KL</span><b>${f(t.energy_kl,4)}</b></div>
  <div class="metric"><span>GPU GiB</span><b>${f(t.gpu_gib,1)}</b></div></div>
  ${(j.ratio_series||[]).length>1?`${spark(j.ratio_series.map(p=>p[1]),{ref:1,color:"var(--ok)",h:56})}<div class="legend"><span><i style="background:var(--ok)"></i>prediction error ÷ copy error, below the dashed line = beats copy</span></div>`:""}
- ${stale?`<div class="blocked" style="margin-top:6px">trainer silent for ${dur(t.age_s)}</div>`:""}`:`<div class="note" style="margin-top:8px">no trainer log yet${j.run_dir?" in "+esc(j.run_dir):""}</div>`}
+ ${stale?`<div class="blocked" style="margin-top:6px">trainer silent for ${dur(t.age_s)}</div>`:""}`:j.progress&&j.progress.total?`<div class="bar"><i style="width:${(100*j.progress.done/j.progress.total).toFixed(1)}%;background:var(--cool)"></i></div>
+ <div class="kv" style="margin-top:8px"><span>progress</span><b>${j.progress.done} / ${j.progress.total} · ${esc(j.progress.elapsed)} elapsed · ${esc(j.progress.left)} left (its estimate)</b>${j.progress.now?`<span>now</span><b>${esc(j.progress.now)}</b>`:""}</div>`:j.progress?`<div class="log" style="margin-top:8px">${esc(j.progress.line)}</div>`:`<div class="note" style="margin-top:8px">no trainer log yet${j.run_dir?" in "+esc(j.run_dir):""}</div>`}
  ${a?`<div class="kv" style="margin-top:8px"><span>actor</span><b>${a.per_min} decisions / min · ${f(a.seconds,2)} s each · ${f(a.prompt_tokens,0)} tokens${a.query_pool?" · slots k="+a.query_pool:""}</b><span>last action</span><b>${esc(a.action)}</b></div>`:""}</div>`}
 async function tick(){
  let d;try{d=await (await fetch("/api",{cache:"no-store"})).json()}catch(e){$("runner").className="pill p-bad";$("runner").textContent="dashboard offline";return}

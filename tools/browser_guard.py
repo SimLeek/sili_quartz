@@ -6,7 +6,10 @@ Every 0.5 s: every Firefox process (executable under /usr/lib/firefox, or named 
 killed with SIGKILL, unless it is in the same session (setsid) as the Firefox started with
 --profile DIR (the dashboard's own profile, which the game cannot produce): its content processes
 and the crash helper it starts detached carry no profile argument, but stay in its session, and
-a browser the game opens is in the game's session. Each kill is logged.
+a browser the game opens is in the game's session. The session of the dashboard's launcher loop
+(an argument ending in dashboard/firefox.sh) is kept too: a Firefox restarting after a kill first runs as a bare
+/usr/lib/firefox/firefox, before any process carries the profile (killed that way, it never came back:
+2026-12-09, after a second, older kill-all guard took the dashboard down). Each kill is logged.
 """
 
 from __future__ import annotations
@@ -41,7 +44,8 @@ def is_firefox(argv: list[str], comm: str) -> bool:
 
 
 def kept(table, keep_profile: str) -> set[int]:
-    sessions = {sid for sid, argv, _ in table.values() if keep_profile in argv and sid > 1}
+    sessions = {sid for sid, argv, _ in table.values()
+                if sid > 1 and (keep_profile in argv or any(x.endswith("dashboard/firefox.sh") for x in argv))}
     return {pid for pid, (sid, _, _) in table.items() if sid in sessions}
 
 
