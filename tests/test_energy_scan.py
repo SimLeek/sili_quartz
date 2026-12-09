@@ -338,6 +338,36 @@ def test_kl_gradient_is_the_shared_functions_on_the_soft_count():
     en.remove()
 
 
+def test_kl_inside_a_checkpointed_layer_runs_the_layer_once_per_pass():
+    """The trainer checkpoints layers (non-reentrant). The KL's own autograd.grad must not unpack
+    through the checkpoint (that recomputes the layer inside its own forward): one forward call plus
+    one recompute per step, and the same gradient as without checkpointing."""
+    import torch
+    from torch import nn
+    from torch.utils.checkpoint import checkpoint
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    calls = []
+    lin = nn.Linear(6, 6)
+    lin.register_forward_hook(lambda *_: calls.append(1))
+    torch.manual_seed(0)
+    x = torch.randn(1, 50, 6) * 0.3
+    grads = []
+    for ckpt in (False, True):
+        en = ScanEnergy([ScanSite(lin, mean=0.5, scale=1.0, cost=1e-6)], decay_div=40.0)
+        en.reactivity, en.wake_gradient = 0.0, 0.0
+        en.begin_step(seed=1, at_rest=True)
+        lin.zero_grad()
+        calls.clear()
+        y = checkpoint(lin, x, use_reentrant=False) if ckpt else lin(x)
+        y.sum().backward()
+        assert len(calls) == (2 if ckpt else 1)
+        grads.append(lin.weight.grad.clone())
+        en.remove()
+    assert torch.allclose(grads[0], grads[1], atol=1e-6)
+
+
 def test_kl_off_adds_nothing():
     import torch
 

@@ -377,7 +377,10 @@ class ScanEnergy:
         """Both KLs on this call's soft count, their value kept in kl_terms; returns d KL / d x."""
         site = self.sites[i]
         u_prec = self.precision if self.unit_precision is None else self.unit_precision
-        with torch.enable_grad():
+        # its own small graph, with plain saved tensors: inside a non-reentrant checkpointed layer the
+        # checkpoint's saved-tensor hooks would otherwise pack this graph too, and autograd.grad here
+        # would recompute the whole layer (OOM on the trainer's first trained step)
+        with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v):
             xs = x.float().requires_grad_(True)
             soft = soft_active(xs.abs() / (site.scale * site.mean), KL_THRESHOLD, KL_WIDTH)
             act = (soft * gate.float() + (const != 0).float()).reshape(t, b, n).reshape(t * b, n)
