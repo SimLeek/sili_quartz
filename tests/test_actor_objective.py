@@ -594,3 +594,68 @@ def test_per_token_tether_raw_norm_reads_relative_to_copy():
         hs[k][0, :P] = hs[0][0, P + 2:2 * P + 2]
     out = PerTokenTether(n_layers, chunk=chunk, norm="none")(hs, runs)
     assert out["tether_chunk_mse"][0] < 1e-6 and abs(out["tether_chunk_copy_mse"][0] - 1.0) < 1e-4
+
+
+def _frame_hidden_states(n_layers, n_tokens, d, seed):
+    """One frame's forward alone: hidden_states[i] = layer i's input, (1, n_tokens, d)."""
+    g = torch.Generator().manual_seed(seed)
+    return [torch.randn(1, n_tokens, d, generator=g).requires_grad_(i > 0) for i in range(n_layers + 1)]
+
+
+@pytest.mark.parametrize("norm", ["bank", "none"])
+def test_online_tether_scores_each_frame_on_the_next_and_matches_offline(norm):
+    """step(): frame t's column is cached with its graph and scored when frame t+1 arrives, one backward
+    per pair. Pair by pair it equals the offline forward over the same frames (the banks too), and the
+    gradient reaches frame t's layers only."""
+    from sili_quartz.rl.actor_objective import PerTokenTether
+
+    n_layers, chunk, d, P = 4, 2, 6, 5
+    frames = [_frame_hidden_states(n_layers, P, d, seed) for seed in range(4)]
+    online = PerTokenTether(n_layers, chunk=chunk, norm=norm)
+    idx = torch.arange(P)
+    outs = [online.step(f, idx) for f in frames]
+    assert outs[0] is None and all(o is not None for o in outs[1:])
+    outs[1]["tether_loss"].backward()
+    assert all(frames[0][i].grad is not None for i in range(1, n_layers + 1))
+    assert all(frames[1][i].grad is None for i in range(1, n_layers + 1))  # this frame's column waits
+
+    offline = PerTokenTether(n_layers, chunk=chunk, norm=norm)  # the first pair, offline, fresh banks
+    ref = offline([torch.cat([a, b], 1) for a, b in zip(frames[0], frames[1])], [(0, P), (P, 2 * P)])
+    assert abs(float(ref["tether_loss"]) - float(outs[1]["tether_loss"])) < 1e-5
+    assert ref["tether_chunk_mse"] == outs[1]["tether_chunk_mse"]
+    whole = PerTokenTether(n_layers, chunk=chunk, norm=norm)
+    whole([torch.cat(list(h), 1) for h in zip(*frames)], [(k * P, (k + 1) * P) for k in range(4)])
+    for c in range(online.n_chunks):  # banks hold the same rows in the same order
+        assert torch.allclose(whole.bx[c], online.bx[c]) and torch.allclose(whole.by[c], online.by[c])
+
+
+def test_online_tether_starts_over_on_a_resolution_change_and_reset():
+    from sili_quartz.rl.actor_objective import PerTokenTether
+
+    tether = PerTokenTether(4, chunk=2, d_model=6)
+    assert tether.step(_frame_hidden_states(4, 5, 6, 0), torch.arange(5)) is None
+    assert tether.step(_frame_hidden_states(4, 7, 6, 1), torch.arange(7)) is None  # other token count
+    assert tether.step(_frame_hidden_states(4, 7, 6, 2), torch.arange(7)) is not None
+    tether.reset()
+    assert tether.step(_frame_hidden_states(4, 7, 6, 3), torch.arange(7)) is None
+
+
+def test_online_tether_slots_match_offline_slots():
+    """step_slots(): the column at turn t's query slots (after action t) against frame t+1 pooled to the
+    slots' cells, each chunk against its own input; equals the offline slots branch on the same two turns."""
+    from sili_quartz.rl.actor_objective import PerTokenTether
+    from sili_quartz.streaming.query_slots import n_slots
+
+    n_layers, chunk, d, pool = 4, 2, 6, 2
+    grid = (1, 8, 12)  # 4 x 6 merged patches -> 2 x 3 slot cells
+    P, S = 24, n_slots(grid, pool)
+    turns = [_frame_hidden_states(n_layers, P + S, d, seed) for seed in (5, 6)]  # frame then its slots
+    image_idx, slot_idx = torch.arange(P), torch.arange(P, P + S)
+    online = PerTokenTether(n_layers, chunk=chunk)
+    assert online.step_slots(turns[0], slot_idx, image_idx, grid, pool) is None
+    out = online.step_slots(turns[1], slot_idx, image_idx, grid, pool)
+    two = [torch.cat([a, b], 1) for a, b in zip(*turns)]
+    ref = PerTokenTether(n_layers, chunk=chunk)(two, [(0, P), (P + S, 2 * P + S)], slots=[(P, P + S)],
+                                                grids=[grid, grid], pool=pool)
+    assert abs(float(ref["tether_loss"]) - float(out["tether_loss"])) < 1e-5
+    assert ref["tether_chunk_mse"] == out["tether_chunk_mse"]

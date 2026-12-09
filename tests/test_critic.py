@@ -50,3 +50,52 @@ def test_two_heads_add_their_advantages():
     _, a2, info = two.step(x, {"energy": r, "pred": {k: -v for k, v in r.items()}})
     assert set(info) == {"energy", "pred"}
     assert all(abs(a2[k]) < abs(a1[k]) + 1e-9 for k in a1)  # an opposite second reward cancels the first
+
+
+def test_running_norm_is_chunk_invariant():
+    """One call with N values = N calls of one: outputs and state (the old one-step-per-call EMA was not)."""
+    from sili_quartz.rl.critic import RunningNorm
+
+    vals = [0.5, -0.3, 1.2, 0.0, -1.1, 0.7]
+    one, many = RunningNorm(), RunningNorm()
+    out_one = one(dict(enumerate(vals)))
+    out_many = {}
+    for k, v in enumerate(vals):
+        out_many.update(many({k: v}))
+    assert all(abs(out_one[k] - out_many[k]) < 1e-12 for k in out_one)
+    assert abs(one.mean - many.mean) < 1e-12 and abs(one.var - many.var) < 1e-12
+
+
+def test_explained_variance_is_chunk_invariant():
+    from sili_quartz.rl.critic import _EV
+
+    targets, td = torch.tensor([1.0, 1.0, 1.0, 1.0, 100.0]), torch.tensor([0.1, -0.2, 0.3, 0.0, 5.0])
+    a, b = _EV(), _EV()
+    a.update(targets, td)
+    for t, e in zip(targets, td):
+        b.update(t[None], e[None])
+    assert all(abs(getattr(a, f) - getattr(b, f)) < 1e-9 for f in ("m1", "m2", "err"))
+
+
+def test_a_window_and_its_transitions_one_by_one_agree():
+    """step() on a window and step_one() per transition: the same advantages, statistics and step count."""
+    torch.manual_seed(0)
+    g = torch.Generator().manual_seed(4)
+    x, r = _batch(g, torch.randn(8, generator=g))
+    win = WarmCritic(8, ["energy"], gamma=0.5)
+    one = WarmCritic(8, ["energy"], gamma=0.5)
+    one.load_state_dict(win.state_dict())
+    _, adv_win, _ = win.step(x, {"energy": r})
+    adv_one = {k: one.step_one(x[k], {"energy": r[k]}, x[k + 1])[1] for k in sorted(r)}
+    assert all(abs(adv_win[k] - adv_one[k]) < 1e-6 for k in r)
+    assert win.steps == one.steps == len(r)
+    assert abs(win.ev_best["energy"].err - one.ev_best["energy"].err) < 1e-9
+    assert abs(win.norm_r["energy"].mean - one.norm_r["energy"].mean) < 1e-12
+
+
+def test_step_one_trains_the_live_head():
+    torch.manual_seed(0)
+    c = WarmCritic(8, ["energy", "pred"])
+    loss, adv, _ = c.step_one(torch.randn(8), {"energy": 0.5, "pred": -0.1}, torch.randn(8))
+    loss.backward()
+    assert isinstance(adv, float) and c.live.weight.grad is not None

@@ -121,7 +121,8 @@ class LoraApplier:
                  generator: torch.Generator | None = None, rounding: str = "compensated",
                  return_weights: bool = False):
         assert rounding in ("compensated", "stochastic"), rounding
-        self.returner = _BlockWriter(Path(sync_dir) / "back") if return_weights else None
+        self._wake = threading.Event()  # the I/O thread: a returned block is waiting to be written
+        self.returner = _BlockWriter(Path(sync_dir) / "back", self._wake) if return_weights else None
         self.returned = 0
         self.rounding = rounding
         self.resid: dict[int, torch.Tensor] = {}  # id(param) -> rounding remainder (compensated, half dtypes)
@@ -133,7 +134,8 @@ class LoraApplier:
         self.gen = generator
         self.live: dict | None = None
         self.finals: dict[int, dict] = {}
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()  # live, finals and state: shared by the I/O thread and the decision loop
+        self._poll_lock = threading.Lock()  # one poll at a time (its mtime and packet clock)
         self.state: dict[str, tuple[int, torch.Tensor | None, torch.Tensor | None]] = {}  # key -> (epoch, A', B')
         self.keys: list[str] = []
         self.cursor = 0
@@ -152,20 +154,38 @@ class LoraApplier:
 
     # -- loading -------------------------------------------------------------------------------
     def _loop(self) -> None:
+        """The one I/O thread: loads packets (every 50 ms) and writes returned blocks (when woken), so the
+        decision loop neither reads nor writes files."""
         while not self._stop.is_set():
             try:
                 self.poll()
             except (OSError, RuntimeError, EOFError):
                 pass  # a file being replaced; next poll
-            self._stop.wait(0.05)
+            if self.returner is not None:
+                self.returner.flush()
+            self._wake.wait(0.05)
+            self._wake.clear()
+
+    def _lowest_epoch(self) -> int | None:
+        """The oldest epoch any matrix still holds (finals below it are no longer needed); under self.lock."""
+        return min(s[0] for s in self.state.values()) if self.state else None
 
     def poll(self) -> None:
         """Load new final packets and a newer live packet (cheap when nothing changed)."""
+        with self._poll_lock:
+            self._poll()
+
+    def _poll(self) -> None:
         for p in sorted(self.dir.glob("final_*.pt")):
             e = int(p.stem.split("_")[1])
-            if e not in self.finals and (not self.state or e >= min(s[0] for s in self.state.values())):
-                pkt = torch.load(p, map_location="cpu", weights_only=False)
-                with self.lock:
+            with self.lock:
+                lowest = self._lowest_epoch()
+                if e in self.finals or (lowest is not None and e < lowest):
+                    continue
+            pkt = torch.load(p, map_location="cpu", weights_only=False)
+            with self.lock:
+                lowest = self._lowest_epoch()  # again: the decision loop may have moved past it meanwhile
+                if lowest is None or e >= lowest:
                     self.finals[e] = pkt
         live = self.dir / "live.pt"
         if live.exists():
@@ -184,9 +204,14 @@ class LoraApplier:
                 self._last_mtime = m
 
     def stop(self) -> None:
+        """Stop the I/O thread (joined, so poll() is safe to call after) and write the last returned blocks."""
         self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+            self._thread = None
         if self.returner is not None:
-            self.returner.stop()
+            self.returner.flush()
 
     # -- merging -------------------------------------------------------------------------------
     @torch.no_grad()
@@ -210,7 +235,8 @@ class LoraApplier:
                 parts.append((B0, A0, -1.0))
         else:
             for e in range(epoch, E):
-                f = self.finals.get(e)
+                with self.lock:
+                    f = self.finals.get(e)
                 if f is None:
                     return None  # wait for it
                 if e == epoch and B0 is not None:
@@ -270,7 +296,8 @@ class LoraApplier:
         j["row"] = rows.stop
         if j["row"] >= p.shape[0]:
             E, A, B, seq = j["target"]
-            self.state[j["key"]] = (E, A, B)
+            with self.lock:
+                self.state[j["key"]] = (E, A, B)
             self.applied_seq[j["key"]] = seq
             self.applied_matrices += 1
             self.job = None
@@ -280,11 +307,14 @@ class LoraApplier:
         return True
 
     def _drop_finals(self) -> None:
-        if not self.state or len(self.state) < len(self.keys):
-            return
-        lowest = min(s[0] for s in self.state.values())
-        for e in [e for e in self.finals if e < lowest]:
-            del self.finals[e]
+        with self.lock:
+            if not self.state or len(self.state) < len(self.keys):
+                return
+            lowest = self._lowest_epoch()
+            dropped = [e for e in self.finals if e < lowest]
+            for e in dropped:
+                del self.finals[e]
+        for e in dropped:
             try:
                 (self.dir / f"final_{e:05d}.pt").unlink()
             except OSError:
@@ -337,49 +367,39 @@ class LoraApplier:
 
 
 class _BlockWriter:
-    """Background writer of returned row blocks (newest per block wins; the decision loop never waits on disk)."""
+    """Returned row blocks waiting to be written (newest per block wins). No thread of its own: put() wakes
+    the applier's I/O thread, which calls flush(), so the decision loop never waits on a file."""
 
-    def __init__(self, out_dir: Path):
+    def __init__(self, out_dir: Path, wake: threading.Event | None = None):
         self.dir = Path(out_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.pending: dict[tuple[str, int], dict] = {}
-        self.lock = threading.Lock()
-        self.wake = threading.Event()
-        self._stop = threading.Event()
+        self.lock = threading.Lock()  # pending
+        self._flush_lock = threading.Lock()  # one writer at a time: an older block never lands after a newer
+        self.wake = wake
         self.written = 0
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
 
     def put(self, key: str, row0: int, blk: dict) -> None:
         with self.lock:
             self.pending[(key, row0)] = blk
-        self.wake.set()
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            self.wake.wait(0.2)
-            self.wake.clear()
-            self.flush()
+        if self.wake is not None:
+            self.wake.set()
 
     def flush(self) -> None:
-        while True:
-            with self.lock:
-                if not self.pending:
-                    return
-                (key, row0), blk = self.pending.popitem()
-            _save_atomic(blk, self.dir / f"{key}__{row0:09d}.pt")
-            self.written += 1
-
-    def stop(self) -> None:
-        self._stop.set()
-        self.wake.set()
-        self._thread.join(timeout=5)
-        self.flush()
+        with self._flush_lock:
+            while True:
+                with self.lock:
+                    if not self.pending:
+                        return
+                    (key, row0), blk = self.pending.popitem()
+                _save_atomic(blk, self.dir / f"{key}__{row0:09d}.pt")
+                self.written += 1
 
 
 class WeightReturn:
     """Learner side of the weight return: loads the actor's returned row blocks in the background and, on
-    `apply()` (between optimizer steps), sets the learner's base rows from them (see the module docstring)."""
+    `apply()` (between optimizer steps), sets the learner's base rows from them (see the module docstring).
+    apply() first polls once more itself, so blocks written since the thread's last pass are included."""
 
     def __init__(self, lora, publisher: LoraPublisher, sync_dir: Path, background: bool = True):
         self.lora, self.pub = lora, publisher
@@ -389,7 +409,8 @@ class WeightReturn:
             f.unlink()
         self.weights = {name.replace(".", "_"): lin.weight for name, lin in lora.targets.items()}
         self.pending: dict[tuple[str, int], tuple[float, dict]] = {}
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()  # pending
+        self._poll_lock = threading.Lock()  # one poll at a time
         self.applied = self.skipped = 0
         self._stop = threading.Event()
         self._thread = None
@@ -406,6 +427,10 @@ class WeightReturn:
             self._stop.wait(0.1)
 
     def poll(self) -> None:
+        with self._poll_lock:
+            self._poll()
+
+    def _poll(self) -> None:
         for f in self.dir.glob("*.pt"):
             claimed = f.with_name(f.name + ".claimed")
             try:
@@ -416,16 +441,25 @@ class WeightReturn:
             except (OSError, RuntimeError, EOFError):
                 continue
             with self.lock:
-                self.pending[(blk["key"], blk["row0"])] = (t, blk)
+                old = self.pending.get((blk["key"], blk["row0"]))
+                if old is None or t >= old[0]:
+                    self.pending[(blk["key"], blk["row0"])] = (t, blk)
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+            self._thread = None
 
     @torch.no_grad()
     def apply(self) -> dict:
         """Set the base rows of every pending block. Returns counts, the drift measure (correction norm over
         the base rows' norm, and over the live adapter's norm on those rows) and the blocks' mean age."""
         t0 = time.perf_counter()
+        try:
+            self.poll()  # catch up: blocks written since the thread's last pass
+        except (OSError, RuntimeError, EOFError):
+            pass
         with self.lock:
             items, self.pending = list(self.pending.values()), {}
         E, s = self.lora.merges, self.lora.scale

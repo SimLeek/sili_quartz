@@ -183,3 +183,79 @@ def test_weight_return_sets_the_learner_base_to_the_played_weights(tmp_path, mon
     ret.apply()
     for n in ("a", "b"):
         assert torch.allclose(effective(learner, lora, n), getattr(actor, n).weight.float(), atol=1e-6)
+
+
+class _LockedDict(dict):
+    """A dict that records whether `lock` was held at every insert and delete."""
+
+    def __init__(self, lock):
+        super().__init__()
+        self.lock, self.held = lock, []
+
+    def __setitem__(self, k, v):
+        self.held.append(self.lock.locked())
+        super().__setitem__(k, v)
+
+    def __delitem__(self, k):
+        self.held.append(self.lock.locked())
+        super().__delitem__(k)
+
+
+def test_finals_and_state_change_only_under_the_lock(tmp_path, monkeypatch):
+    """The I/O thread inserts finals and reads state while the decision loop drops finals and writes state:
+    every change of either happens under the applier's lock."""
+    import sili_quartz.rl.lora_sync as ls
+
+    monkeypatch.setattr(ls, "ROW_BLOCK", 64)
+    actor, learner, lora, pub, app = setup(tmp_path)
+    app.finals, app.state = _LockedDict(app.lock), _LockedDict(app.lock)
+    for step in range(1, 13):
+        train_step(lora, learner)
+        merge = step % 3 == 0
+        pub.publish(final=merge)
+        if merge:
+            lora.merge()
+            pub.publish()
+        app.poll()
+        app.step(min_units=3)
+    app.poll()
+    app.drain()
+    assert app.finals.held and app.state.held and all(app.finals.held) and all(app.state.held)
+    assert not app.finals  # all consumed and dropped
+
+
+def test_weight_return_apply_sees_blocks_written_since_the_last_poll(tmp_path):
+    """apply() polls once more itself: a block the actor wrote after the background pass is not left for the
+    next optimizer step."""
+    from sili_quartz.rl.lora_sync import WeightReturn
+
+    torch.manual_seed(0)
+    actor = Tiny().half()
+    learner = copy.deepcopy(actor).float()
+    lora = ContinualLoRA({"a": learner.a, "b": learner.b}, rank=4)
+    pub = LoraPublisher(lora, {"norm": learner.norm}, tmp_path)
+    ret = WeightReturn(lora, pub, tmp_path, background=False)
+    app = LoraApplier(actor, tmp_path, background=False, return_weights=True)
+    train_step(lora, learner)
+    pub.publish()
+    app.poll()
+    app.drain()
+    app.returner.flush()
+    assert ret.apply()["ret_blocks"] > 0  # no explicit ret.poll()
+
+
+def test_actor_stop_joins_the_io_thread_and_writes_the_last_blocks(tmp_path):
+    torch.manual_seed(0)
+    actor = Tiny().half()
+    learner = copy.deepcopy(actor).float()
+    lora = ContinualLoRA({"a": learner.a, "b": learner.b}, rank=4)
+    pub = LoraPublisher(lora, {"norm": learner.norm}, tmp_path)
+    app = LoraApplier(actor, tmp_path, background=True, return_weights=True)
+    thread = app._thread
+    train_step(lora, learner)
+    pub.publish()
+    app.poll()  # alongside the I/O thread: one poll at a time
+    app.drain()
+    app.stop()
+    assert not thread.is_alive() and app._thread is None
+    assert not app.returner.pending and len(list((tmp_path / "back").glob("*.pt"))) == app.returned

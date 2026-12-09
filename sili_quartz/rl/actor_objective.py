@@ -204,6 +204,13 @@ class PerTokenTether(nn.Module):
             self.reduce = None
         self.bx: list[Tensor | None] = [None] * self.n_chunks
         self.by: list[Tensor | None] = [None] * self.n_chunks
+        self.reset()
+
+    def reset(self) -> None:
+        """Clear the online cache (step / step_slots): the next frame is a first frame."""
+        self.prev_pred: list[Tensor] | None = None  # frame t's column per chunk, graph kept for the backward
+        self.prev_copy: list[Tensor] | None = None  # frame t's chunk input per chunk (the copy baseline)
+        self.prev_shape = None  # what frame t + 1 must match to be scored (token count, slot grid)
 
     def _keep(self, i: int):
         def hook(_module, args):
@@ -215,13 +222,101 @@ class PerTokenTether(nn.Module):
     def _z(x: Tensor, ref: Tensor) -> Tensor:
         return (x - ref.mean(0)) / (ref.std(0) + 1e-5)
 
-    def forward(self, hs, runs: list[tuple[int, int]], slots: list[tuple[int, int]] | None = None,
+    def _column(self, hidden_states, lo: int, idx: Tensor) -> Tensor:
+        """The column at positions idx: the chunk's layer outputs (or MLP units) averaged, with graph."""
+        if self.units is not None:
+            return torch.stack([self.units[lo + j][0, idx] for j in range(self.chunk)]).mean(0).float()
+        return torch.stack([hidden_states[lo + j + 1][0, idx] for j in range(self.chunk)]).mean(0).float()
+
+    def _score(self, c: int, pred: Tensor, target: Tensor, copy: Tensor):
+        """Chunk c's loss for predictions pred (rows, d) against target (detached), with copy (detached) as
+        the baseline; updates chunk c's banks. Returns (loss, per-row error, per-row copy error, raw copy
+        error or None)."""
+        if self.reduce is not None:
+            pred = pred.reshape(pred.shape[0], -1, self.col_size).mean(-1)  # each width column's average
+            target, copy = target @ self.reduce, copy @ self.reduce
+        ref_x = pred.detach() if self.bx[c] is None else torch.cat([self.bx[c], pred.detach()], 0)
+        ref_y = target if self.by[c] is None else torch.cat([self.by[c], target], 0)
+        raw = None
+        # norm "none" (the design, what runs): plain averages compared with the input as they are.
+        # norm "bank" (inherited from ChunkTether): each side z-scored per dimension by its own bank
+        # of recent values; it rescaled the column's copy-like part and did not learn per token
+        if self.norm == "none":
+            err = (pred - target).pow(2).mean(1)
+            copy_err = (copy - target).pow(2).mean(1)
+            scale = copy_err.mean().detach() + 1e-9  # so 1.0 = as good as copy, per chunk
+            raw = round(float(scale), 4)  # copy's own error in raw units: shows input drift
+            err, copy_err = err / scale, copy_err / scale
+        else:
+            target_z, copy_z = self._z(target, ref_y), self._z(copy, ref_y)
+            err = (self._z(pred, ref_x) - target_z).pow(2).mean(1)  # per token
+            copy_err = (copy_z - target_z).pow(2).mean(1)
+        if self.weight == "change":
+            w = copy_err / (copy_err.mean() + 1e-9) + self.floor
+            loss = (w * err).sum() / w.sum()
+        else:
+            loss = err.mean()
+        self.bx[c] = ref_x[-self.bank_size:]
+        self.by[c] = ref_y[-self.bank_size:].detach()
+        return loss, err, copy_err, raw
+
+    def _report(self, scored: list, n_tok: int) -> dict:
+        losses, errs, copies, top_errs, top_copies, raw_copy = [], [], [], [], [], []
+        for loss, err, copy_err, raw in scored:
+            top = copy_err.topk(max(1, int(self.top * copy_err.numel()))).indices
+            losses.append(loss)
+            errs.append(round(float(err.mean()), 4))
+            copies.append(round(float(copy_err.mean()), 4))
+            top_errs.append(round(float(err[top].mean()), 4))
+            top_copies.append(round(float(copy_err[top].mean()), 4))
+            if raw is not None:
+                raw_copy.append(raw)
+        return {"tether_loss": torch.stack(losses).mean(), "tether_mse": float(np.mean(errs)),
+                "tether_copy_mse": float(np.mean(copies)), "tether_chunk_mse": errs,
+                "tether_chunk_copy_mse": copies, "tether_top_mse": top_errs, "tether_top_copy_mse": top_copies,
+                "tether_tokens": n_tok, **({"tether_raw_copy_mse": raw_copy} if raw_copy else {})}
+
+    def _online(self, hidden_states, targets: list[Tensor], shape, preds: list[Tensor],
+                copies: list[Tensor]) -> dict | None:
+        """Score the cached frame against this frame's targets (if it matches), then cache this frame."""
+        out = None
+        if self.prev_pred is not None and self.prev_shape == shape:
+            scored = [self._score(c, self.prev_pred[c], targets[c], self.prev_copy[c]) for c in range(self.n_chunks)]
+            out = self._report(scored, int(targets[0].shape[0]))
+            out["pair_skill"] = float(scored[0][2].detach().mean() - scored[0][1].detach().mean())
+        self.prev_pred, self.prev_copy, self.prev_shape = preds, copies, shape
+        return out
+
+    def step(self, hidden_states, image_idx: Tensor) -> dict | None:
+        """ONLINE: one frame per call, one backward per pair. hidden_states: this frame's forward alone
+        (hidden_states[i] = layer i's input, (1, L, d)), image_idx: its image tokens' positions. Scores the
+        previous frame's cached column against this frame's chunk input at the same patches, then caches
+        this frame's column. Returns None on a first frame or a resolution change; else the loss dict,
+        whose tether_loss holds the previous frame's graph: backward it before the next forward changes
+        the weights. Frame t's column cannot see action t (it comes after the patches): step_slots can."""
+        targets = [hidden_states[c * self.chunk][0, image_idx].detach().float() for c in range(self.n_chunks)]
+        preds = [self._column(hidden_states, c * self.chunk, image_idx) for c in range(self.n_chunks)]
+        return self._online(hidden_states, targets, int(image_idx.numel()), preds, targets)
+
+    def step_slots(self, hidden_states, slot_idx: Tensor, image_idx: Tensor, grid, pool: int = 1) -> dict | None:
+        """ONLINE, action-aware (streaming/query_slots.py): as step, with the column read at this turn's
+        query slots (after its action) and the target this frame's chunk input pooled over the slots'
+        pool x pool cells. grid: this frame's image_grid_thw row; a different grid starts over."""
+        from sili_quartz.streaming.query_slots import merged_grid, pool_cells
+
+        g = merged_grid(grid)
+        targets = [pool_cells(hidden_states[c * self.chunk][0, image_idx], *g, pool).detach().float()
+                   for c in range(self.n_chunks)]
+        preds = [self._column(hidden_states, c * self.chunk, slot_idx) for c in range(self.n_chunks)]
+        return self._online(hidden_states, targets, (int(slot_idx.numel()), g), preds, targets)
+
+    def forward(self, hidden_states, runs: list[tuple[int, int]], slots: list[tuple[int, int]] | None = None,
                 grids: list | None = None, pool: int = 1) -> dict | None:
         """OFFLINE: trains on a stored, replayed window, where frame t+1 is already in the
-        sequence. An online version (live, without replay) must keep each frame's column
-        prediction until the next frame arrives, then compare and backprop; it gets its own name.
+        sequence. The online version is step / step_slots (one frame per call, the column kept
+        until the next frame arrives).
 
-        hs: hidden states as the model returns them (hs[i] = layer i's input, (1, L, d)).
+        hidden_states: hidden states as the model returns them (hidden_states[i] = layer i's input, (1, L, d)).
         runs: (start, end) token positions of each turn's image tokens, in turn order.
         slots (action-aware, streaming/query_slots.py): (start, end) of each query-slot block; the
         block after action t (before frame t+1) is read instead of frame t's patches, against
@@ -244,18 +339,15 @@ class PerTokenTether(nn.Module):
                 return None
             pair_turn = [runs.index(p[1]) for p in pairs]  # each pair predicts this turn's next frame
             pair_n = [p[0][1] - p[0][0] for p in pairs]
-            dev = hs[0].device
+            dev = hidden_states[0].device
             x_idx = torch.cat([torch.arange(a, b) for (a, b), *_ in pairs]).to(dev)
 
             def pooled(h, which):  # frame t (1) or t + 1 (2) of every pair, pooled to the slot cells
                 return torch.cat([pool_cells(h[0, p[which][0]:p[which][1]], *p[3], pool) for p in pairs])
 
             def xyc(lo):
-                if self.units is not None:
-                    x = torch.stack([self.units[lo + j][0, x_idx] for j in range(self.chunk)]).mean(0).float()
-                else:
-                    x = torch.stack([hs[lo + j + 1][0, x_idx] for j in range(self.chunk)]).mean(0).float()
-                return x, pooled(hs[lo], 2).detach().float(), pooled(hs[lo], 1).detach().float()
+                return (self._column(hidden_states, lo, x_idx), pooled(hidden_states[lo], 2).detach().float(),
+                        pooled(hidden_states[lo], 1).detach().float())
 
             n_tok = int(x_idx.numel())
         else:
@@ -266,69 +358,28 @@ class PerTokenTether(nn.Module):
                 return None
             pair_turn, pair_n = keep_i, [b - a for (a, b), _ in pairs]
             # every frame-t image token position, all pairs concatenated: (pairs * tokens per frame,)
-            cur_idx = torch.cat([torch.arange(a, b) for (a, b), _ in pairs]).to(hs[0].device)
+            cur_idx = torch.cat([torch.arange(a, b) for (a, b), _ in pairs]).to(hidden_states[0].device)
             # the same patch's position in frame t+1, aligned element by element with cur_idx
-            nxt_idx = torch.cat([torch.arange(a, b) for _, (a, b) in pairs]).to(hs[0].device)
+            nxt_idx = torch.cat([torch.arange(a, b) for _, (a, b) in pairs]).to(hidden_states[0].device)
 
             def xyc(lo):
-                # the column: each frame-t patch's token vector averaged over the chunk's layer outputs
-                # (hs[lo+1] .. hs[lo+chunk]), (patches, d); MLP hidden units instead with units="mlp"
-                if self.units is not None:
-                    x = torch.stack([self.units[lo + j][0, cur_idx] for j in range(self.chunk)]).mean(0).float()
-                else:
-                    x = torch.stack([hs[lo + j + 1][0, cur_idx] for j in range(self.chunk)]).mean(0).float()
-                # the target: the chunk's input (hs[lo]) at the same patch on frame t+1, detached;
-                # copy, the baseline: the chunk's input at the patch on frame t
-                return x, hs[lo][0, nxt_idx].detach().float(), hs[lo][0, cur_idx].detach().float()
+                # the column at frame t's patches; the target: the chunk's input at the same patch on frame
+                # t+1, detached; copy, the baseline: the chunk's input at the patch on frame t
+                return (self._column(hidden_states, lo, cur_idx), hidden_states[lo][0, nxt_idx].detach().float(),
+                        hidden_states[lo][0, cur_idx].detach().float())
 
             n_tok = int(cur_idx.numel())
-        losses, mses, copies, top_mses, top_copies, raw_copy = [], [], [], [], [], []
+        scored = []
         for c in range(self.n_chunks):
-            lo = c * self.chunk
-            x, y, cur = xyc(lo)
-            if self.reduce is not None:
-                x = x.reshape(x.shape[0], -1, self.col_size).mean(-1)  # each width column's average
-                y, cur = y @ self.reduce, cur @ self.reduce
-            ref_x = x.detach() if self.bx[c] is None else torch.cat([self.bx[c], x.detach()], 0)
-            ref_y = y if self.by[c] is None else torch.cat([self.by[c], y], 0)
-            # norm "none" (the design, what runs): plain averages compared with the input as they are.
-            # norm "bank" (inherited from ChunkTether): each side z-scored per dimension by its own bank
-            # of recent values; it rescaled the column's copy-like part and did not learn per token
-            if self.norm == "none":
-                se = (x - y).pow(2).mean(1)
-                ce = (cur - y).pow(2).mean(1)
-                scale = ce.mean().detach() + 1e-9  # so 1.0 = as good as copy, per chunk
-                raw_copy.append(round(float(scale), 4))  # copy's own error in raw units: shows input drift
-                se, ce = se / scale, ce / scale
-            else:
-                yz, cz = self._z(y, ref_y), self._z(cur, ref_y)
-                se = (self._z(x, ref_x) - yz).pow(2).mean(1)  # per token
-                ce = (cz - yz).pow(2).mean(1)
-            if self.weight == "change":
-                w = ce / (ce.mean() + 1e-9) + self.floor
-                loss = (w * se).sum() / w.sum()
-            else:
-                loss = se.mean()
-            k = max(1, int(self.top * ce.numel()))
-            top = ce.topk(k).indices
-            if c == 0:
-                # each turn's prediction skill on its transition (copy error minus the column's, in units of
-                # the window's mean copy error): 0 on a still screen, > 0 when the change was predicted
-                skill = {t: float(cp.mean() - sp.mean()) for t, sp, cp in
-                         zip(pair_turn, se.detach().split(pair_n), ce.detach().split(pair_n))}
-            losses.append(loss)
-            mses.append(round(float(se.mean()), 4))
-            copies.append(round(float(ce.mean()), 4))
-            top_mses.append(round(float(se[top].mean()), 4))
-            top_copies.append(round(float(ce[top].mean()), 4))
-            self.bx[c] = ref_x[-self.bank_size:]
-            self.by[c] = ref_y[-self.bank_size:].detach()
-        total = torch.stack(losses).mean()
-        return {"tether_loss": total, "tether_mse": float(np.mean(mses)), "tether_copy_mse": float(np.mean(copies)),
-                "tether_chunk_mse": mses, "tether_chunk_copy_mse": copies,
-                "tether_top_mse": top_mses, "tether_top_copy_mse": top_copies, "tether_tokens": n_tok,
-                "pair_skill": skill,
-                **({"tether_raw_copy_mse": raw_copy} if raw_copy else {})}
+            x, y, cur = xyc(c * self.chunk)
+            scored.append(self._score(c, x, y, cur))
+        out = self._report(scored, n_tok)
+        # each turn's prediction skill on its transition (copy error minus the column's, in units of the
+        # window's mean copy error): 0 on a still screen, > 0 when the change was predicted
+        _, err0, copy0, _ = scored[0]
+        out["pair_skill"] = {t: float(cp.mean() - sp.mean()) for t, sp, cp in
+                             zip(pair_turn, err0.detach().split(pair_n), copy0.detach().split(pair_n))}
+        return out
 
 
 class OutputTether(nn.Module):
