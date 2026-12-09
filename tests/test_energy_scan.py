@@ -376,3 +376,27 @@ def test_kl_off_adds_nothing():
     site(x).backward(torch.zeros(1, 50, 6))
     assert torch.equal(x.grad, torch.zeros_like(x)) and en.kl_loss() is None
     en.remove()
+
+
+def test_signed_setpoint_trace_reads_underactive_above_overactive():
+    """trace_mode "setpoint" keeps the signed gap mean(energy - setpoint) next to the absolute one:
+    a silent site (spends nothing) reads above a strongly active one, and |signed| <= absolute."""
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = nn.Identity()
+    en = ScanEnergy([ScanSite(site, mean=0.5, scale=1.0, cost=0.03)], decay_div=40.0)
+    en.reactivity, en.wake_gradient, en.precision = 0.0, 0.0, 0.0
+    en.trace_mode, en.trace_sites = "setpoint", {0}
+    out = {}
+    for name, x in (("silent", torch.zeros(1, 40, 6)), ("active", torch.full((1, 40, 6), 5.0))):
+        en.begin_step(seed=1, at_rest=True)
+        with torch.no_grad():
+            site(x)
+        out[name] = (en.trace_signed[0].clone(), en.trace[0].clone())
+    (s_sil, a_sil), (s_act, a_act) = out["silent"], out["active"]
+    assert s_sil[-1] > s_act[-1]
+    assert (s_sil.abs() <= a_sil + 1e-6).all() and (s_act.abs() <= a_act + 1e-6).all()
+    en.remove()

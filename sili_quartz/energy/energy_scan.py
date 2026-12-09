@@ -225,6 +225,9 @@ class ScanEnergy:
         # forced to fire or shut off (batch 1), in trace[site] (T,); None = off
         self.trace_sites: set[int] | None = None
         self.trace: dict[int, Tensor] = {}
+        # trace_mode "setpoint" also keeps the signed gap, mean(energy - setpoint) per position: above 0 =
+        # the site's neurons spend less than they charge (underactive, "groggy"), below 0 = overactive
+        self.trace_signed: dict[int, Tensor] = {}
         # training mode (begin_step): each call restarts from the step's saved
         # state with the step's noise, so a checkpointed layer's recompute in
         # backward gives exactly the forward's output
@@ -368,6 +371,7 @@ class ScanEnergy:
                 # energy after the token's activity cost, before the fire / shut-off reset
                 e_after = c - self.doses[i][1] * (x.detach().float() / site.scale).abs()
                 self.trace[i] = (e_after - self.setpoint).abs().mean(-1)
+                self.trace_signed[i] = (e_after - self.setpoint).mean(-1)
             else:
                 self.trace[i] = hit.float().mean(-1).detach()
         out = out.reshape(t, b, n).transpose(0, 1)

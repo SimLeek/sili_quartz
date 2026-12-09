@@ -607,9 +607,13 @@ def main() -> None:
         loss_nov = None
         groups_t = None  # per-turn energy reading (8 layer groups) for the vector critic
         read_t = None  # per-turn 8-group energy reading as the critic's input (--critic-reads energy)
+        energy_gap = None  # signed mean(energy - setpoint) over the window's frames: > 0 underactive, < 0 overactive
         if "energy" in drives_set and energy.trace:
-            drives = energy_drive(energy.trace, image_runs(ids.tolist(), image_token, [t["state"] for t in turns]),
-                                  site_w)
+            frame_runs = image_runs(ids.tolist(), image_token, [t["state"] for t in turns])
+            drives = energy_drive(energy.trace, frame_runs, site_w)
+            if energy.trace_signed:
+                gaps = energy_drive(energy.trace_signed, frame_runs, site_w)
+                energy_gap = sum(gaps) / len(gaps) if gaps else None
             def group_reading(G: int) -> torch.Tensor:
                 per_g = n_layers // G
                 return torch.tensor([[float(sum(energy.trace[i][t["state"]]
@@ -628,6 +632,7 @@ def main() -> None:
                 else:
                     groups_t = group_reading(a.critic_groups)
             energy.trace = {}
+            energy.trace_signed = {}
         per_drive: dict[str, dict[int, float]] = {}
         rewards = {}
         if a.reward == "mi":
@@ -833,6 +838,7 @@ def main() -> None:
                "energy_intervened": energy.intervened_count() if d > 0 else 0,
                **({"energy_aux": round(float(energy_aux), 3)} if energy_aux is not None else {}),
                **({"energy_kl": round(float(energy_kl), 4)} if energy_kl is not None else {}),
+               **({"energy_gap": round(energy_gap, 4)} if energy_gap is not None else {}),
                # the setpoint's share of each energy site's gradient: max over sites, mean over
                # the MLP sites, and the last block's MLP site (the one with no task gradient at --w-pg 0)
                **({"sp_share_max": round(max(shares.values()), 3),
