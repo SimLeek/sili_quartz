@@ -449,6 +449,7 @@ class GameScalingPolicy:
             input_ids=inputs["input_ids"], pixel_values=inputs["pixel_values"],
             image_grid_thw=inputs["image_grid_thw"], mm_token_type_ids=inputs["mm_token_type_ids"],
             position_ids=positions[:, :, start:], past_key_values=self.cache, use_cache=True,
+            logits_to_keep=1,  # only the last position is sampled from
         )
         self.cache = out.past_key_values
         self.cache_text = full_text
@@ -689,7 +690,8 @@ class StreamingPolicy(GameScalingPolicy):
             out = self.model(
                 input_ids=inputs["input_ids"], pixel_values=inputs["pixel_values"],
                 image_grid_thw=inputs["image_grid_thw"], mm_token_type_ids=inputs["mm_token_type_ids"],
-                position_ids=positions, past_key_values=self.cache, use_cache=True)
+                position_ids=positions, past_key_values=self.cache, use_cache=True,
+                logits_to_keep=1)  # full-vocab logits for every turn token are ~150 MiB on a 6 GB card
             self.cache = out.past_key_values
             self.last_grid = inputs["image_grid_thw"][0].tolist()
             self.kv_len += n
