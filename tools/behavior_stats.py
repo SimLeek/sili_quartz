@@ -12,6 +12,11 @@ Per window of play (default 10 min) and per run:
   "groggy", < 0 overactive), and the screen's change between frames (raw copy error)
 - deaths: cause, seconds from death to respawn, and how that time was spent (median mouse move,
   clicks per decision on the death screen)
+- menu flashes: a menu (inventory: E; pause: Esc) opened and closed again between two frames that both
+  show play, from the executed key presses (see menu_flashes; the replay frames come once per decision,
+  ~0.4 s, so most flashes are seen in no frame), per minute and per window; also menus seen in exactly
+  one frame between play frames, E presses per minute and the share of frames on the inventory; and the
+  E / Esc presses grouped into bursts (within 1 s of each other) with their most common patterns
 
 Frame classes: inventory = share of near-(198,198,198) pixels in the centre >= 0.08; death screen =
 red / mean(green, blue) >= 1.7 over the hotbar strip (checked on N1, AQ and R2_n4 frames: inventory 0.147;
@@ -51,6 +56,100 @@ def parse_action(text: str):
     keys = {k for g in groups for k in g}
     clicks = sum("LB" in g for g in groups)
     return dx, dy, sc, keys, clicks
+
+
+STEP_S = 1.0 / 30.0
+MENU_KEYS = {"E", "Esc"}
+
+
+def step_groups(text: str) -> list[set[str]] | None:
+    """The 6 key groups of an action text, or None if it does not parse."""
+    inner = text.replace("<|action_start|>", "").replace("<|action_end|>", "")
+    parts = inner.split(";")
+    if len(parts) < 7:
+        return None
+    return [set(g.split()) for g in parts[1:7]]
+
+
+def menu_pairs(groups: list[set[str]], held_prev: set[str]) -> list[tuple[int, int, str]]:
+    """Menus opened and closed within these steps, starting with none open: [(open step, close step, kind)].
+    A press edge (in a step, not in the one before) of E opens / closes the inventory, of Esc closes it,
+    or opens / closes the pause menu when none is open."""
+    out, state, opened, prev = [], None, 0, held_prev
+    for j, g in enumerate(groups):
+        for key in sorted((g - prev) & MENU_KEYS):
+            if state is None:
+                state, opened = ("inventory" if key == "E" else "pause"), j
+            elif state == "inventory" or key == "Esc":
+                out.append((opened, j, state))
+                state = None
+        prev = g
+    return out
+
+
+def menu_bursts(acts: list[dict], gap_s: float = 1.0, top: int = 8) -> dict:
+    """E / Esc press edges grouped into bursts (each press within gap_s of the one before); the most common
+    patterns of bursts with two or more presses, e.g. 'E E' (inventory opened and closed), 'Esc Esc' (pause)."""
+    ev, prev = [], set()
+    for a in acts:
+        for j, g in enumerate((step_groups(a["text"]) if a.get("parsed", True) else None) or [set()] * 6):
+            ev += [(a["t"] + j * STEP_S, k) for k in sorted((g - prev) & MENU_KEYS)]
+            prev = g
+    bursts, cur = [], []
+    for t, k in ev:
+        if cur and t - cur[-1][0] > gap_s:
+            bursts.append(cur)
+            cur = []
+        cur.append((t, k))
+    if cur:
+        bursts.append(cur)
+    multi = [[k for _, k in b] for b in bursts if len(b) >= 2]
+    pats: dict[str, int] = {}
+    for b in multi:
+        key = " ".join(b) if len(b) <= 6 else " ".join(b[:6]) + f" ...({len(b)})"
+        pats[key] = pats.get(key, 0) + 1
+    minutes = (acts[-1]["t"] - acts[0]["t"]) / 60
+    return {"menu_presses_per_min": round(len(ev) / max(minutes, 1e-9), 3),
+            "bursts_2plus_per_min": round(len(multi) / max(minutes, 1e-9), 3),
+            "same_key_share": round(sum(len(set(b)) == 1 for b in multi) / len(multi), 3) if multi else None,
+            "top_bursts": sorted(pats.items(), key=lambda kv: -kv[1])[:top]}
+
+
+def menu_flashes(acts: list[dict], cls: dict) -> tuple[dict, list[dict]]:
+    """Menus opened and closed between two frames that both show play. With the pipelined executor, chunk n
+    runs while frame n+1 is captured and decided, so its effect shows from frame n+2: a flash in chunk n is
+    bounded by frames n+1 and n+2; one spanning chunks n and n+1, by frames n+1 and n+3. Local to those
+    frames, so a press the game ignored (death screen, chat) cannot shift the open / closed state for the
+    rest of the run. Also: menus seen in exactly one frame between play frames (open about one decision)."""
+    by_n = {a["n"]: a for a in acts}
+    groups = {a["n"]: (step_groups(a["text"]) if a.get("parsed", True) else None) or [set()] * 6 for a in acts}
+    out = []
+    for a in acts:
+        n = a["n"]
+        if n + 1 not in groups:
+            continue
+        held = groups[n - 1][-1] if n - 1 in groups else set()
+        one = menu_pairs(groups[n], held)
+        if cls.get(n + 1) == "play" and cls.get(n + 2) == "play":
+            out += [{"n": n, "t": a["t"], "kind": k, "open_s": round((c - o) * STEP_S, 3), "chunks": 1} for o, c, k in one]
+        if cls.get(n + 1) == "play" and cls.get(n + 3) == "play":
+            gap = by_n[n + 1]["t"] - a["t"] - 5 * STEP_S  # the last step is held until the next chunk starts
+            for o, c, k in menu_pairs(groups[n] + groups[n + 1], held):
+                if o < 6 <= c:
+                    out.append({"n": n, "t": a["t"], "kind": k, "open_s": round((c - o) * STEP_S + gap - STEP_S, 3),
+                                "chunks": 2})
+    ns = sorted(cls)
+    one_frame = sum(1 for n in ns if cls.get(n) == "inventory" and cls.get(n - 1) == "play" and cls.get(n + 1) == "play")
+    minutes = (acts[-1]["t"] - acts[0]["t"]) / 60
+    edges = sum(len((g - p) & {"E"}) for n in sorted(groups) for p, g in
+                zip([groups[n - 1][-1] if n - 1 in groups else set()] + groups[n][:-1], groups[n]))
+    summary = {"flashes": len(out), "flashes_per_min": round(len(out) / max(minutes, 1e-9), 3),
+               "inventory_flashes": sum(f["kind"] == "inventory" for f in out),
+               "pause_flashes": sum(f["kind"] == "pause" for f in out),
+               "median_flash_open_s": med([f["open_s"] for f in out]),
+               "one_frame_inventory": one_frame, "E_presses_per_min": round(edges / max(minutes, 1e-9), 3),
+               "inventory_frames": mean([float(cls.get(n) == "inventory") for n in ns if cls.get(n)])}
+    return summary, out
 
 
 def frame_class(path: Path) -> str | None:
@@ -125,6 +224,7 @@ def analyse(run: Path, window: float, stride: int) -> dict:
             "m_per_5min": round(dist, 1) if dist is not None else None,
             "energy_gap": mean([r["energy_gap"] for r in tr if r.get("energy_gap") is not None]),
             "screen_change": med([r["tether_raw_copy_mse"][0] for r in tr if r.get("tether_raw_copy_mse")]),
+            "flashes": None,
         })
         k += 1
 
@@ -155,11 +255,16 @@ def analyse(run: Path, window: float, stride: int) -> dict:
                           "to_respawn_s": round(te - td, 1), "death_screen_s": round(te - ts, 1),
                           "mouse_px_on_screen": med([abs(dx) + abs(dy) for dx, dy, *_ in pd]),
                           "clicks_on_screen": mean([cl for *_, cl in pd])})
+    menus, flashes = menu_flashes(acts, cls)
+    menus.update(menu_bursts(acts))
+    for w in windows:
+        w["flashes"] = sum(w["minute"] * 60 <= f["t"] - t0 < w["minute"] * 60 + window for f in flashes)
     confirmed = [d for d in per_death if not d["cause"].startswith("unknown")]
     resp = [d["to_respawn_s"] for d in confirmed]
     return {"run": run.name, "minutes": round((t1 - t0) / 60), "decisions": len(acts), "deaths": len(confirmed), "unconfirmed_red_screens": len(per_death) - len(confirmed),
             "chat_deaths": len(deaths),
-            "median_to_respawn_s": med(resp), "windows": windows, "deaths_detail": per_death}
+            "median_to_respawn_s": med(resp), "windows": windows, "deaths_detail": per_death,
+            "menus": menus}
 
 
 def main():
@@ -170,7 +275,7 @@ def main():
     ap.add_argument("--json", default=None, help="append one JSON line per run here")
     a = ap.parse_args()
     cols = ("minute", "decisions", "no_input", "mouse_px", "big_moves", "keys", "clicks", "inventory", "death_screen",
-            "m_per_5min", "energy_gap", "screen_change")
+            "m_per_5min", "energy_gap", "screen_change", "flashes")
     for r in a.runs:
         res = analyse(Path(r).expanduser(), a.window, a.stride)
         print(f"\n== {res['run']}: {res['minutes']} min, {res['decisions']} decisions, {res['deaths']} deaths, "
@@ -179,6 +284,7 @@ def main():
         print("  ".join(f"{c:>12}" for c in cols))
         for w in res["windows"]:
             print("  ".join(f"{str(w[c]):>12}" for c in cols))
+        print("  menus:", json.dumps(res["menus"]))
         for d in res["deaths_detail"]:
             print(f"  death at {d['minute']} min ({d['cause']}): respawn after {d['to_respawn_s']} s, "
                   f"{d['death_screen_s']} s on the death screen, mouse {d['mouse_px_on_screen']} px, "
