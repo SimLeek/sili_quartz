@@ -37,4 +37,5 @@ older B1c variants (uniform tether weighting; a code-layout check; a longer acto
 | ONCs | + continuous merging in the actor (reverted: slower) |
 | PTs, PTs2, PTs3 | the per-turn learner (one update per turn); PTs3 = each turn forwarded once (held graph), OOM from a leak |
 | PTAQs | the per-turn held-graph learner on the AQ configuration, OOM from the same leak |
-| PTs4, PTAQs2 | PTs3 and PTAQs again with the leak fixed |
+| PTs4, PTAQs2 | PTs3 and PTAQs again with the leak fixed (PTAQs2: the actor ran out of memory on the 2060) |
+| PTs5, PTAQs3 | + the tether's unit pooled over the window's transitions, actor memory logged |
