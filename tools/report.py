@@ -63,6 +63,37 @@ def behaviour(run_dir: Path, minutes: float = 30) -> tuple[float | None, float |
     return round(sum(scroll) / len(scroll), 2), round(st.median(mouse), 0)
 
 
+def menu_flashes(run_dir: Path) -> dict | None:
+    """Menus opened and closed between two play frames, per minute, and E presses per minute
+    (tools/behavior_stats.py menu_flashes; classifies every replay frame, so cached in the run dir)."""
+    f, replay = run_dir / "actor.jsonl", run_dir / "replay"
+    if not f.exists() or not replay.is_dir():
+        return None
+    cache, key = run_dir / "menu_flashes.json", f.stat().st_size
+    if cache.exists():
+        c = json.loads(cache.read_text())
+        if c.get("actor_bytes") == key:
+            return c
+    sys.path.insert(0, str(ROOT / "tools"))
+    import behavior_stats as bs
+
+    acts = []
+    for line in f.read_text().splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:  # a run cut off mid-write
+            continue
+        if r.get("t") and r.get("text"):
+            acts.append(r)
+    if len(acts) < 3:
+        return None
+    cls = {r["n"]: bs.frame_class(replay / f"{r['n']:06d}.jpg") for r in acts}
+    summary, _ = bs.menu_flashes(acts, cls)
+    summary["actor_bytes"] = key
+    cache.write_text(json.dumps(summary))
+    return summary
+
+
 def energy_trend(run_dir: Path) -> tuple[str | None, float | None, float | None]:
     """The energy objective (the trainer's per-turn drive), first fifth -> last fifth: (mode, first, last)."""
     f = run_dir / "trainer.jsonl"
@@ -183,6 +214,10 @@ COLUMNS = [
     ("menu share", "~", lambda res: (res.get("menu_share") or {}).get("menu_share")),
     ("menu first→last", "~", lambda res: (lambda m: None if not m else
                                            f"{m['menu_share_first']:.2f}→{m['menu_share_last']:.2f}")(res.get("menu_share"))),
+    ("flashes/min", "~", lambda res: res["_flashes"]["flashes_per_min"]),
+    ("inv / pause flashes", "~", lambda res: (lambda m: f"{m['inventory_flashes']} / {m['pause_flashes']}")(
+        res["_flashes"])),
+    ("E presses/min", "~", lambda res: res["_flashes"]["E_presses_per_min"]),
     ("scroll", "~", lambda res: res.get("_scroll")),
     ("mouse", "~", lambda res: res.get("_mouse")),
 ]
@@ -317,6 +352,7 @@ def collect(tasks: list[Task], runs: list[Path]) -> tuple[dict, dict]:
         mode, _, e_last = energy_trend(run)
         res["_energy_last"] = None if e_last is None else round(e_last, 3)
         res["_scroll"], res["_mouse"] = behaviour(run)
+        res["_flashes"] = menu_flashes(run)
         label = run.name[2:]
         row = {}
         for col, _, f in COLUMNS:
