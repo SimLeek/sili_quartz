@@ -47,6 +47,7 @@ the empowerment reward) are in history/examples/gamescaling_trainer.py, for old 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -615,12 +616,18 @@ def main() -> None:
                 fh.write(json.dumps({"t": round(time.time(), 1), "step": step, "decision": rows_[-1]["n"],
                                      "sample": k, "dose": d0, **res}) + "\n")
     def run_per_turn() -> None:
-        """--per-turn: the online learner. One turn per step, from the learner's own carried stream state:
-        turn t's forward with the graph, turn t+1's without (t+1's frame is the target of t's prediction,
-        its energy gives t's reward, its state the critic's next value), one backward, one optimizer step,
-        then t+1's snapshot starts the next step. The graph never outlives its step, so merges, weight
-        return and the optimizer change the weights only between forwards. No window replay; when an actor
-        snapshot newer than the learner's turn exists, the learner fell behind and jumps to it."""
+        """--per-turn: the online learner. One turn per step, from the learner's own carried stream state.
+        Each step runs turn t+1's forward with the graph: detached, its frame is the target of turn t's
+        prediction, its energy gives t's reward and its state the critic's next value; then turn t's
+        backward and one optimizer step. Turn t+1's graph is held and becomes the next step's turn t, so
+        each turn is forwarded once. Its saved tensors go through pass-through saved-tensor hooks, which
+        skip autograd's version check: the optimizer step, weight return and the step meter's trust
+        scaling change the weights in place while it is held, so its gradient is one update stale (the
+        activations from the weights before the update, the backward through the weights after it; the
+        difference is one optimizer step). A merge folds the adapters into the base and resets them, so a
+        graph held across one is dropped and that turn forwarded again (1 turn in --merge-every); so is a
+        graph held across a jump. No window replay; when an actor snapshot newer than the learner's turn
+        exists, the learner fell behind and jumps to it."""
         nonlocal step, last_probe
         from sili_quartz.streaming.gamescaling import INTERO_MARK  # noqa: F401  (intero runs unsupported)
         from sili_quartz.streaming.query_slots import merged_grid, pool_cells
@@ -685,6 +692,34 @@ def main() -> None:
             energy.trace, energy.trace_signed = {}, {}
             return (d_[0] if d_ else None), (g_[0] if g_ else None)
 
+        def forward_turn(s_, row, seed: int, hold: bool) -> dict:
+            """One turn's forward with the graph from snapshot s_, and what the step needs from it. hold: its
+            saved tensors skip autograd's version check, so it survives in-place weight changes until the
+            next step's backward (see the docstring)."""
+            inp_, turn_, tids_, _ = turn_input(s_, row)
+            ids_list_ = inp_["input_ids"][0].tolist()
+            th_ = turn_["think"] if row.get("thought") else []
+            keep_act_ = [p - 1 for p in turn_["action"]]
+            keep_ = torch.tensor(keep_act_ + [p - 1 for p in th_], device=a.device)
+            energy.begin_step(seed=seed, at_rest=False)
+            ctx = (torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v) if hold
+                   else contextlib.nullcontext())
+            with ctx:
+                out_ = model(**inp_, output_hidden_states=True, logits_to_keep=keep_)
+            nxt_ = continue_snapshot(inp_["past_key_values"], s_, len(ids_list_), int(inp_["position_ids"].max()) + 1,
+                                     owed_after(row, tok), row["n"])
+            nxt_["grid"] = inp_["image_grid_thw"][0].tolist()
+            if query is not None:
+                nxt_["slot_src"] = query.prev
+            drive_, gap_ = drive_of(ids_list_, turn_)
+            f = {"n": row["n"], "inp": inp_, "turn": turn_, "tids": tids_, "ids_list": ids_list_, "th": th_,
+                 "keep_act": keep_act_, "hs": out_.hidden_states, "logits": out_.logits[0], "nxt": nxt_,
+                 "drive": drive_, "gap": gap_, "energy_aux": energy.aux_loss(), "energy_kl": energy.kl_loss(),
+                 "merges": lora.merges}
+            energy.end_step()
+            return f
+
+        held, refwd = None, 0  # turn t+1's forward from the last step; turns forwarded twice (merge, jump, start)
         while (not a.seconds or time.time() - t_start < a.seconds) and (not a.steps or step < a.steps):
             if a.probe_every and time.time() - last_probe > a.probe_every:
                 last_probe = time.time()
@@ -694,7 +729,7 @@ def main() -> None:
             by_n = {r["n"]: r for r in rows}
             fresh = jump(by_n)
             if fresh is not None:
-                snap, jumps = fresh, jumps + 1
+                snap, jumps, held = fresh, jumps + 1, None
                 if tether is not None:
                     tether.reset()
             if snap is None or snap["n"] + 2 not in by_n:
@@ -703,7 +738,7 @@ def main() -> None:
             row_t, row_n = by_n[snap["n"] + 1], by_n[snap["n"] + 2]
             assert not row_t.get("intero_text"), "--per-turn: interoception runs are unsupported"
             if not row_t.get("sampled") or not row_n.get("sampled"):
-                snap = None  # a turn without logged tokens: the stream cannot be followed; wait for a snapshot
+                snap, held = None, None  # a turn without logged tokens: the stream cannot be followed; wait for a snapshot
                 continue
             if base_text is None:
                 base_text = turn_text(proc, system, USER_TEXT,
@@ -711,34 +746,22 @@ def main() -> None:
             d = dose_now()
             energy.enabled = d > 0
             energy.set_dose(cost_scale=d, noise_scale=d)
-            # turn t, with the graph
-            inp, turn, tids, img_t = turn_input(snap, row_t)
-            ids = inp["input_ids"][0]
-            ids_list = ids.tolist()
-            th = turn["think"] if row_t.get("thought") else []
-            keep_act = [p - 1 for p in turn["action"]]
-            keep = torch.tensor(keep_act + [p - 1 for p in th], device=a.device)
-            energy.begin_step(seed=a.seed * 1_000_003 + step, at_rest=False)
-            meter.begin_step()
-            out = model(**inp, output_hidden_states=True, logits_to_keep=keep)
-            hs, logits = out.hidden_states, out.logits[0]
-            del out
+            # turn t: the forward held from the last step, unless a merge or jump came between
+            cur = held if held is not None and held["n"] == row_t["n"] and held["merges"] == lora.merges else None
+            if cur is None:
+                held = None  # free a stale graph before the new forward
+                cur = forward_turn(snap, row_t, a.seed * 1_000_003 + step, hold=False)
+                refwd += 1
+            # turn t+1, with its graph held for the next step; detached it gives turn t's targets
+            meter.begin_step()  # the step meter samples t+1's tokens: the inputs this update acts on next
+            nf = forward_turn(cur["nxt"], row_n, a.seed * 1_000_003 + step + 1, hold=True)
+            inp, turn, tids, ids_list, th, keep_act = (cur[k] for k in ("inp", "turn", "tids", "ids_list", "th", "keep_act"))
+            hs, logits, nxt, drive_t, gap_t = cur["hs"], cur["logits"], cur["nxt"], cur["drive"], cur["gap"]
+            energy_aux, energy_kl = cur["energy_aux"], cur["energy_kl"]
             grid_t = inp["image_grid_thw"][0].tolist()
-            nxt = continue_snapshot(inp["past_key_values"], snap, len(ids_list), int(inp["position_ids"].max()) + 1,
-                                    owed_after(row_t, tok), row_t["n"])
-            nxt["grid"] = grid_t
-            if query is not None:
-                nxt["slot_src"] = query.prev
-            drive_t, gap_t = drive_of(ids_list, turn)
-            energy_aux, energy_kl = energy.aux_loss(), energy.kl_loss()
-            energy.end_step()
-            states_after_t = energy.snapshot_states()
-            # turn t+1, without: targets for turn t
-            with torch.no_grad():
-                inp_n, turn_n, _, _ = turn_input(nxt, row_n)
-                hs_n = model(**inp_n, output_hidden_states=True, logits_to_keep=1).hidden_states
-            drive_n, _ = drive_of(inp_n["input_ids"][0].tolist(), turn_n)
-            energy.load_states(states_after_t, a.device)  # the next step's turn t+1 starts from after t again
+            inp_n, turn_n, drive_n = nf["inp"], nf["turn"], nf["drive"]
+            hs_n = tuple(h.detach() for h in nf["hs"])
+            cur = None
             # rewards for turn t
             per_drive: dict[str, dict[int, float]] = {}
             if "energy" in drives_set and drive_t is not None and drive_n is not None:
@@ -830,6 +853,7 @@ def main() -> None:
             shares = energy.setpoint_shares() if energy_aux is not None else {}
             dzs = meter.after_update()
             del hs, hs_n, logits, loss, loss_t
+            held = nf
             step += 1
             trained += 1
             dual.update(float(pr))
@@ -840,6 +864,7 @@ def main() -> None:
             snap = nxt
             row = {"t": round(time.time(), 3), "step": step, "per_turn": True, "turn": row_t["n"],
                    "newest_decision": rows[-1]["n"], "behind": rows[-1]["n"] - row_n["n"], "jumps": jumps,
+                   "reforwarded": refwd,
                    "reward_mean": round(rewards[0], 4) if rewards else None,
                    **({f"reward_{k}": round(v[0], 4) for k, v in per_drive.items() if v}),
                    "logp_mean": round(float(lp_tok[ok].mean()), 3), "loss_pg": round(float(loss_pg), 4),
