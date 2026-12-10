@@ -2,13 +2,14 @@
 # Runner dashboard on the training machine's desktop, started at login (LXDE autostart):
 #   @bash /home/Bee/runs/dashboard/runner_dashboard_start.sh
 # Installs itself, tools/runner_dashboard.py and tools/browser_guard.py into ~/runs/dashboard, then
-# keeps three things up (each in its own restart loop, pid in ~/runs/dashboard/*.pid, a second
+# keeps four things up (each in its own restart loop, pid in ~/runs/dashboard/*.pid, a second
 # start does nothing for the ones alive):
 #   - the dashboard server (http://<host>:8765/, also reachable from the LAN)
 #   - the browser guard (kills browsers the game opens, spares the dashboard's Firefox)
 #   - Firefox on the dashboard with its own profile, window class "beerunner": openbox keeps it
 #     below every other window, undecorated and maximized (a live desktop background), and
 #     tools/minecraft.py's focus guard only closes browser classes, so it stays during sessions.
+#   - unhide: maps that window again when "show desktop" or minimize-all iconifies it
 # The profile sends no traffic off the machine: every non-local request goes to a dead local
 # proxy (127.0.0.1:9), and updates, telemetry, safe browsing, prefetch and DNS-over-HTTPS are off.
 # Usage: runner_dashboard_start.sh [install-from-dir]   (default: the directory of this script)
@@ -131,6 +132,18 @@ rm -rf "$P/sessionstore-backups" "$P/sessionstore.jsonlz4"
 exec env MOZ_CRASHREPORTER_DISABLE=1 /usr/lib/firefox/firefox --profile $P --no-remote --class beerunner --name beerunner http://localhost:$PORT/
 EOF
 loop firefox bash $D/firefox.sh
+# "show desktop" / minimize-all iconifies it too, leaving a black desktop: map it again
+cat > $D/unhide.sh.new <<'EOF'
+#!/bin/bash
+while sleep 5; do
+  for w in $(xdotool search --class beerunner 2>/dev/null); do  # skip Firefox's tiny helper windows
+    xdotool getwindowname "$w" 2>/dev/null | grep -q "^Bee Runner" || continue
+    xprop -id "$w" WM_STATE 2>/dev/null | grep -q Iconic && xdotool windowmap "$w"
+  done
+done
+EOF
+mv $D/unhide.sh.new $D/unhide.sh  # never rewrite a running script in place
+loop unhide bash $D/unhide.sh
 
 # the queue runner: if it is not running (e.g. after a reboot), start it paused, with the reason in
 # the pause file (the dashboard shows it), so nothing resumes unattended

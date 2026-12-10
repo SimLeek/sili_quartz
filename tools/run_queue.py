@@ -135,7 +135,7 @@ def next_jobs(q: dict) -> list[dict]:
     out = []
     for j in sorted((j for j in q["jobs"] if j.get("status", "pending") == "pending"), key=lambda j: j["order"]):
         gpus = set(j.get("gpus", []))
-        if gpus & busy or not set(j.get("after", [])) <= done:
+        if gpus & busy or not set(j.get("after") or []) <= done:
             continue
         out.append(j)
         busy |= gpus
