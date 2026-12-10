@@ -35,5 +35,6 @@ older B1c variants (uniform tether weighting; a code-layout check; a longer acto
 | ONs, ON2s | the online sync (v1, v2) |
 | ONWs | online + weight return |
 | ONCs | + continuous merging in the actor (reverted: slower) |
-| PTs, PTs2, PTs3 | the per-turn learner (one update per turn); PTs3 = each turn forwarded once (held graph) |
-| PTAQs | the per-turn learner on the AQ configuration |
+| PTs, PTs2, PTs3 | the per-turn learner (one update per turn); PTs3 = each turn forwarded once (held graph), OOM from a leak |
+| PTAQs | the per-turn held-graph learner on the AQ configuration, OOM from the same leak |
+| PTs4, PTAQs2 | PTs3 and PTAQs again with the leak fixed |
