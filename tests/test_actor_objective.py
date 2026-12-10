@@ -662,3 +662,30 @@ def test_online_tether_slots_score_within_the_turn_as_offline():
                                                 grids=[grid, grid], pool=pool)
     assert abs(float(ref["tether_loss"]) - float(out["tether_loss"])) < 1e-5
     assert ref["tether_chunk_mse"] == out["tether_chunk_mse"]
+
+
+def _still_last_transition(scale_calls: int) -> list[float]:
+    """Online tether, one transition per call (the per-turn learner): moving frames, then a still one."""
+    from sili_quartz.rl.actor_objective import PerTokenTether
+
+    torch.manual_seed(0)
+    n, d = 6, 8
+    t = PerTokenTether(4, chunk=4, n_tethered=1, norm="none", weight="uniform", d_model=d,
+                       scale_calls=scale_calls)
+    frames = [torch.randn(n, d) for _ in range(4)]
+    frames.append(frames[-1].clone())  # copy error 0 on the last transition
+    zeros = [torch.zeros(1, n, d)] * 4  # the column predicts 0
+    mses = []
+    for f_t, f_n in zip(frames, frames[1:]):
+        t.reset()  # as the per-turn learner: frame t with its graph, then frame t+1 as the target
+        t.step([f_t[None]] + zeros, torch.arange(n))
+        mses.append(t.step([f_n[None]] + zeros, torch.arange(n))["tether_mse"])
+    return mses
+
+
+def test_per_turn_tether_scale_pools_recent_transitions_so_a_still_frame_is_not_divided_by_zero():
+    one = _still_last_transition(1)
+    pooled = _still_last_transition(4)
+    assert one[-1] > 1e6  # the still transition alone: copy error 0, the unit ~1e-9
+    assert pooled[-1] < 10  # in units of the last 4 transitions' copy error
+    assert abs(one[0] - pooled[0]) < 1e-6  # the first call: nothing to pool yet

@@ -171,17 +171,25 @@ class PerTokenTether(nn.Module):
 
     def __init__(self, n_layers: int, chunk: int = 4, bank: int = 8192, n_tethered: int | None = None,
                  weight: str = "change", floor: float = 0.1, top: float = 0.1, col_size: int = 1,
-                 d_model: int = 1024, seed: int = 0, model: nn.Module | None = None, norm: str = "bank"):
+                 d_model: int = 1024, seed: int = 0, model: nn.Module | None = None, norm: str = "bank",
+                 scale_calls: int = 1):
         """col_size > 1: neural columns across width too. Each group of col_size neurons
         (averaged over the chunk's layers) carries one value: the input reduced to
         d_model / col_size values by a fixed random orthogonal projection (not trained),
-        so single neurons stay free and only each group's average is tied to the input."""
+        so single neurons stay free and only each group's average is tied to the input.
+        scale_calls (norm "none"): copy's error, the loss's unit, is pooled over the tokens of the last
+        scale_calls scored calls. 1 for a window (all its transitions are scored in one call); the
+        per-turn learner scores one transition per call and passes the window's transition count, so a
+        still screen (copy error 0) is not divided by ~0."""
         super().__init__()
         assert n_layers % chunk == 0 and weight in ("uniform", "change")
         self.chunk, self.bank_size, self.weight, self.floor, self.top = chunk, bank, weight, floor, top
         self.n_chunks = n_layers // chunk if n_tethered is None else min(n_tethered, n_layers // chunk)
         assert norm in ("bank", "none")
         self.norm = norm  # "none": raw vectors compared as they are, loss relative to copy's error
+        self.scale_calls = scale_calls
+        # per chunk, the last scale_calls calls' (copy error sum, token count)
+        self.scale_hist: list[list[tuple[float, int]]] = [[] for _ in range(self.n_chunks)]
         self.col_size = col_size
         # model given: the columns are made of the MLP hidden units (the down projection's
         # input, act(gate) * up, after energy), the same neurons energy acts on, instead of
@@ -244,8 +252,11 @@ class PerTokenTether(nn.Module):
         if self.norm == "none":
             err = (pred - target).pow(2).mean(1)
             copy_err = (copy - target).pow(2).mean(1)
-            scale = copy_err.mean().detach() + 1e-9  # so 1.0 = as good as copy, per chunk
-            raw = round(float(scale), 4)  # copy's own error in raw units: shows input drift
+            hist = (self.scale_hist[c] + [(float(copy_err.sum()), copy_err.numel())])[-self.scale_calls:]
+            self.scale_hist[c] = hist
+            # so 1.0 = as good as copy, per chunk
+            scale = sum(e for e, _ in hist) / sum(k for _, k in hist) + 1e-9
+            raw = round(float(copy_err.mean()), 4)  # copy's own error in raw units: shows input drift
             err, copy_err = err / scale, copy_err / scale
         else:
             target_z, copy_z = self._z(target, ref_y), self._z(copy, ref_y)

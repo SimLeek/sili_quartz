@@ -374,6 +374,10 @@ def main():
                    "prefill_s": round(policy.last_prefill_s, 3), "decode_s": round(policy.last_decode_s, 3),
                    "reused": policy.last_reused, "frame_age": round(frame_age, 3),
                    "query_pool": getattr(policy, "query_pool", 0), "button_filled": executor.filled}
+            if torch.cuda.is_available():  # the actor shares a 6 GB card with the game: watch its headroom
+                row["gpu_mib"] = round(torch.cuda.memory_allocated() / 2**20)
+                row["gpu_mib_reserved"] = round(torch.cuda.memory_reserved() / 2**20)
+                row["gpu_mib_max"] = round(torch.cuda.max_memory_allocated() / 2**20)
             if getattr(policy, "sampled_tokens", None):
                 row["sampled"] = list(policy.sampled_tokens)
                 row["sampled_logp"] = [round(v, 5) for v in policy.sampled_logp]

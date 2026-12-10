@@ -367,7 +367,8 @@ def main() -> None:
     # history/examples/gamescaling_trainer.py
     tether = (PerTokenTether(n_layers, chunk=a.tether_chunk, n_tethered=a.tether_chunks, weight=a.tether_weight,
                              col_size=1, d_model=model.config.text_config.hidden_size, seed=a.seed,
-                             norm="none").to(a.device) if a.tether == "tokens" else None)
+                             norm="none", scale_calls=a.window - 1 if a.per_turn else 1).to(a.device)
+              if a.tether == "tokens" else None)
     band = RowNormBand(linears) if a.renorm else None
     drive_base: dict[int, tuple[int, float]] = {}  # frame position -> (count, sum of drive reductions)
     drives_set = set(a.reward.split(","))
