@@ -449,6 +449,7 @@ An offline track; it does not need the game.
 | Grammar-constrained decoding, with the same mask in the trainer's log π and PPO ratio | action output | Without it, broken completions carried no gradient and became absorbing (A1pa, A1io: 70 % unparsed, 0 PPO turns). With it, every decision parses. [A1pa/A1io](../results/2026-11-27-screen-A1pa-A1io.md) |
 | Finite masked fill in the masked log-softmax | trainer | −inf gave NaN gradients on the first update (grammar smoke run) |
 | The trainer replays energy from the actor's saved state | every energy arm | From rest, the trainer's energy barely acted while the actor's had accumulated: PPO ratios compared different forward passes, and the curiosity drive read 0 ([Tin3_e](../results/2026-11-27-screen-Tin3_e.md)) |
+| Action-aware prediction: query slots in the actor's text predict the next frame after the action (AQ, `--query-pool 2`) | the predictor, on the N1 defaults | Same commit and flags as N1, 3 seeds each. Reward moves from flashing menus (a self-rewarding tic; flash − play +0.78 on N1, +0.18 on AQ) to holding them (+0.04 vs +0.69). AQ's flashing is unrewarded and fading at 2 h; two N1 seeds end parked in menus. Success (user). [menu flashes](../results/2026-12-10-menu-flash-reward.md) |
 
 ## Keep off (results)
 
