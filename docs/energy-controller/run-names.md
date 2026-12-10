@@ -19,7 +19,7 @@ Each line gives the change from the run it is built on. Data: `~/runs/t_<name>/`
 | R2e | R2 | the energy reading given to the critic only | |
 | **N1** | R2 | the 2026-12-08 defaults: setpoint 0.03 per token, both KLs 0.05, wake 1e-2, step meter. The control for AQ and ON | 3 seeds |
 | **AQ** | N1 | action-aware prediction: query slots in the actor's text predict the next frame *after* the action is chosen (k = 2) | 3 seeds |
-| AQP | AQ | + a critic head for the predictor's skill | queued |
+| AQP | AQ | + a critic head for the predictor's skill | 2 seeds |
 | **ON** | N1 | online learning: the learner trains only on the newest play and sends its adapters to the actor every step (offline runs train on windows from the whole replay) | 2 seeds |
 | **ONW** | ON | + weight return: the actor sends the weights it actually played (fp16-rounded) back, and the learner trains on those | 1 seed |
 
@@ -39,4 +39,4 @@ older B1c variants (uniform tether weighting; a code-layout check; a longer acto
 | PTAQs | the per-turn held-graph learner on the AQ configuration, OOM from the same leak |
 | PTs4, PTAQs2 | PTs3 and PTAQs again with the leak fixed (PTAQs2: the actor ran out of memory on the 2060) |
 | PTs5, PTAQs3 | + the tether's unit pooled over the window's transitions, actor memory logged (PTAQs3: the actor ran out of memory again, on a full-vocab logits transient) |
-| PTAQs4 | PTAQs3 with the actor computing logits for the last position only |
+| PTAQs4 | PTAQs3 with the actor computing logits for the last position only (passed; per-turn is now the default) |
