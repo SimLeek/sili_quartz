@@ -191,8 +191,9 @@ def main() -> None:
                     help="online learning: every step trains on the newest window of play (the actor's latest "
                          "decisions), never an older one from the replay; waits for new decisions when it has "
                          "caught up. Use with --lora-sync so each step's update reaches the actor right away")
-    ap.add_argument("--per-turn", action="store_true",
-                    help="online learner, one turn per step: carries the actor's stream itself (from the actor's "
+    ap.add_argument("--per-turn", action=argparse.BooleanOptionalAction, default=True,
+                    help="(default; --no-per-turn = window replay) online learner, one turn per step: "
+                         "carries the actor's stream itself (from the actor's "
                          "stream snapshots, its --stream-snapshot-every), trains turn t when turn t+1 arrives "
                          "(t's forward with the graph, t+1's without: the next frame, energy and value are t's "
                          "targets), one backward and optimizer step per turn, no window replay; jumps to a newer "
@@ -635,10 +636,12 @@ def main() -> None:
         from sili_quartz.streaming.query_slots import merged_grid, pool_cells
         from sili_quartz.streaming.stream_state import continue_snapshot, owed_after
 
-        assert a.reward != "mi" and a.w_rep == 0, "--per-turn: the predictive-information arm is window-only"
+        assert a.reward != "mi" and a.w_rep == 0, \
+            "--per-turn: the predictive-information arm is window-only (--no-per-turn)"
         assert critic is None or (a.critic_kind == "scalar" and a.critic_reads == "context"), \
             "--per-turn: only the scalar critic reading the hidden state (--critic-reads context)"
-        assert rnd is None and band is None, "--per-turn: --reward rnd and --renorm are window-only"
+        assert rnd is None and band is None, \
+            "--per-turn: --reward rnd and --renorm are window-only (--no-per-turn)"
         assert isinstance(tether, PerTokenTether) or tether is None
         model.gradient_checkpointing_disable()  # one turn's graph fits; energy then runs once per forward
         enc_ = lambda x: tok.encode(x, add_special_tokens=False)  # noqa: E731
@@ -733,6 +736,9 @@ def main() -> None:
                 if tether is not None:
                     tether.reset()
             if snap is None or snap["n"] + 2 not in by_n:
+                if snap is None and len(rows) > 300 and not any(replay.glob("stream_*.pt")):
+                    raise SystemExit("--per-turn: 300 decisions and no actor stream snapshot; run the actor "
+                                     "with --stream-snapshot-every (or the trainer with --no-per-turn)")
                 time.sleep(0.05)
                 continue
             row_t, row_n = by_n[snap["n"] + 1], by_n[snap["n"] + 2]

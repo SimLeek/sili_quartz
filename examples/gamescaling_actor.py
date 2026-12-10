@@ -221,8 +221,9 @@ def main():
     ap.add_argument("--energy-snapshot-every", type=int, default=30,
                     help="with --energy and --replay-dir: save the energy state every N decisions "
                          "(replay/energy_<n>.pt), so the trainer replays from the actor's state, not from rest")
-    ap.add_argument("--stream-snapshot-every", type=int, default=0,
-                    help="with --replay-dir and the streaming policy: save the model's carried state (Gated "
+    ap.add_argument("--stream-snapshot-every", type=int, default=10,
+                    help="(default 10, for the --per-turn learner; 0 = off) with --replay-dir and the "
+                         "streaming policy: save the model's carried state (Gated "
                          "DeltaNet recurrent/conv states, the attention KV window) after every Nth decision "
                          "(replay/stream_<n>.pt), so the trainer can start a window from it (--stream-state); "
                          "a ring of the last --stream-keep is kept (each is tens of MB)")
@@ -361,7 +362,8 @@ def main():
                 saver.submit(frame.save, a.replay_dir / f"{n:06d}.jpg", quality=90)
                 if energy is not None and a.energy_snapshot_every and n % a.energy_snapshot_every == 0:
                     saver.submit(torch.save, energy.snapshot_states(), a.replay_dir / f"energy_{n:06d}.pt")
-                if a.stream_snapshot_every and n % a.stream_snapshot_every == 0:
+                snap_due = a.stream_snapshot_every and n % a.stream_snapshot_every == 0
+                if snap_due and hasattr(policy, "decoder"):  # the streaming policy's carried state
                     # copied now (the next decision updates the cache in place), moved and written in the saver
                     snap = {"layers": stream_snapshot(policy.cache, policy.decoder.types), "n": n,
                             "next_pos": policy.next_pos, "kv_len": policy.kv_len, "owed": policy.owed,
