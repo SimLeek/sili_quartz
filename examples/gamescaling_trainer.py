@@ -627,8 +627,8 @@ def main() -> None:
         from sili_quartz.streaming.stream_state import continue_snapshot, owed_after
 
         assert a.reward != "mi" and a.w_rep == 0, "--per-turn: the predictive-information arm is window-only"
-        assert critic is None or (a.critic_kind == "scalar" and a.critic_reads == "hidden"), \
-            "--per-turn: the scalar critic reading the hidden state"
+        assert critic is None or (a.critic_kind == "scalar" and a.critic_reads == "context"), \
+            "--per-turn: only the scalar critic reading the hidden state (--critic-reads context)"
         assert rnd is None and band is None, "--per-turn: --reward rnd and --renorm are window-only"
         assert isinstance(tether, PerTokenTether) or tether is None
         model.gradient_checkpointing_disable()  # one turn's graph fits; energy then runs once per forward
