@@ -122,6 +122,29 @@ def test_executor_presses_on_change_and_moves_the_mouse_relatively_over_six_step
     assert c.calls[-1] == ("key", "ctrlleft", False)
 
 
+def test_button_debounce_ignores_short_gaps_across_chunks_and_keeps_clicks():
+    c = _FakeClient()
+    ex = RobonetExecutor(c, step_s=0.0, button_release_steps=2)
+    ex.execute(parse_action("<|action_start|>0 0 0 ; LB ; ; LB ; LB W ; ; LB<|action_end|>"))
+    ex.execute(parse_action("<|action_start|>0 0 0 ; ; LB ; ; ; ; <|action_end|>"))  # the 1-step gaps span chunks
+    buttons = [x for x in c.calls if x[0] == "button"]
+    assert buttons == [("button", "left", True), ("button", "left", False)]  # one hold, released after 2 gap steps
+    assert ex.filled == 4  # the four 1-step gaps
+    assert ("key", "w", False) in c.calls  # keys are not debounced
+    ex.execute(parse_action("<|action_start|>0 0 0 ; LB ; ; ; ; ; <|action_end|>"))  # a 1-step click still clicks
+    assert [x for x in c.calls if x[0] == "button"][-2:] == [("button", "left", True), ("button", "left", False)]
+    ex.execute(parse_action("<|action_start|>0 0 0 ; RB ; RB ; ; RB ; RB ; <|action_end|>"))
+    ex.release_all()  # releases at once, debounce or not
+    assert c.calls[-1] == ("button", "right", False) and not ex.held and not ex.absent
+
+
+def test_button_debounce_off_releases_at_once():
+    c = _FakeClient()
+    ex = RobonetExecutor(c, step_s=0.0)
+    ex.execute(parse_action("<|action_start|>0 0 0 ; LB ; ; LB ; ; ; <|action_end|>"))
+    assert [x[2] for x in c.calls if x[0] == "button"] == [True, False, True, False] and ex.filled == 0
+
+
 def test_action_vocab_covers_every_token_of_valid_actions():
     tok_dir = MODEL_DIR / "tokenizer.json"
     if not tok_dir.exists():

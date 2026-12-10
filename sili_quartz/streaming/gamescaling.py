@@ -821,17 +821,38 @@ class RobonetExecutor:
     clicks where the pointer is. In-game Minecraft re-centres the pointer and
     reads each move as camera rotation (needs rawMouseInput:false); on menus
     the moves add up and move the cursor, as with a real mouse. The frame
-    must be the screen with no letterbox (brain ai_res 16:9)."""
+    must be the screen with no letterbox (brain ai_res 16:9).
 
-    def __init__(self, client, step_s: float = 1.0 / 30.0):
-        self.client, self.step_s = client, step_s
+    button_release_steps (mouse buttons only; 1 = release as soon as a step
+    leaves the button out): a held button is released only once the model has
+    left it out of this many steps in a row, across chunk boundaries. Presses
+    stay immediate. The model holds a button by repeating it in every step, and
+    sampling drops it from single steps (median hold 2 steps, about half of
+    all gaps 1-2 steps); a Minecraft client tick (50 ms) that sees the button
+    up stops block breaking and resets its progress. 2 = gaps shorter than a
+    tick are ignored. `filled` counts the steps a button stayed held for it."""
+
+    def __init__(self, client, step_s: float = 1.0 / 30.0, button_release_steps: int = 1):
+        assert button_release_steps >= 1
+        self.client, self.step_s, self.button_release_steps = client, step_s, button_release_steps
         self.held: set[str] = set()
+        self.absent: dict[str, int] = {}  # held button -> steps in a row the model left it out
+        self.filled = 0
 
     def _set_held(self, tokens: list[str]) -> None:
         want = {t for t in tokens if t in TO_ROBONET or t in MOUSE_BUTTONS}
-        for t in self.held - want:
+        for t in want:
+            self.absent.pop(t, None)
+        for t in sorted(self.held - want):
+            if t in MOUSE_BUTTONS:
+                self.absent[t] = self.absent.get(t, 0) + 1
+                if self.absent[t] < self.button_release_steps:
+                    want.add(t)  # still held: a gap shorter than the debounce
+                    self.filled += 1
+                    continue
+                del self.absent[t]
             self._send(t, False)
-        for t in want - self.held:
+        for t in sorted(want - self.held):
             self._send(t, True)
         self.held = want
 
@@ -854,7 +875,9 @@ class RobonetExecutor:
             time.sleep(max(0.0, self.step_s - (time.perf_counter() - t0)))
 
     def release_all(self) -> None:
-        self._set_held([])
+        for t in sorted(self.held):
+            self._send(t, False)
+        self.held, self.absent = set(), {}
 
 
 class PipelinedExecutor(RobonetExecutor):
@@ -868,8 +891,8 @@ class PipelinedExecutor(RobonetExecutor):
     responses between the slow model's decisions), which should replace it
     (TODO.md, Latency)."""
 
-    def __init__(self, client, step_s: float = 1.0 / 30.0):
-        super().__init__(client, step_s)
+    def __init__(self, client, step_s: float = 1.0 / 30.0, button_release_steps: int = 1):
+        super().__init__(client, step_s, button_release_steps)
         import queue
         import threading
 

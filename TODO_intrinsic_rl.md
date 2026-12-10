@@ -32,6 +32,22 @@ Not queued, because they need code first: action-aware prediction (10b), the cri
 groups on the fixed critic, live p < 1. After the first readings: third seeds where two seeds
 disagree, and offline A8b-family runs read with probe v4 (graph-dead vs conditional).
 
+## Next round's arms (added after this batch)
+
+- [ ] **Mouse-button debounce** (user, 2026-12-09: an arm, since it changes what the model learns from):
+      actor `--button-release-steps 2` against 1 (off), on whichever models go ahead after RPT_G123.
+      Why: the model holds a button by repeating it in every 33 ms step. Sampling drops it from single
+      steps: LB median hold 2 steps in every run (t_A1-act ... t_N1), max 115. About half of all gaps are
+      1-2 steps (N1: 5201 1-step + 3271 2-step of 13805), and only 6-25 holds per 2 h run reach 1 s. A
+      Minecraft client tick (50 ms) that sees attack up stops block breaking and resets its progress
+      (dirt by hand ~23 steps, logs ~90). Robonet holds a button fine (pyautogui mouseDown until mouseUp,
+      no button watchdog). 2 = gaps shorter than one tick are ignored, derived from the tick, not tuned;
+      presses stay immediate, so 1-step clicks (menus, respawn) still click. A 2-step gap then becomes a
+      33 ms release, which the game sees about 2 times in 3, as now. Read: hold-length histogram (from
+      `text`), `button_filled`, blocks broken / items picked up, the energy and novelty rewards on hold
+      chunks vs click chunks (clicking in the air swings the arm every click, holding swings once: the
+      visual-change rewards may favour clicks).
+
 ## Last before merge (user, 2026-12-09 review)
 
 - [ ] Names, not acronyms, for variables in every file this PR changes (`sp_g` -> `setpoint_grad`, `hs` ->

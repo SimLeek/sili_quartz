@@ -230,6 +230,10 @@ def main():
     ap.add_argument("--energy-io", action="store_true",
                     help="with --energy: also the input neurons (token embeddings, vision merger) and the "
                          "output neurons (action-choice probabilities)")
+    ap.add_argument("--button-release-steps", type=int, default=1,
+                    help="mouse buttons: release a held button only after the model leaves it out of this many "
+                         "33 ms steps in a row (1 = at once; 2 = ignore gaps shorter than a Minecraft tick, which "
+                         "would otherwise reset block breaking). Changes what the game receives: an arm, not a fix")
     ap.add_argument("--grammar", action="store_true",
                     help="mask sampling to the action format, so every decision parses (the trainer must "
                          "run with --grammar too)")
@@ -309,7 +313,7 @@ def main():
         saver = ThreadPoolExecutor(max_workers=1)
     dose = 0.0
     pipelined = not a.no_pipeline
-    executor = PipelinedExecutor(client) if pipelined else RobonetExecutor(client)
+    executor = (PipelinedExecutor if pipelined else RobonetExecutor)(client, button_release_steps=a.button_release_steps)
     client.set_want_control("ai")
     t_start, n, parsed = time.time(), 0, 0
     compute_est = 0.3  # running estimate of seconds per decision
@@ -369,7 +373,7 @@ def main():
                    "seconds": round(policy.last_seconds, 3), "prompt_tokens": policy.last_prompt_tokens,
                    "prefill_s": round(policy.last_prefill_s, 3), "decode_s": round(policy.last_decode_s, 3),
                    "reused": policy.last_reused, "frame_age": round(frame_age, 3),
-                   "query_pool": getattr(policy, "query_pool", 0)}
+                   "query_pool": getattr(policy, "query_pool", 0), "button_filled": executor.filled}
             if getattr(policy, "sampled_tokens", None):
                 row["sampled"] = list(policy.sampled_tokens)
                 row["sampled_logp"] = [round(v, 5) for v in policy.sampled_logp]
