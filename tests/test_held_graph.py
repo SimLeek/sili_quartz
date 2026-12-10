@@ -1,11 +1,15 @@
 """What the --per-turn learner relies on (examples/gamescaling_trainer.py, run_per_turn): a forward made under
 pass-through saved-tensor hooks can be backpropagated after the optimizer, weight return and the step meter changed
-the weights in place, and its gradient then differs from the exact one by about one optimizer step."""
+the weights in place, and its gradient then differs from the exact one by about one optimizer step; a held
+graph dropped without a backward (a jump or merge) is freed."""
+
+import gc
+import weakref
 
 import pytest
 import torch
 
-from sili_quartz.rl.continual import ContinualLoRA
+from sili_quartz.rl.continual import ContinualLoRA, held_graph
 
 
 def _setup():
@@ -43,7 +47,7 @@ def test_held_graph_survives_in_place_changes_and_is_one_step_stale(lr):
     net, lora = _setup()
     opt = torch.optim.AdamW(lora.parameters(), lr=lr)
     x_t, x_n = torch.randn(4, 16), torch.randn(4, 16)
-    with torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v):
+    with held_graph():
         held = _loss(net, x_n)  # turn t+1's forward, held
     opt.zero_grad()
     _loss(net, x_t).backward()  # turn t's backward
@@ -68,3 +72,19 @@ def test_held_graph_survives_in_place_changes_and_is_one_step_stale(lr):
     err = ((stale - exact).norm() / exact.norm()).item()
     assert err < 20 * step.item(), (err, step.item())  # off by about one step's size, not by the gradient
     assert torch.nn.functional.cosine_similarity(stale, exact, dim=0) > 0.99
+
+
+def _dropped_output_alive(hooks) -> bool:
+    net, _ = _setup()
+    with hooks():
+        y = torch.tanh(net(torch.randn(4, 16)))  # tanh saves its own output
+    ref = weakref.ref(y)
+    del y
+    gc.collect()
+    return ref() is not None
+
+
+def test_a_held_graph_dropped_without_backward_is_freed():
+    assert not _dropped_output_alive(held_graph)
+    # what it guards against: a pack hook returning the tensor itself leaks the dropped graph
+    assert _dropped_output_alive(lambda: torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v))

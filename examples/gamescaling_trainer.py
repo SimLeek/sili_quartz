@@ -67,7 +67,8 @@ from sili_quartz.history.predictive_info import PredictiveInfo
 from sili_quartz.rl.critic import WarmCritic
 from sili_quartz.rl.step_meter import SAMPLE_TOKENS, StepMeter, energy_site_producers
 from sili_quartz.rl.continual import (
-    ContinualLoRA, RowNormBand, WeightSync, direct_params, load_checkpoint, reset_adam_state, sync_tensors, target_linears,
+    ContinualLoRA, RowNormBand, WeightSync, direct_params, held_graph, load_checkpoint, reset_adam_state, sync_tensors,
+    target_linears,
 )
 from sili_quartz.streaming.gamescaling import (
     ACTION_END, MINECRAFT_KEYS, MINECRAFT_RULES, NOOP_TEXT, USER_TEXT, ActionGrammar, action_prefix_state,
@@ -620,7 +621,7 @@ def main() -> None:
         Each step runs turn t+1's forward with the graph: detached, its frame is the target of turn t's
         prediction, its energy gives t's reward and its state the critic's next value; then turn t's
         backward and one optimizer step. Turn t+1's graph is held and becomes the next step's turn t, so
-        each turn is forwarded once. Its saved tensors go through pass-through saved-tensor hooks, which
+        each turn is forwarded once. Its saved tensors go through saved-tensor hooks (held_graph), which
         skip autograd's version check: the optimizer step, weight return and the step meter's trust
         scaling change the weights in place while it is held, so its gradient is one update stale (the
         activations from the weights before the update, the backward through the weights after it; the
@@ -702,9 +703,7 @@ def main() -> None:
             keep_act_ = [p - 1 for p in turn_["action"]]
             keep_ = torch.tensor(keep_act_ + [p - 1 for p in th_], device=a.device)
             energy.begin_step(seed=seed, at_rest=False)
-            ctx = (torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v) if hold
-                   else contextlib.nullcontext())
-            with ctx:
+            with held_graph() if hold else contextlib.nullcontext():
                 out_ = model(**inp_, output_hidden_states=True, logits_to_keep=keep_)
             nxt_ = continue_snapshot(inp_["past_key_values"], s_, len(ids_list_), int(inp_["position_ids"].max()) + 1,
                                      owed_after(row, tok), row["n"])
@@ -853,7 +852,7 @@ def main() -> None:
             shares = energy.setpoint_shares() if energy_aux is not None else {}
             dzs = meter.after_update()
             del hs, hs_n, logits, loss, loss_t
-            held = nf
+            held, nf = nf, None  # one reference: a jump or merge then frees it before the turn is re-forwarded
             step += 1
             trained += 1
             dual.update(float(pr))

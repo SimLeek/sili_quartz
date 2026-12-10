@@ -124,6 +124,14 @@ class ContinualLoRA(nn.Module):
         self._hooks.clear()
 
 
+def held_graph():
+    """Saved-tensor hooks for a forward whose backward runs after the weights change in place (one optimizer
+    step later): hooks skip autograd's version check. The pack hook returns a detached view (same storage, so
+    the gradient sees the new weights): returning the tensor itself would tie an op's saved output to its own
+    grad_fn in a cycle that only a backward breaks, so a held graph dropped without one would never be freed."""
+    return torch.autograd.graph.saved_tensors_hooks(lambda v: v.detach(), lambda v: v)
+
+
 def reset_adam_state(opt: torch.optim.Optimizer, params) -> None:
     """Drop optimizer state for `params` (ReLoRA resets it at each merge: the
     moments belong to the old A, B)."""
