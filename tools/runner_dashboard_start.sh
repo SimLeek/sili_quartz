@@ -19,7 +19,7 @@ D=~/runs/dashboard
 P=$D/ffprofile
 PORT=8765
 mkdir -p $D $P/chrome
-for f in runner_dashboard.py browser_guard.py runner_dashboard_start.sh; do
+for f in runner_dashboard.py browser_guard.py browser_guard_toggle.py runner_dashboard_start.sh; do
   [ -f "$SRC/$f" ] && [ "$SRC/$f" != "$D/$f" ] && cp "$SRC/$f" "$D/$f"
 done
 export DISPLAY=${DISPLAY:-:0} XAUTHORITY=${XAUTHORITY:-/run/user/$(id -u)/lyxauth} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}

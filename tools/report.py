@@ -536,7 +536,16 @@ def main() -> None:
         else:
             env2 = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":0"),
                         XAUTHORITY=os.environ.get("XAUTHORITY", f"/run/user/{os.getuid()}/lyxauth"))
-            subprocess.Popen(["xdg-open", str(out_dir / "report.html")], env=env2, start_new_session=True,
+            # the desktop's default browser is a no-op (game link dialogs), and the browser guard kills any
+            # Firefox but the dashboard's and this viewer profile's (tools/browser_guard.py)
+            prof = Path.home() / "runs" / "report" / "ffprofile"
+            prof.mkdir(parents=True, exist_ok=True)
+            quiet = Path.home() / "runs" / "dashboard" / "ffprofile" / "user.js"  # no traffic off the machine
+            if quiet.exists() and not (prof / "user.js").exists():
+                (prof / "user.js").write_text(quiet.read_text())
+            env2["MOZ_CRASHREPORTER_DISABLE"] = "1"
+            subprocess.Popen(["firefox", "--profile", str(prof), "--no-remote", str(out_dir / "report.html")],
+                             env=env2, start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

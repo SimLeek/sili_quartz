@@ -10,6 +10,14 @@ a browser the game opens is in the game's session. The session of the dashboard'
 (an argument ending in dashboard/firefox.sh) is kept too: a Firefox restarting after a kill first runs as a bare
 /usr/lib/firefox/firefox, before any process carries the profile (killed that way, it never came back:
 2026-12-09, after a second, older kill-all guard took the dashboard down). Each kill is logged.
+The viewer profile (--viewer-profile, default ~/runs/report/ffprofile) is kept the same way: a Firefox
+started with it is a window for people (reports), which the game cannot produce either. The desktop's
+default browser is a no-op (noop-url.desktop), so xdg-open opens nothing; start the viewer directly:
+    firefox --profile ~/runs/report/ffprofile --no-remote URL
+Off switch: while the flag file (--off-flag, default ~/runs/dashboard/guard.off) exists the guard kills
+nothing, except during a training session (a live ~/runs/t_*/guard.pid), when it always guards. The
+desktop toggle tools/browser_guard_toggle.py sets and clears the flag behind a passphrase (the agent
+types only game keys).
 """
 
 from __future__ import annotations
@@ -43,21 +51,51 @@ def is_firefox(argv: list[str], comm: str) -> bool:
     return comm in ("firefox", "firefox-bin") or bool(argv and argv[0].startswith("/usr/lib/firefox"))
 
 
-def kept(table, keep_profile: str) -> set[int]:
+VIEWER_PROFILE = str(Path.home() / "runs" / "report" / "ffprofile")
+OFF_FLAG = str(Path.home() / "runs" / "dashboard" / "guard.off")
+
+
+def session_running(runs: Path = Path.home() / "runs") -> bool:
+    """A training session is live: its guard.pid names a running process (as tools/report.py checks)."""
+    for f in runs.glob("t_*/guard.pid"):
+        try:
+            os.kill(int(f.read_text().strip()), 0)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def kept(table, keep_profile: str, viewer_profile: str = VIEWER_PROFILE) -> set[int]:
     sessions = {sid for sid, argv, _ in table.values()
-                if sid > 1 and (keep_profile in argv or any(x.endswith("dashboard/firefox.sh") for x in argv))}
+                if sid > 1 and (keep_profile in argv or viewer_profile in argv
+                                or any(x.endswith("dashboard/firefox.sh") for x in argv))}
     return {pid for pid, (sid, _, _) in table.items() if sid in sessions}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--keep-profile", default=str(Path.home() / "runs" / "dashboard" / "ffprofile"))
+    ap.add_argument("--viewer-profile", default=VIEWER_PROFILE)
+    ap.add_argument("--off-flag", default=OFF_FLAG)
     ap.add_argument("--log", default=str(Path.home() / "runs" / "browser_guard.log"))
     a = ap.parse_args()
     me = os.getpid()
+    off, checked, was_off = False, 0.0, False
     while True:
+        if time.time() - checked > 5:  # the flag and the session check, every 5 s
+            checked = time.time()
+            off = os.path.exists(a.off_flag) and not session_running()
+            if off != was_off:
+                with open(a.log, "a") as fh:
+                    now = f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC"
+                    fh.write(f"{now} guard {'off' if off else 'on'}\n")
+                was_off = off
+        if off:
+            time.sleep(0.5)
+            continue
         table = procs()
-        keep = kept(table, a.keep_profile)
+        keep = kept(table, a.keep_profile, a.viewer_profile)
         for pid, (_, argv, comm) in table.items():
             if pid != me and pid not in keep and is_firefox(argv, comm):
                 try:
