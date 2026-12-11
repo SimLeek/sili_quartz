@@ -24,6 +24,21 @@ Each line gives the change from the run it is built on. Data: `~/runs/t_<name>/`
 | **ON** | N1 | online learning: the learner trains only on the newest play and sends its adapters to the actor every step (offline runs train on windows from the whole replay) | 2 seeds |
 | **ONW** | ON | + weight return: the actor sends the weights it actually played (fp16-rounded) back, and the learner trains on those | 1 seed |
 
+## Combination round (2026-12-11, after the robonet video fix)
+
+Earlier runs played on video that robonet delivered up to 15-25 s late (a GIL stall in its receiver,
+SimLeek/robot_network#8); their internal and long-term results stand, their exact actions may not. This
+round combines the pieces kept so far and leaves each out once (leave-one-out), 2 seeds each.
+
+| name | what it is |
+|---|---|
+| CMB | N1 defaults (setpoint + critic on the hidden state, reactivity, KLs, wake, step meter, change-weighted tether) + AQ + longer actor context (`--max-len auto`) + mouse-button debounce (`--button-release-steps 2`) + online per-turn learning with LoRA sync and weight return |
+| CMB_noAQ | CMB without action-aware prediction |
+| CMB_noCtx | CMB with the fixed 8192-token actor context |
+| CMB_noDeb | CMB without the debounce |
+| CMB_noOn | CMB with offline window training, no sync |
+| CMBs | the 15-min smoke of CMB |
+
 Other single-flag arms on the N1 defaults (G2/G3, two seeds each): KLoff / KLpop / KLunit (which energy KLs are on),
 SP01 / SP10 (setpoint 0.01 / 0.1 per token), TR07 (step trust 0.07), WK0 (wake gradient off), D16 / D66 (energy dose
 16 / 66 instead of 33), UW (tether weighted uniformly), CRe (energy reading to the critic only). U1, W1, W2 are
