@@ -388,9 +388,15 @@ def write_report(out_dir: Path, table: dict, layers: dict, floors: dict, tasks: 
     figs = []
     if layers:
         fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-        for label, ld in layers.items():
-            axes[0].plot(range(1, len(ld["change"]) + 1), ld["change"], label=label)
-            axes[1].plot(range(1, len(ld["diversity"]) + 1), ld["diversity"], label=label)
+        from matplotlib.colors import hsv_to_rgb
+
+        n = len(layers)
+        for i, (label, ld) in enumerate(layers.items()):
+            # one hue per run, evenly around the wheel (the default cycle repeats after 10 runs);
+            # alternating dashes keep neighbouring hues apart
+            style = dict(label=label, color=hsv_to_rgb((i / n, 0.85, 0.8)), linestyle=("-", "--", ":")[i % 3])
+            axes[0].plot(range(1, len(ld["change"]) + 1), ld["change"], **style)
+            axes[1].plot(range(1, len(ld["diversity"]) + 1), ld["diversity"], **style)
         axes[0].set(title="output change between frames, per block", xlabel="block", ylabel="mean |dh| / |h|")
         axes[1].set(title="frame diversity per block (effective directions)", xlabel="block")
         axes[1].legend(fontsize=7)
