@@ -28,16 +28,19 @@ Each line gives the change from the run it is built on. Data: `~/runs/t_<name>/`
 
 Earlier runs played on video that robonet delivered up to 15-25 s late (a GIL stall in its receiver,
 SimLeek/robot_network#8); their internal and long-term results stand, their exact actions may not. This
-round combines the pieces kept so far and leaves each out once (leave-one-out), 2 seeds each.
+round combines the pieces kept so far, leaving each out once, 2 seeds each. The longer actor context and
+online sync do not fit the 2060 together with the game (two smokes ran the actor out of memory: online
+sync alone already peaks near the card's limit at the 8192 context), so the context is tested in place
+of online.
 
 | name | what it is |
 |---|---|
-| CMB | N1 defaults (setpoint + critic on the hidden state, reactivity, KLs, wake, step meter, change-weighted tether) + AQ + longer actor context (`--max-len auto`) + mouse-button debounce (`--button-release-steps 2`) + online per-turn learning with LoRA sync and weight return |
+| CMB | N1 defaults (setpoint + critic on the hidden state, reactivity, KLs, wake, step meter, change-weighted tether) + AQ + mouse-button debounce (`--button-release-steps 2`) + online per-turn learning with LoRA sync and weight return, fixed 8192-token actor context |
 | CMB_noAQ | CMB without action-aware prediction |
-| CMB_noCtx | CMB with the fixed 8192-token actor context |
 | CMB_noDeb | CMB without the debounce |
-| CMB_noOn | CMB with offline window training, no sync |
-| CMBs | the 15-min smoke of CMB |
+| CMB_noOn | CMB trained offline (window replay, no sync) |
+| CMB_ctx | CMB_noOn with the auto (longer) actor context |
+| CMBs2, CMBctxs | 15-min smokes of CMB and CMB_ctx; CMBs (twice) = the first CMB with auto context + online, actor OOM |
 
 Other single-flag arms on the N1 defaults (G2/G3, two seeds each): KLoff / KLpop / KLunit (which energy KLs are on),
 SP01 / SP10 (setpoint 0.01 / 0.1 per token), TR07 (step trust 0.07), WK0 (wake gradient off), D16 / D66 (energy dose
