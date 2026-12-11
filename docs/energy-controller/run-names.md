@@ -17,6 +17,7 @@ Each line gives the change from the run it is built on. Data: `~/runs/t_<name>/`
 | R1 | B3 | without the critic | |
 | **R2** | B3 | without interoception (= B2 + critic) | 4 seeds; the base of the new defaults |
 | R2e | R2 | the energy reading given to the critic only | |
+| R5 | B3 | energy's own setpoint correction off inside the energy dynamics (reactivity 0); keeps the setpoint reward and the reading | |
 | **N1** | R2 | the 2026-12-08 defaults: setpoint 0.03 per token, both KLs 0.05, wake 1e-2, step meter. The control for AQ and ON | 3 seeds |
 | **AQ** | N1 | action-aware prediction: query slots in the actor's text predict the next frame *after* the action is chosen (k = 2) | 3 seeds |
 | AQP | AQ | + a critic head for the predictor's skill | 2 seeds |
@@ -26,7 +27,9 @@ Each line gives the change from the run it is built on. Data: `~/runs/t_<name>/`
 Other single-flag arms on the N1 defaults (G2/G3, two seeds each): KLoff / KLpop / KLunit (which energy KLs are on),
 SP01 / SP10 (setpoint 0.01 / 0.1 per token), TR07 (step trust 0.07), WK0 (wake gradient off), D16 / D66 (energy dose
 16 / 66 instead of 33), UW (tether weighted uniformly), CRe (energy reading to the critic only). U1, W1, W2 are
-older B1c variants (uniform tether weighting; a code-layout check; a longer actor context).
+older B1c variants: U1 weights the tether uniformly over patches; W1 is B1c rerun after the code-layout
+refactor (a check that results did not change); W2 is W1 with the actor's attention window sized to what fits
+on the 2060 (`--max-len auto`, a longer actor context).
 
 ## Smoke tests (15 min, checks of new code, not compared for behaviour)
 
@@ -40,3 +43,21 @@ older B1c variants (uniform tether weighting; a code-layout check; a longer acto
 | PTs4, PTAQs2 | PTs3 and PTAQs again with the leak fixed (PTAQs2: the actor ran out of memory on the 2060) |
 | PTs5, PTAQs3 | + the tether's unit pooled over the window's transitions, actor memory logged (PTAQs3: the actor ran out of memory again, on a full-vocab logits transient) |
 | PTAQs4 | PTAQs3 with the actor computing logits for the last position only (passed; per-turn is now the default) |
+
+## Report columns (tools/report.py)
+
+| column | measures |
+|---|---|
+| effective scenes | exp(entropy of time spent per pixel-scene cluster); ~1 = one screen |
+| skill own | own replay, one event per scene: 1 - predictor error / copy error (> 0 beats copy) |
+| coverage | max(skill own, 0) x effective scenes |
+| held-out all / top | fixed events from one reference run: R^2 of the depth columns for the next frame / on the biggest changes, 1 - column error / copy error |
+| layer change / diversity | middle-third blocks: relative output change between frames / effective number of directions the frames span |
+| critic head corr | a value head on the hidden state vs the upcoming energy distance (Spearman, held out) |
+| eff. rank | effective rank of the LoRA weight change, mean over matrices |
+| state-frame corr | the DeltaNet state's change per decision vs the frame's change; ~0 = state ignores input |
+| distinct actions | distinct actions of 60 sampled (15 states x 4), energy off |
+| energy last | mean energy drive, last fifth; units differ by family (share ~0.03, per-call setpoint ~0.8, per-token ~1.3) |
+| menu share, first→last | share of frames with the HUD hidden (any menu or death screen); first vs last fifth |
+| flashes/min, inv / pause, E presses/min | menu open-and-close between play frames; split by key; inventory key presses |
+| scroll / mouse | last 30 min: share of actions that scroll / median mouse move (px) |
