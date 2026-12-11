@@ -567,19 +567,25 @@ class GameScalingPolicy:
 
 
 def auto_max_len(model, reserve_gib: float = 1.5, copies: int = 3, cap: int | None = None) -> int:
-    """KV length that fits the model's GPU now: (free memory - reserve) / (copies x KV bytes per token).
+    """KV length that fits the model's GPU now: (free memory - reserve) / (bytes per token of window).
 
-    Call after the model is loaded. The KV of the full-attention layers is held about `copies`
-    times (the HF cache, the decoder's buffers, the trim's temporary copy); the reserve covers what
-    grows later on the same GPU (the game's memory, CUDA graphs, prefill activations). Rounded down
-    to 1024; capped at the model's max positions (or `cap`)."""
+    Call after the model is loaded. Per token of window: the KV of the full-attention layers, held
+    about `copies` times (the HF cache, the decoder's buffers, the trim's temporary copy), plus the
+    prefill's grouped-query expansion (SDPA's repeat_kv copies one layer's K and V out to every query
+    head while it runs; at a 37888-token window that 146 MiB transient ran the actor out of memory on
+    the 2060, 2026-12-11). The reserve covers what grows later and does not scale with the window
+    (the game's memory, CUDA graphs, other prefill activations). Rounded down to 1024; capped at the
+    model's max positions (or `cap`)."""
     import torch
 
     cfg = model.config.get_text_config()
     n_attn = sum(1 for t in cfg.layer_types if t != "linear_attention")
-    per_token = n_attn * 2 * cfg.num_key_value_heads * cfg.head_dim * torch.finfo(model.dtype).bits // 8
+    nbytes = torch.finfo(model.dtype).bits // 8
+    per_token = n_attn * 2 * cfg.num_key_value_heads * cfg.head_dim * nbytes
+    n_q = getattr(cfg, "num_attention_heads", cfg.num_key_value_heads)
+    expand = 2 * n_q * cfg.head_dim * nbytes if n_q > cfg.num_key_value_heads else 0  # one layer at a time
     free, _ = torch.cuda.mem_get_info(model.device)
-    n = int((free - reserve_gib * 2**30) // (copies * per_token)) // 1024 * 1024
+    n = int((free - reserve_gib * 2**30) // (copies * per_token + expand)) // 1024 * 1024
     top = min(cap or cfg.max_position_embeddings, cfg.max_position_embeddings)
     return max(2048, min(n, top))
 

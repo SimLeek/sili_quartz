@@ -320,13 +320,16 @@ def test_auto_max_len_fits_free_memory_minus_reserve(monkeypatch):
     from sili_quartz.streaming.gamescaling import auto_max_len
 
     cfg = types.SimpleNamespace(layer_types=["linear_attention"] * 18 + ["full_attention"] * 6,
-                                num_key_value_heads=2, head_dim=256, max_position_embeddings=262144)
+                                num_key_value_heads=2, num_attention_heads=8, head_dim=256,
+                                max_position_embeddings=262144)
     model = types.SimpleNamespace(config=types.SimpleNamespace(get_text_config=lambda: cfg),
                                   dtype=torch.float16, device="cuda:0")
     per_token = 6 * 2 * 2 * 256 * 2  # 12 KiB: 6 attention layers, K and V, fp16
+    expand = 2 * 8 * 256 * 2  # 8 KiB: prefill's repeat_kv, one layer's K and V at 8 query heads
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (int(2.3 * 2**30), 6 * 2**30))
     n = auto_max_len(model, reserve_gib=1.5, copies=3)
-    assert n % 1024 == 0 and n * 3 * per_token <= 0.8 * 2**30 < (n + 1024) * 3 * per_token
+    cost = 3 * per_token + expand
+    assert n % 1024 == 0 and n * cost <= 0.8 * 2**30 < (n + 1024) * cost
     assert auto_max_len(model, reserve_gib=1.5, copies=3, cap=8192) == 8192
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (2**30, 6 * 2**30))  # less than the reserve
     assert auto_max_len(model, reserve_gib=1.5) == 2048
