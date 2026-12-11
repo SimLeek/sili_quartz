@@ -148,11 +148,29 @@ def menu_flashes(acts: list[dict], cls: dict) -> tuple[dict, list[dict]]:
                "pause_flashes": sum(f["kind"] == "pause" for f in out),
                "median_flash_open_s": med([f["open_s"] for f in out]),
                "one_frame_inventory": one_frame, "E_presses_per_min": round(edges / max(minutes, 1e-9), 3),
-               "inventory_frames": mean([float(cls.get(n) == "inventory") for n in ns if cls.get(n)])}
+               "inventory_frames": mean([float(cls.get(n) == "inventory") for n in ns if cls.get(n)]),
+               "menu_frames": mean([float(cls.get(n) in ("inventory", "menu")) for n in ns if cls.get(n)])}
     return summary, out
 
 
+def _in_world():
+    """tools/probes/menu_share.py's HUD test (hearts and a bright hotbar drawn = in the world)."""
+    import importlib.util
+
+    path = Path(__file__).parent / "probes" / "menu_share.py"
+    spec = importlib.util.spec_from_file_location("menu_share", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.in_world
+
+
+in_world = _in_world()
+
+
 def frame_class(path: Path) -> str | None:
+    """"inventory" (its light grey panel), "death" (the red overlay), "menu" (any other screen that hides the
+    HUD: pause, advancements, options, chat, ...), or "play" (the HUD is drawn). Until 2026-12-11 there was no
+    "menu": the pause menu and every other screen without the grey panel counted as play."""
     try:
         im = np.asarray(Image.open(path).convert("RGB"), dtype=np.int16)
     except OSError:
@@ -161,11 +179,12 @@ def frame_class(path: Path) -> str | None:
     c = im[h // 6:5 * h // 6, w // 4:3 * w // 4]
     if (np.abs(c - 198).max(-1) < 12).mean() >= 0.08:
         return "inventory"
-    # the death screen's red overlay covers the hotbar strip too (red / green-blue 2.0-2.25 there); digging in
-    # dirt is as red overall but leaves the grey hotbar (1.1-1.35), normal play ~1.1
+    if in_world(path):
+        return "play"
+    # the death screen's red overlay covers the hotbar strip too (red / green-blue 2.0-2.25 there)
     z = im[int(h * 0.91):int(h * 0.99), int(w * 0.36):int(w * 0.64)].astype(float)
     r, g, b = (float(z[..., i].mean()) for i in range(3))
-    return "death" if r / ((g + b) / 2 + 1e-9) >= 1.7 else "play"
+    return "death" if r / ((g + b) / 2 + 1e-9) >= 1.7 else "menu"
 
 
 def deaths_of(run: Path, t0: float, t1: float) -> list[tuple[float, str]]:

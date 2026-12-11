@@ -54,3 +54,21 @@ def test_bursts_group_presses_and_name_patterns():
                  "; ; ; ; ; ;", "; ; ; ; ; ;", "E ; ; ; ; ;")
     b = bs.menu_bursts(acts)
     assert dict(b["top_bursts"]) == {"E E": 1, "Esc Esc Esc": 1} and b["same_key_share"] == 1.0
+
+
+def test_frame_class_tells_play_from_inventory_menus_and_death(tmp_path):
+    import numpy as np
+    from PIL import Image
+
+    world = np.full((360, 640, 3), 40, np.uint8)
+    world[305:315, 200:300] = (230, 30, 30)      # hearts
+    world[340:350, 200:440] = 235                # bright hotbar
+    pause = (world * 0.4).astype(np.uint8)       # the pause menu dims the world and the HUD
+    inventory = world.copy()
+    inventory[80:280, 200:440] = 198             # the inventory's light grey panel
+    death = np.full((360, 640, 3), 40, np.uint8)
+    death[..., 0] = 120                          # the red overlay, no HUD
+    for name, img in (("w", world), ("p", pause), ("i", inventory), ("d", death)):
+        Image.fromarray(img).save(tmp_path / f"{name}.png")
+    assert [bs.frame_class(tmp_path / f"{n}.png") for n in "wpid"] == ["play", "menu", "inventory", "death"]
+
