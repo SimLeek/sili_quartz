@@ -115,10 +115,13 @@ EOF
   openbox --reconfigure 2>/dev/null
 fi
 
-alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+# alive PIDFILE WHAT: the pid is running AND is our loop for WHAT. A pid file left from before a reboot
+# can name an unrelated process that got the same pid; trusting kill -0 alone skipped the server and
+# Firefox for a whole boot (2026-12-11).
+alive() { [ -f "$1" ] && local p && p=$(cat "$1") && kill -0 "$p" 2>/dev/null && tr '\0' ' ' < /proc/$p/cmdline | grep -qF -- "$2"; }
 loop() {  # loop NAME COMMAND...: restart COMMAND whenever it exits, in the background
   local name=$1; shift
-  alive $D/$name.pid && return
+  alive $D/$name.pid "$2" && return  # $2: the script the command runs, e.g. $D/runner_dashboard.py
   setsid nohup bash -c 'while true; do "$@"; sleep 5; done' _ "$@" >> $D/$name.log 2>&1 < /dev/null &
   echo $! > $D/$name.pid
 }
@@ -149,7 +152,7 @@ loop unhide bash $D/unhide.sh
 # the pause file (the dashboard shows it), so nothing resumes unattended
 Q=~/runs/queue.json
 if [ -f $Q ] && ! ps -eo args | grep -q "^[^ ]*python[^ ]* tools/run_queue.py --queue $Q run"; then
-  MSG="$(TZ=America/Phoenix date '+%b %d %H:%M') AZ: the runner was not running at login (machine up since $(TZ=America/Phoenix date -d "$(uptime -s)" '+%b %d %H:%M') AZ), so it was started paused. Check the queue, then: rm ~/runs/queue.pause"
+  MSG="$(TZ=America/Phoenix date '+%b %d %H:%M') AZ: the runner was not running at login (machine up since $(TZ=America/Phoenix date -d "@$(date -d "$(uptime -s)" +%s)" '+%b %d %H:%M') AZ), so it was started paused. Check the queue, then: rm ~/runs/queue.pause"
   if [ -f ~/runs/queue.pause ]; then echo "$MSG" >> ~/runs/queue.pause; else echo "$MSG" > ~/runs/queue.pause; fi
   (cd ~/sili_quartz_diag && setsid nohup ~/venv_quartz/bin/python tools/run_queue.py --queue $Q run >> ~/runs/queue_runner.log 2>&1 < /dev/null &)
 fi

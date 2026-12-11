@@ -308,6 +308,52 @@ def game_state() -> dict:
             "recent_keys": keys[-12:], "menu_visible": s.get("menu_visible")}
 
 
+REPORT = HOME / "runs" / "report"
+
+
+def report_pages() -> list:
+    """The results pages to link from the header, newest first."""
+    try:
+        return [p.name for p in sorted(REPORT.glob("*.html"), key=lambda p: p.stat().st_mtime, reverse=True)]
+    except OSError:
+        return []
+
+
+def open_local(what: str) -> tuple:
+    """Opens a results page in the viewer Firefox, or the browser guard's passphrase dialog, on this
+    machine's screen. The dashboard window itself can't show them: openbox keeps that Firefox below every
+    window (it is the desktop background), and it covers the desktop icons. Returns (http code, message)."""
+    env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":0"),
+               XAUTHORITY=os.environ.get("XAUTHORITY", f"/run/user/{os.getuid()}/lyxauth"),
+               MOZ_CRASHREPORTER_DISABLE="1")
+    if what == "guard":
+        cmd = ["python3", str(Path(__file__).with_name("browser_guard_toggle.py"))]
+    elif what in report_pages():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("browser_guard", Path(__file__).with_name("browser_guard.py"))
+        bg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bg)
+        if bg.session_running():
+            return 409, "a training session is running: the game's focus guard would close the page"
+        prof = REPORT / "ffprofile"  # the viewer profile the browser guard spares (tools/browser_guard.py)
+        prof.mkdir(parents=True, exist_ok=True)
+        quiet = HOME / "runs" / "dashboard" / "ffprofile" / "user.js"  # no traffic off the machine
+        if quiet.exists() and not (prof / "user.js").exists():
+            (prof / "user.js").write_text(quiet.read_text())
+        cmd = ["firefox", "--profile", str(prof), str(REPORT / what)]  # an open viewer gets a new tab
+    else:
+        return 404, "unknown page"
+    subprocess.Popen(cmd, env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 200, "opened"
+
+
+OPEN = open_local  # tests swap it
+
+
+def is_local(addr: str) -> bool:
+    return addr in ("127.0.0.1", "::1")
+
+
 def make_handler(gh: GpuHistory, qpath: Path):
     page = PAGE.encode()
 
@@ -331,7 +377,7 @@ def make_handler(gh: GpuHistory, qpath: Path):
                 now = time.time()
                 body = {"version": VERSION, "now": datetime.fromtimestamp(now, AZ).strftime("%a %b %d  %H:%M:%S"), "t": now,
                         "host": os.uname().nodename, "gpus": gh.snapshot(), "queue": queue_state(qpath),
-                        "game": game_state()}
+                        "game": game_state(), "pages": report_pages()}
                 self.send(200, json.dumps(body).encode(), "application/json")
             elif path == "/frame.png":
                 try:
@@ -340,6 +386,16 @@ def make_handler(gh: GpuHistory, qpath: Path):
                     self.send(404, b"", "text/plain")
             else:
                 self.send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            path = self.path.split("?")[0]
+            if not path.startswith("/open/"):
+                self.send(404, b"not found", "text/plain")
+            elif not is_local(self.client_address[0]):  # the server is reachable from the LAN
+                self.send(403, b"only from this machine's own screen", "text/plain")
+            else:
+                code, msg = OPEN(path[len("/open/"):])
+                self.send(code, msg.encode(), "text/plain")
 
     return H
 
@@ -381,8 +437,12 @@ li .jid{font:13px var(--mono)}li .sub{grid-column:1/-1;color:var(--dim);font-siz
 .idle{font:600 26px var(--sans);color:var(--warn)}
 .legend{font:12px var(--mono);color:var(--dim);display:flex;gap:14px}.legend i{display:inline-block;width:10px;height:3px;vertical-align:middle;margin-right:5px}
 @media (max-width:1100px){.grid{grid-template-columns:1fr}}
+nav{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:baseline}
+nav button{font:13px var(--sans);color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+nav button:hover,nav button:focus-visible{border-color:var(--cool);outline:none}nav .msg{font-size:12px;color:var(--warn)}
 </style></head><body>
-<header><h1>Bee runner</h1><span class="clock" id="clock">–</span><span id="runner" class="pill p-mute">…</span><span id="counts" class="note"></span></header>
+<header><h1>Bee runner</h1><span class="clock" id="clock">–</span><span id="runner" class="pill p-mute">…</span><span id="counts" class="note"></span>
+ <nav id="links"></nav></header>
 <div id="banner"></div>
 <div class="grid">
  <div class="col" id="gpus"></div>
@@ -435,6 +495,7 @@ function jobCard(j){
 async function tick(){
  let d;try{d=await (await fetch("/api",{cache:"no-store"})).json()}catch(e){$("runner").className="pill p-bad";$("runner").textContent="dashboard offline";return}
  if(window.V&&d.version!==window.V){location.reload();return}window.V=d.version;
+ links(d.pages);
  const q=d.queue;$("clock").textContent=d.now+" AZ";
  const busy=(q.running||[]).length;
  $("runner").className="pill "+(!q.runner_alive?"p-bad":q.paused?"p-warn":busy?"p-ok":"p-warn");
@@ -455,6 +516,17 @@ async function tick(){
  if(g.available){$("frame").src="/frame.png?t="+Date.now();
   $("game").innerHTML=`input: <b>${esc(g.input_source)}</b> · AI ${g.ai_alive?"<span style='color:var(--ok)'>connected</span>":"not connected"} · ${f(g.frames_per_s,1)} frames/s · ${f(g.actions_per_s,1)} actions/s · frame ${dur(g.frame_age_s)} old${g.recent_keys.length?"<br>keys: "+g.recent_keys.map(esc).join(" "):""}`}
  else $("game").textContent="robonet monitor not available";
+}
+async function openLocal(what){
+ let r;try{r=await fetch("/open/"+encodeURIComponent(what),{method:"POST"})}catch(e){return}
+ if(!r.ok){const m=document.querySelector("nav .msg");if(m)m.textContent=await r.text()}
+}
+function links(pages){
+ const key=JSON.stringify(pages);if(window.L===key)return;window.L=key;
+ const nice=n=>n==="run_guide.html"?"Run guide":n.replace(/\.html$/,"").replace(/[_-]/g," ");
+ $("links").innerHTML=(pages||[]).map(p=>`<button data-open="${esc(p)}">${esc(nice(p))}</button>`).join("")+
+  `<button data-open="guard" title="turn the browser guard on or off (asks the passphrase)">Browser guard…</button><span class="msg"></span>`;
+ $("links").querySelectorAll("button").forEach(b=>b.onclick=()=>openLocal(b.dataset.open));
 }
 tick();setInterval(tick,5000);
 </script></body></html>
