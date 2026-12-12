@@ -9,8 +9,8 @@ fall in the predictor's error (Schmidhuber's compression progress, Oudeyer's lea
 **The predictor, run inside the proof:** order-1 counting over binary symbols. After x it predicts the
 symbol that has followed x more often so far (ties: 0), then counts the pair. Errors per 12-step window.
 
-**Laws (`LAWS.bend`, `bend PROOF.bend --check-only`: all 9 check, ~11 s; a false variant, a dip of 9
-instead of 8, fails).**
+**Laws (`LAWS.bend`, `bend PROOF.bend --check-only`: all 17 check, ~11 s; false variants (a dip of 9
+instead of 8; law 12's 13 -> 14) fail).**
 
 | process | errors per window | progress |
 |---|---|---|
@@ -37,3 +37,26 @@ instead of 8, fails).**
 What counts as noise is relative to the predictor: 0011.. is a period-4 loop to an order-2 predictor. The
 agent's self-predictor (next turn's per-layer state from this turn's, in the tether's column form) sets
 that boundary in practice.
+
+## Is a penalty for zero progress needed to leave a learned stable region? (laws 8-14)
+
+Learning progress is 0 in a learned region, so nothing pushes the agent out; question (user): would a
+negative reward at zero progress help? Values per window, with the switch sequence of laws 5-6 (-8, +11, +1,
+then 0): staying is worth -b / (1 - gamma) with a zero-progress penalty b; switching
+-8 + 11 gamma + gamma^2 - b gamma^3 / (1 - gamma). The sequence is computed by the predictor in the proof;
+the value algebra is derived by hand (checked with exact fractions) and the laws check the resulting
+inequalities.
+
+| setting | stays or leaves | law |
+|---|---|---|
+| a flat penalty on every step | no change at all: every value shifts by c / (1 - gamma) | 8 |
+| gamma = 0 (myopic) | leaves only if b > 8, the size of the dip | 9 |
+| gamma = 1/2, no penalty | stays (switching is worth -9/4) | 10 |
+| gamma = 1/2, penalty b | leaves if b > 9/7 (b = 2 leaves, b = 1 stays) | 11 |
+| gamma = 3/4, no penalty | leaves (switching is worth +13/16) | 12 |
+| threshold, no penalty | gamma between 2/3 and 7/10 per window (about 0.685; per step about 0.969, a ~32-step horizon) | 13, 14 |
+
+**So the penalty is not needed if the critic's horizon covers the learning time**, which is what
+PG2_pred_critic's `--progress-gamma` (from the measured learning time) does. A zero-progress penalty does the
+same job for a short horizon, but has to be sized against the dip and also pushes the agent off learned,
+useful states; a flat penalty does nothing. A boredom arm is only worth running if PG2 still stagnates.
