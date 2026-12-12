@@ -463,6 +463,15 @@ def main() -> None:
     if means_path.exists():
         m = json.loads(means_path.read_text())
         mlp_means, attn_means, io_means = m["mlp"], m["attn"], m.get("io")
+        if a.energy_io and io_means is None:
+            # an actor from before 2026-12-11 wrote no input means; without them make_energy builds no
+            # input sites and --energy-io does nothing. Measure them here as the fallback below does.
+            rows = read_rows(run / "actor.jsonl", replay)
+            first = window_inputs(rows[-a.window:])
+            with torch.no_grad():
+                io_means = measure_io_means(model, lambda: model(**first, logits_to_keep=1))
+            print(json.dumps({"energy_io_means": "measured by the trainer (none in energy_means.json)",
+                              "io": io_means}), flush=True)
     else:
         rows = read_rows(run / "actor.jsonl", replay)
         first = window_inputs(rows[-a.window:])
@@ -475,6 +484,8 @@ def main() -> None:
     cols_t = torch.tensor(cols, device=a.device)
     energy = make_energy(model, mlp_means, attn_means, io_means=io_means if a.energy_io else None,
                          n_choice=len(cols), col=a.energy_col)
+    assert not a.energy_io or len(energy.sites) >= 2 * len(mlp_means) + 2, \
+        "--energy-io but no input-site energy was built (no input means)"
     energy.reactivity = a.energy_reactivity
     energy.reactivity_limit = a.energy_reactivity_limit or None
     energy.precision = a.energy_precision

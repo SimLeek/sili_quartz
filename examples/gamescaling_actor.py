@@ -267,12 +267,12 @@ def main():
         text = policy._render(policy.messages(frame0, turns=[]))
         inputs = policy.processor(text=[text], images=[frame0], return_tensors="pt").to(policy.model.device)
         mlp_means, attn_means = measure_site_means(policy.model, lambda: policy.model(**inputs))
-        io_means, cols = None, []
-        if a.energy_io:
-            io_means = measure_io_means(policy.model, lambda: policy.model(**inputs))
-            cols = choice_columns(policy.tok, policy.vocab) if a.energy_io_side == "both" else []
-        energy = make_energy(policy.model, mlp_means, attn_means, io_means=io_means, n_choice=len(cols),
-                             col=a.energy_col)
+        # always measured and written: the trainer reads its means from this file, and without "io" its
+        # --energy-io silently ran with no input-site energy (2026-12-11)
+        io_means = measure_io_means(policy.model, lambda: policy.model(**inputs))
+        cols = choice_columns(policy.tok, policy.vocab) if a.energy_io and a.energy_io_side == "both" else []
+        energy = make_energy(policy.model, mlp_means, attn_means, io_means=io_means if a.energy_io else None,
+                             n_choice=len(cols), col=a.energy_col)
         energy.set_dose(cost_scale=0.0, noise_scale=0.0)
         if a.intero_dose is not None:
             energy.effects = False  # read the energy, do not apply it
