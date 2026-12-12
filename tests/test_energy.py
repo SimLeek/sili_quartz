@@ -10,7 +10,10 @@ import numpy as np
 import pytest
 import torch
 
-from sili_quartz.energy import EnergyDynamics, abs_slope1_at_zero
+import warnings
+
+from sili_quartz.energy.energy import (REACTIVITY_DEFAULT, REACTIVITY_MAX, REACTIVITY_WARN, EnergyDynamics, abs_slope1_at_zero,
+                                       check_reactivity, kl_bernoulli, population_kl, soft_active, unit_kl)
 
 DEVICE = os.environ.get("SQ_DEVICE", "cpu")
 N = 128
@@ -63,7 +66,9 @@ def test_matches_sili_over_a_trajectory(name, kind):
     sili_energy = pytest.importorskip("sili.energy", reason="needs sili__new on PYTHONPATH")
     from sili.tensor import Tensor as SiliTensor
 
-    cfg = BASE | CONFIGS[name]
+    # precision 0: sili's KL is a hard-count value with no gradient, ours is differentiable (see the
+    # energy.py docstring); everything else must match
+    cfg = {"fire_wake_gradient": None} | BASE | CONFIGS[name] | {"precision": 0.0}  # sili's default: no wake
     if kind == "zeros":
         cfg["p"] = 1.0  # all |h| tie, and ties may resolve differently
     fixed = _FixedNoise()
@@ -161,3 +166,136 @@ def test_state_dict_round_trip():
         a(torch.randn(N, device=DEVICE))
     b.load_state_dict(a.state_dict())
     assert torch.equal(a.energy, b.energy) and torch.equal(a.steps_since_fired, b.steps_since_fired)
+
+
+def _run(ed, steps=20, seed=0):
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    outs, auxes = [], []
+    for _ in range(steps):
+        h = torch.randn(N, generator=g).to(DEVICE)
+        noise = 0.001 * torch.randn(N, generator=g)
+        out, aux, _ = ed(h, noise=noise)
+        outs.append(out)
+        auxes.append(float(aux))
+    return outs, auxes
+
+
+def test_per_unit_kl_follows_precision_by_default_and_zero_turns_it_off():
+    assert EnergyDynamics(**BASE).unit_precision == BASE["precision"]
+    a_out, a_aux = _run(EnergyDynamics(**(BASE | {"unit_precision": 0.0})))
+    b_out, b_aux = _run(EnergyDynamics(**(BASE | {"unit_precision": 0.0, "precision": BASE["precision"]})))
+    assert all(torch.equal(x, y) for x, y in zip(a_out, b_out)) and a_aux == b_aux
+
+
+def test_per_unit_kl_penalizes_units_above_density_without_changing_outputs():
+    # p = 1: every loud neuron is kept on every call, so its rate climbs toward 1, far above
+    # density 0.05 (two copies of a frequent feature are such neurons: bend_proofs/kl_duplicates)
+    cfg = BASE | {"p": 1.0, "unit_precision": 0.0}
+    a_out, a_aux = _run(EnergyDynamics(**cfg))
+    ed = EnergyDynamics(**(cfg | {"unit_precision": 0.1, "rate_decay": 0.2}))
+    b_out, b_aux = _run(ed)
+    assert all(torch.equal(x, y) for x, y in zip(a_out, b_out))  # a loss term, not a forward change
+    assert b_aux[-1] > a_aux[-1] and float(ed.unit_rate.mean()) > 0.5
+    state = ed.get_extra_state()
+    ed2 = EnergyDynamics(**(cfg | {"unit_precision": 0.1}))
+    ed2.set_extra_state(state)
+    assert torch.equal(ed2.unit_rate, ed.unit_rate)
+
+
+def test_kl_helpers_match_the_sim_formulas():
+    g = torch.Generator().manual_seed(0)
+    pre = torch.randn(64, 24, generator=g)
+    act = soft_active(pre, 0.1, 0.05)
+    assert torch.allclose(act, torch.sigmoid((pre - 0.1) / 0.05))
+    r = act.mean(1).clamp(1e-5, 1 - 1e-5)
+    manual = (r * torch.log(r / 0.1) + (1 - r) * torch.log((1 - r) / 0.9)).mean()
+    assert torch.allclose(population_kl(act, 0.1), manual)
+    assert torch.allclose(unit_kl(act, 0.1), kl_bernoulli(act.mean(0), 0.1).mean())
+    assert float(kl_bernoulli(torch.tensor(0.1), 0.1)) == pytest.approx(0.0, abs=1e-7)
+
+
+def test_kl_masks_skip_units_that_do_not_count():
+    act = torch.tensor([[1.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+    mask = torch.tensor([[True, True, False], [True, True, False]])
+    assert torch.allclose(population_kl(act, 0.2, mask), kl_bernoulli(torch.tensor([0.5, 0.5]), 0.2).mean())
+    assert torch.allclose(unit_kl(act, 0.2, mask), kl_bernoulli(torch.tensor([1.0, 0.0]), 0.2).mean())
+
+
+def test_population_kl_has_a_gradient_that_quiets_a_busy_layer():
+    # p = 1, every unit loud: the active share (~1) sits far above density 0.05, so the KL's
+    # gradient lowers |h| (the old hard-count KL had no gradient at all)
+    cfg = BASE | {"p": 1.0, "precision": 1.0, "reactivity": 0.0}
+    h = torch.full((4, 32), 0.15, device=DEVICE, requires_grad=True)
+    _, aux, _ = EnergyDynamics(**cfg)(h)
+    aux.backward()
+    assert h.grad is not None and bool((h.grad > 0).all())  # descending lowers h
+
+
+def test_kl_off_gives_no_kl_gradient():
+    cfg = BASE | {"p": 1.0, "precision": 0.0, "reactivity": 0.0}
+    h = torch.full((4, 32), 0.15, device=DEVICE, requires_grad=True)
+    _, aux, _ = EnergyDynamics(**cfg)(h)
+    aux.backward()
+    assert h.grad is None or bool((h.grad == 0).all())
+
+
+# -- reactivity per token (docs/results/2026-12-08-setpoint-vs-kl.md) -----------------------------
+
+
+def test_check_reactivity_thresholds():
+    assert REACTIVITY_DEFAULT < REACTIVITY_WARN < REACTIVITY_MAX
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert check_reactivity(REACTIVITY_DEFAULT) == REACTIVITY_DEFAULT  # the default: silent
+    with pytest.warns(UserWarning, match="reactivity"):
+        check_reactivity(REACTIVITY_WARN * 1.01)
+    with pytest.raises(ValueError):
+        check_reactivity(REACTIVITY_MAX * 1.01)
+    assert check_reactivity(2.0, limit=None, warn=False) == 2.0  # ablations
+
+
+def test_setpoint_pull_per_token_does_not_grow_with_the_window():
+    # the setpoint error is averaged over tokens: the same reactivity gives each token the same
+    # gradient on a 20-token and a 2000-token call, and neither warns
+    cfg = BASE | {"p": 1.0, "precision": 0.0, "unit_precision": 0.0}
+    grads = []
+    for t in (20, 2000):
+        ed = EnergyDynamics(**cfg)
+        assert ed.reactivity == REACTIVITY_DEFAULT  # on by default
+        ed.energy = torch.full((t, 16), 1.5, device=DEVICE)
+        ed.steps_since_fired = torch.full((t, 16), 10, dtype=torch.long, device=DEVICE)
+        h = torch.full((t, 16), 0.5, device=DEVICE, requires_grad=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _, aux, _ = ed(h, noise=torch.zeros(t * 16))
+        aux.backward()
+        grads.append(float(h.grad.abs().sum()))
+    assert grads[1] == pytest.approx(grads[0], rel=1e-4)  # same total pull, spread over 100x the tokens
+
+
+def test_good_settings_run_clean():
+    # both KLs + the setpoint error at r x T in the good band: no warning, finite, KL and setpoint
+    # gradients both present
+    cfg = BASE | {"p": 1.0, "precision": 0.05, "unit_precision": 0.05, "density": 0.1, "reactivity": 0.0256,
+                  "setpoint": 0.25}
+    ed = EnergyDynamics(**cfg)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for _ in range(5):
+            h = (0.2 * torch.randn(256, 24, device=DEVICE)).requires_grad_()
+            _, aux, _ = ed(h)
+            aux.backward()
+            assert torch.isfinite(aux) and torch.isfinite(h.grad).all() and bool((h.grad != 0).any())
+
+
+def test_wake_gradient_is_on_by_default_and_reaches_fired_neurons():
+    from sili_quartz.energy.energy import WAKE_GRADIENT
+
+    ed = EnergyDynamics(**(BASE | {"p": 1.0, "reactivity": 0.0, "precision": 0.0}))
+    assert ed.fire_wake_gradient == WAKE_GRADIENT
+    ed.energy = torch.full((N,), 1.99, device=DEVICE)  # every neuron fires on this call
+    ed.steps_since_fired = torch.zeros(N, dtype=torch.long, device=DEVICE)
+    h = torch.zeros(N, device=DEVICE, requires_grad=True)
+    out, aux, _ = ed(h, noise=torch.zeros(N))
+    aux.backward()
+    assert bool((out == 2.0).all()) and torch.allclose(h.grad.abs(), torch.full((N,), WAKE_GRADIENT, device=DEVICE))

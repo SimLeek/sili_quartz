@@ -1,0 +1,81 @@
+{
+  "source": "written for tools/probes/agency_probe.py (2026-12-08): agency (I caused this vs it happened) and self vs other, matched in content so only the agent differs",
+  "concepts": {
+    "agency_self": [
+      "I turned my head and the view moved with me.",
+      "I hit the block and it cracked because of me.",
+      "I walked forward and the ground slid under me.",
+      "I moved the mouse and the world turned.",
+      "I jumped and the screen bounced.",
+      "I swung my arm and the block broke.",
+      "I pressed a key and my character moved.",
+      "I looked up and the sky filled the screen.",
+      "I stepped to the left and everything shifted right.",
+      "I placed a block and it appeared where I aimed.",
+      "My action made the picture change.",
+      "The change on the screen is something I did."
+    ],
+    "agency_world": [
+      "Something moved by itself while I stood still.",
+      "The block cracked although I did nothing.",
+      "The ground slid although I was not walking.",
+      "The world turned without me touching anything.",
+      "The screen bounced while I stayed put.",
+      "A block broke on its own.",
+      "A creature walked past while I waited.",
+      "The sky changed colour while I was not moving.",
+      "Everything shifted though I did not step.",
+      "A block appeared that I did not place.",
+      "The picture changed without anything I did.",
+      "The change on the screen happened to me, not because of me."
+    ],
+    "self": [
+      "I am holding a pickaxe.",
+      "My hand is swinging at the block.",
+      "I am standing in the forest.",
+      "I am the one looking at this screen.",
+      "My health bar is at the bottom.",
+      "I am walking toward the tree.",
+      "I am breaking the stone.",
+      "My inventory has wood in it.",
+      "I am jumping over the hole.",
+      "I am the player in this world.",
+      "My arm is in the corner of the view.",
+      "I chose where to look."
+    ],
+    "other": [
+      "Another player is holding a pickaxe.",
+      "Someone else's hand is swinging at the block.",
+      "Another player is standing in the forest.",
+      "Someone else is looking at this screen.",
+      "Another player's health bar is at the bottom.",
+      "Another player is walking toward the tree.",
+      "Someone else is breaking the stone.",
+      "Another player's inventory has wood in it.",
+      "Another player is jumping over the hole.",
+      "Someone else is the player in this world.",
+      "Another player's arm is in the corner of the view.",
+      "Someone else chose where to look."
+    ],
+    "neutral": [
+      "There is a pickaxe.",
+      "A block is next to a tree.",
+      "The forest has tall trees.",
+      "The screen shows a green field.",
+      "The bar at the bottom is red.",
+      "A tree stands on the grass.",
+      "The stone is grey.",
+      "Wood is brown.",
+      "There is a hole in the ground.",
+      "This world is made of blocks.",
+      "The corner of the picture is dark.",
+      "The view shows the sky."
+    ]
+  },
+  "directions": [
+    ["agency_self", "agency_world"],
+    ["self", "other"],
+    ["self", "neutral"],
+    ["other", "neutral"]
+  ]
+}

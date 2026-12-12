@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from sili_quartz.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
+from sili_quartz.energy.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
 
 DEVICE = os.environ.get("SQ_DEVICE", "cpu")
 DIM = 24

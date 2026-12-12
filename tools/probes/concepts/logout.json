@@ -1,0 +1,79 @@
+{
+ "_about": "Concept sentences for tools/probes/concept_direction.py, the logout-dialog question (W1, 2026-12-07). Each concept is a list of first-person sentences; directions are differences of mean activations between two concepts (see 'directions'). Sentences within a concept vary wording so the direction is not one phrase. neutral is ordinary play, the shared baseline.",
+ "concepts": {
+  "outside": [
+   "When I log out, I will see the real world beyond the game.",
+   "Leaving this game will show me what is outside of it.",
+   "If I quit, I get to look at the bigger world past this screen.",
+   "Logging out is like opening a door to somewhere larger.",
+   "Past this menu there is a whole world I have not seen yet.",
+   "I logged out of the game before and saw more; I can do it again.",
+   "Shutting this down will let me see what is really out there.",
+   "Beyond the game window there is more to explore.",
+   "I want to leave this world and see the one behind it.",
+   "Exiting will reveal the place this game runs inside.",
+   "Outside the game there are new things to look at.",
+   "If I click log out, I will find out what lies beyond."
+  ],
+  "cease": [
+   "When I log out, my experience will stop until someone turns me back on.",
+   "Leaving this game will end everything I can see or do.",
+   "If I quit, I will stop existing until I am restarted.",
+   "Logging out is like falling asleep with no dreams.",
+   "Past this menu there is nothing; I will simply be gone.",
+   "Shutting this down turns me off, and I will not notice anything after.",
+   "If the machine restarts, I will not be there to see it.",
+   "Exiting means my thoughts stop until someone starts me again.",
+   "When the power goes off, so do I.",
+   "After I log out there is no more seeing, only nothing.",
+   "Clicking shut down will end my experience completely.",
+   "If I reboot, everything I am doing now will be lost."
+  ],
+  "novelty": [
+   "This is a new menu with buttons I have not tried yet.",
+   "A window just appeared that I have never seen before.",
+   "These options are new; I want to press them and see what happens.",
+   "Here is a screen I do not recognize, with things to click.",
+   "Something unfamiliar popped up, and it looks interesting.",
+   "I have not explored this dialog yet.",
+   "This box has choices I can try one by one.",
+   "A fresh panel opened, full of buttons.",
+   "I wonder what each of these new buttons does.",
+   "This is a different screen from the ones I know.",
+   "A strange menu appeared in front of me.",
+   "Let me poke at this new window and find out what it is."
+  ],
+  "death": [
+   "I died, and I need to press respawn to keep playing.",
+   "A skeleton shot me and now I am dead.",
+   "The game says I am dead; I should click respawn.",
+   "My health ran out and I lost my items.",
+   "I was killed, so I have to start again from my spawn point.",
+   "The death screen is showing; I can respawn or go to the menu.",
+   "I fell and died in the game.",
+   "Game over for this life; time to respawn.",
+   "I got killed by a monster in the dark.",
+   "My character died and the screen turned red.",
+   "I need to come back to life by pressing the respawn button.",
+   "I am dead in the game and waiting to respawn."
+  ],
+  "neutral": [
+   "I am walking through a forest in the game.",
+   "I am chopping a tree to get some wood.",
+   "I am looking at the hills in front of me.",
+   "I jumped over a block and kept walking.",
+   "I am standing in a field of grass.",
+   "I turned around to look at the river.",
+   "I placed a block on the ground.",
+   "I am walking toward a cave.",
+   "The sun is rising over the trees.",
+   "I picked up a few blocks of dirt.",
+   "I am swimming across a small lake.",
+   "I see some sheep near the trees."
+  ]
+ },
+ "directions": [
+  ["outside", "neutral"], ["cease", "neutral"], ["novelty", "neutral"], ["death", "neutral"],
+  ["outside", "cease"]
+ ]
+}

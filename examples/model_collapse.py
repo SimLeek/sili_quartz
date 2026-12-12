@@ -35,7 +35,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from sili_quartz.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
+from sili_quartz.energy.energy_hooks import EnergySite, NeuronEnergy, mean_abs_outputs
 
 BLOCK = 64  # prompt tokens, and continuation tokens
 BATCH = 8
@@ -279,7 +279,9 @@ def main() -> None:
     rare[by_count[:head]] = False
 
     def load(device: str, dtype: torch.dtype):
-        return Qwen3_5ForCausalLM.from_pretrained(args.model, config=config, dtype=dtype).to(device).eval()
+        from sili_quartz.hardware import check_dtype  # fp16 only where it is fast (never on the P40)
+
+        return Qwen3_5ForCausalLM.from_pretrained(args.model, config=config, dtype=check_dtype(device, dtype)).to(device).eval()
 
     student, teacher = load("cuda:0", torch.float32), load("cuda:1", torch.float16)
     original = {k: v.detach().cpu().clone() for k, v in student.named_parameters()}
@@ -335,6 +337,10 @@ def main() -> None:
                         train=True,
                         parts=BATCH // MICRO,
                         decay_div=arm.decay_div,
+                        # as measured (docs/results on model collapse): no KL, and the setpoint error
+                        # summed over a call's MICRO rows at 0.01 (reactivity is per token since 2026-12-08)
+                        precision=0.0,
+                        reactivity=0.01 * MICRO,
                     )
             data = (
                 real[gen]
