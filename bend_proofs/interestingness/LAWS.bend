@@ -95,3 +95,61 @@ law E_alone_prefers_loop:
 # (3 -> 4, 4 -> 5) equal the fall (5 -> 3). It cannot prefer one repeating regime over another.
 law drive_reduction_cycle_zero:
   {Nat.add(Nat.add(Nat.sub(5n, 3n), Nat.sub(3n, 4n)), Nat.sub(4n, 5n)) == Nat.add(Nat.add(Nat.sub(3n, 5n), Nat.sub(4n, 3n)), Nat.sub(5n, 4n)) : Nat}
+
+# --- KL + drive on static input: structure without surprise (user question, 2026-12-11) -------------
+#
+# Energy as an integrator (decay is ~1/40 of drive per token, negligible within a cycle): with constant
+# activity, each token adds a fixed step s = drive - cost |x|; the neuron fires at +2 and resets to 0. In
+# whole units (energy x 10), the limit is 20, so a neuron with step s fires every ceil(20 / s) tokens: a
+# deterministic cycle. Drive turns a constant neuron into a loop (h = 0, E = log period).
+
+# over = e - 19 (0 when e <= 19): keep e below the limit of 20, reset to 0 at or above it
+def It.pick(+e: Nat, over: Nat) -> Nat:
+  match over:
+    case 0n:
+      e
+    case 1n+_:
+      0n
+
+def It.reset(+e: Nat) -> Nat:
+  It.pick(e, Nat.sub(e, 19n))
+
+def It.step(+s: Nat, +e: Nat) -> Nat:
+  It.reset(Nat.add(e, s))
+
+
+# Integrator: energy after k steps of size s from 0, with fire-and-reset at 20 (energy units x 10)
+def It.after(+s: Nat, k: Nat) -> Nat:
+  match k:
+    case 0n:
+      0n
+    case 1n+p:
+      It.step(s, It.after(s, p))
+
+# LAW 12. A neuron with step 5 (energy 0.5 per token) is back at 0 after 4 tokens (it fired at the 4th:
+# 20 >= 20), and the state sequence 5, 10, 15, 0 then repeats: a period-4 loop.
+law integrator_period_4:
+  {It.after(5n, 4n) == 0n : Nat}
+
+# LAW 13. ... and after 8 tokens again: the cycle repeats exactly, so the next state is a function of the
+# current one (deterministic), and h = 0 however long the period is.
+law integrator_repeats:
+  {It.after(5n, 8n) == It.after(5n, 4n) : Nat}
+
+# LAW 14. A second neuron, made different by the KL priors (step 4: period 5), is back at 0 after 5 tokens.
+law integrator_period_5:
+  {It.after(4n, 5n) == 0n : Nat}
+
+# LAW 15. The pair (period 4, period 5) is back at (0, 0) after lcm(4, 5) = 20 tokens (the first such
+# token: checked in Python over 1..20; law 16 shows one earlier candidate failing).
+law pair_back_at_lcm:
+  {Nat.add(It.after(5n, 20n), It.after(4n, 20n)) == 0n : Nat}
+
+# LAW 16. At 10 tokens the pair is not back at (0, 0): the step-5 neuron is at 10 (two tokens into its
+# third cycle), so the joint period is longer than either neuron's.
+law pair_not_back_at_10:
+  {It.after(5n, 10n) == 10n : Nat}
+
+# So diverse neurons (what the KL priors produce) turn short loops into one long joint loop: E grows as
+# log lcm(periods), a rich interior, while h stays 0 on static input (laws 13, 6). Surprise has to come
+# from new input (the world, through actions) or from energy's noise term, which is unstructured (law 4).

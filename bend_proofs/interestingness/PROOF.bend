@@ -34,3 +34,18 @@ def Laws.E_alone_prefers_loop():
 
 def Laws.drive_reduction_cycle_zero():
   {==}
+
+def Laws.integrator_period_4():
+  {==}
+
+def Laws.integrator_repeats():
+  {==}
+
+def Laws.integrator_period_5():
+  {==}
+
+def Laws.pair_back_at_lcm():
+  {==}
+
+def Laws.pair_not_back_at_10():
+  {==}
