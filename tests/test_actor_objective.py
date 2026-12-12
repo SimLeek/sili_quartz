@@ -726,3 +726,20 @@ def test_scan_site_defaults_keep_the_shared_dose():
     site.drive_mult, site.decay_div, site.cost_mult = 2.0, 5.0, 3.0
     drive, cost, decay, _ = en._dose_values(site)
     assert abs(cost - 0.09) < 1e-12 and abs(drive - 0.09 * 0.5 * 2.0) < 1e-12 and abs(decay - drive / 5.0) < 1e-12
+
+
+def test_scan_site_wake_scales_the_dose_like_the_dose_itself():
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = ScanSite(nn.Identity(), mean=0.5, cost=0.03)
+    en = ScanEnergy([site], decay_div=40.0)
+    base = en._dose_values(site)
+    site.wake = 2.0
+    woke = en._dose_values(site)
+    en.mult = (2.0, 1.0, 1.0)
+    site.wake = 1.0
+    dosed = en._dose_values(site)
+    assert all(abs(x - y) < 1e-12 for x, y in zip(woke[:3], dosed[:3]))  # drive, cost, decay as dose x2
+    assert abs(woke[0] / base[0] - 2.0) < 1e-12

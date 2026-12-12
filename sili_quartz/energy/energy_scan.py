@@ -159,6 +159,7 @@ class ScanSite:
     drive_mult: float = 1.0
     decay_div: float | None = None  # None = the energy's own decay_div
     cost_mult: float = 1.0
+    wake: float = 1.0  # arousal: scales this site's dose like the dose itself (--wake-from-prediction)
 
 
 class ScanEnergy:
@@ -243,7 +244,7 @@ class ScanEnergy:
 
     def _dose_values(self, site: ScanSite) -> list[float]:
         mc, mn, md = self.mult
-        cost = site.cost * site.cost_mult * mc
+        cost = site.cost * site.cost_mult * site.wake * mc
         drive = cost * site.mean * site.drive_mult * md
         expl = min(0.001, site.cost * site.mean / 4) * mn
         div = site.decay_div if site.decay_div is not None else self.decay_div

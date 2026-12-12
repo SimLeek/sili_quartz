@@ -176,11 +176,16 @@ def main() -> None:
                     help="with --energy-io: both = input and output neurons; in = input neurons only, no energy "
                          "on the action choice (actor and trainer must match)")
     ap.add_argument("--credit-lag", type=int, default=0,
-                    help="--per-turn: train turn t's action on the reward and critic transition t+K -> t+K+1 "
+                    help="train turn t's action on the reward (and, --per-turn, the critic transition) t+K -> t+K+1 "
                          "instead of t -> t+1. The actor is pipelined: frame t+1 is captured before action t "
                          "has played out, so the first frame action t can change is t+2 (K = 1; a frame "
                          "change correlates with the previous decision's action, 2026-12-11). Holds K more "
                          "turns' graphs between steps")
+    ap.add_argument("--wake-from-prediction", action="store_true",
+                    help="--per-turn with a tether: arousal from input prediction error. Every non-input energy "
+                         "site's dose is scaled by the last turn's tether error over its running mean (window: "
+                         "the critic's horizon, 1 / (1 - --critic-gamma) turns), clipped to [0.5, 2]; the "
+                         "input sites keep their own dose")
     ap.add_argument("--energy-calibration", type=Path, default=None,
                     help="tools/energy_calibrate.py output: per-site drive multiplier, decay divisor and cost "
                          "multiplier, and the site means they were measured against (used instead of the "
@@ -502,6 +507,8 @@ def main() -> None:
                          n_choice=len(cols), col=a.energy_col)
     assert not a.energy_io or len(energy.sites) >= 2 * len(mlp_means) + 2, \
         "--energy-io but no input-site energy was built (no input means)"
+    assert not a.wake_from_prediction or (a.per_turn and a.tether != "none"), \
+        "--wake-from-prediction needs --per-turn and a tether (its prediction error)"
     if cal is not None:
         assert a.energy_io, "--energy-calibration covers the input sites: use it with --energy-io"
         apply_calibration(energy, cal)
@@ -759,6 +766,8 @@ def main() -> None:
             return f
 
         K = a.credit_lag
+        wake = {"ema": None, "w": 1.0}  # --wake-from-prediction: the tether error's running mean, the factor
+        n_core = 2 * len(mlp_means)  # MLP and attention sites; the input sites come after them
         held_q: list = []  # turns t+1 .. t+K+1 forwarded by the last step (graphs held); refwd: turns forwarded twice
         refwd = 0
         while (not a.seconds or time.time() - t_start < a.seconds) and (not a.steps or step < a.steps):
@@ -790,6 +799,9 @@ def main() -> None:
                                       PREFILL_REASONING if row_t.get("think_text") else PREFILL_DIRECT)
             d = dose_now()
             energy.enabled = d > 0
+            if a.wake_from_prediction:
+                for site_ in energy.sites[:n_core]:
+                    site_.wake = wake["w"]
             energy.set_dose(cost_scale=d, noise_scale=d)
             # turn t: the forward held from the last step, unless a merge or jump came between
             valid = lambda f_, r_: f_["n"] == r_["n"] and f_["merges"] == lora.merges  # noqa: E731
@@ -914,6 +926,13 @@ def main() -> None:
             grad_norm, grad_norm_t = apply_update(loss, loss_t)
             shares = energy.setpoint_shares() if energy_aux is not None else {}
             dzs = meter.after_update()
+            wake_used = wake["w"]
+            if a.wake_from_prediction and tres is not None and tres.get("tether_mse") is not None:
+                err_ = float(tres["tether_mse"])  # this turn's input prediction error sets the next turn's arousal
+                if wake["ema"] is not None and wake["ema"] > 0:
+                    wake["w"] = min(2.0, max(0.5, err_ / wake["ema"]))
+                alpha_ = 1.0 - a.critic_gamma
+                wake["ema"] = err_ if wake["ema"] is None else (1 - alpha_) * wake["ema"] + alpha_ * err_
             del hs, hs_n, hs_a, hs_b, logits, loss, loss_t
             held_q, nf, fut = fut, None, None  # one reference: a jump or merge then frees them before re-forwarding
             step += 1
@@ -927,6 +946,7 @@ def main() -> None:
             row = {"t": round(time.time(), 3), "step": step, "per_turn": True, "turn": row_t["n"],
                    "newest_decision": rows[-1]["n"], "behind": rows[-1]["n"] - want[-1]["n"], "jumps": jumps,
                    "credit_lag": K, "reward_turns": [n_a, n_b],
+                   **({"wake": round(wake_used, 3)} if a.wake_from_prediction else {}),
                    "reforwarded": refwd,
                    "reward_mean": round(rewards[0], 4) if rewards else None,
                    **({f"reward_{k}": round(v[0], 4) for k, v in per_drive.items() if v}),
@@ -1126,12 +1146,14 @@ def main() -> None:
             rewards = {}
             if drives and not warm:
                 # the trainer's energy starts at rest each window, so the drive builds up with the frame's
-                # position; subtract each position's running mean drive reduction so only what happened counts
-                for k in range(len(turns) - 1):
-                    diff = drives[k] - drives[k + 1]
-                    n_k, s_k = drive_base.get(k, (0, 0.0))
+                # position; subtract each position's running mean drive reduction so only what happened counts.
+                # --credit-lag K: turn k's action is credited with frames k+K -> k+K+1
+                K = a.credit_lag
+                for k in range(len(turns) - 1 - K):
+                    diff = drives[k + K] - drives[k + K + 1]
+                    n_k, s_k = drive_base.get(k + K, (0, 0.0))
                     rewards[k] = diff - (s_k / n_k if n_k else diff)
-                    drive_base[k] = (n_k + 1, s_k + diff)
+                    drive_base[k + K] = (n_k + 1, s_k + diff)
             per_drive["energy"] = rewards
         if drives_set & {"episodic", "rnd"}:
             if len(turns) == len(win):
@@ -1139,10 +1161,12 @@ def main() -> None:
                 reps = torch.stack([hs[a.novelty_layer][0, s0:s1].mean(0) for s0, s1 in runs_]).detach().float()
                 if episodic is not None:
                     nov = episodic(reps, [r["n"] for r in win])
-                    per_drive["episodic"] = {k: nov[k + 1] for k in range(len(turns) - 1)} if not warm else {}
+                    per_drive["episodic"] = ({k: nov[k + 1 + a.credit_lag] for k in range(len(turns) - 1 - a.credit_lag)}
+                                             if not warm else {})
                 if rnd is not None:
                     nov_r, loss_nov = rnd(reps)
-                    per_drive["rnd"] = {k: nov_r[k + 1] for k in range(len(turns) - 1)} if not warm else {}
+                    per_drive["rnd"] = ({k: nov_r[k + 1 + a.credit_lag] for k in range(len(turns) - 1 - a.credit_lag)}
+                                        if not warm else {})
         if per_drive:
             rewards = mix(per_drive) if all(per_drive.values()) else {}
         loss_critic = None
