@@ -421,6 +421,49 @@ An offline track; it does not need the game.
        achievement counts and action timing).
 5. **Stage B:** the winning method plus the advancing drive, live.
 
+### Combination round held: why CMB went into a dark room (2026-12-11)
+
+L_CMB_noAQ sat in the Shader Packs menu for its last 91 of 120 minutes (L_CMB: mostly in menus from
+minute 50, with short exits). The round is held until the pieces below are in. Measured:
+
+- **Credit is one decision late.** The actor is pipelined: frame n+1 is captured before action n has
+  played out, and the learner credits the n -> n+1 change to action n. A frame change correlates with
+  the previous decision's mouse move (0.23-0.28) and with the current one no better than with the next
+  (0.16-0.20). The reward does favour changing the screen (+0.48 vs -0.79 in noAQ), so the policy is
+  not following the reward.
+- **Input-neuron energy was never on** (the energy_means.json bug, fixed in 4397fc9): 79 of 84
+  --energy-io runs ran without it.
+- **The energy reward cannot oppose a dark room.** Drive reduction sums to zero over any repeating
+  regime (a static screen, a loop), whatever D's level. D on menu and gameplay frames is the same at
+  every checkpoint (1.209 vs 1.219 at base, 0.877 vs 0.897 at the end); it fell by the middle layers
+  adapting (layers 4-14), while the first layers stayed pinned at exhaustion and the last did not move
+  (`tools/probes/energy_site_probe.py`).
+- **Most neurons are outside energy's calm band.** The band is +-2/decay_div = +-5% of the site mean,
+  neurons spread ~+-40%: 1-40% of neurons inside it, 4-14% at the inputs, 1% at the last layer, 92%
+  of which are being forced to fire (`tools/probes/energy_calibration_probe.py`). As cells, the input
+  neurons would not have been viable (user).
+- **Entropy collapsed with the move into the menu** (1.49 -> 0.48 -> 0.16), after which the actions
+  that leave a menu are no longer sampled.
+
+Decisions (user, 2026-12-11):
+
+1. Energy calibration from the base model, scored by viability (share of neurons in the band) and by
+   menu/gameplay separation before any run: a per-site drive multiplier (non-zero, one per layer and
+   site; plausible as an evolved value), decay_div from each site's spread, and per-neuron drive
+   (each neuron's own typical activity, as intrinsic plasticity) as a third option.
+2. Input-neuron energy on, and raised: the input side is dense, hardest to predict and what the output
+   changes most.
+3. Output-side energy, long and low: rare forced actions (twitches; human infants in active sleep:
+   ~500 ms each, ~5-25/min over the whole body, mostly in bursts under 10 s, Sokoloff et al. 2020), and
+   a low enough cost that a held button (mining) does not exhaust.
+4. Wakefulness from the input side: changes in input energy gate the other layers' energy, from two
+   decorrelated signals, brightness and input prediction error (as light sensing wakes the
+   hypothalamus, but faster).
+5. Credit aligned to the first frame after the action executes, with multi-step returns, so effects
+   from several decisions back still count.
+6. Proofs: gradient attribution per loss term, reachability of each energy site (including the loop
+   through the model's own action tokens), and Bend laws (`--check-only`, never `--verdict`).
+
 ## Plausible (still to test), roughly by how directly each addresses a known failure
 
 | piece | addresses | status |
