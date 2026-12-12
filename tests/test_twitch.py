@@ -71,3 +71,17 @@ def test_a_column_with_two_token_forms_is_one_key():
     tw.blocked = {0}
     out, _ = tw.adjust(torch.zeros(10))
     assert out[4] == float("-inf") and out[9] == float("-inf")
+
+
+def test_no_charge_while_gated_off_but_held_keys_still_tire():
+    tw = Twitch([[5], [6]], rate_per_min=60.0, hold_s=6.0)
+    tw.e = [1.9, 0.0]
+    fire, _ = tw.end_decision({}, 100.0, charge=False)  # long gated-off stretch: column 0 never reaches 2
+    assert fire == [] and abs(tw.e[0] - 1.9) < 1e-12
+    t, tired = 0.0, []
+    while not tired:
+        _, tired = tw.end_decision({1: 1.0}, 0.5, charge=False)
+        t += 0.5
+    assert tired == [1] and t <= 6.0  # held without a break: released within the hold limit
+    fire, _ = tw.end_decision({}, 0.5, charge=True)
+    assert fire == [0]  # charging again: the column that was nearly full fires

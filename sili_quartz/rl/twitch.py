@@ -75,13 +75,15 @@ class Twitch:
             self.pending.discard(k)
             self.forced.append(k)
 
-    def end_decision(self, used: dict[int, float], dt: float) -> tuple[list[int], list[int]]:
+    def end_decision(self, used: dict[int, float], dt: float, charge: bool = True) -> tuple[list[int], list[int]]:
         """used: column -> share of the decision's key slots holding it. Steps every column by dt seconds;
-        returns (columns that fire next decision, columns exhausted for it)."""
+        returns (columns that fire next decision, columns exhausted for it). charge False: no drive this
+        decision (twitching gated off, e.g. while the agent is not trapped); use still tires held keys."""
         self.pending, self.blocked, self.forced = set(), set(), []
         fire, tired = [], []
+        drive = self.drive if charge else 0.0
         for k in range(len(self.cols)):
-            e = self.e[k] + (self.drive - self.cost * used.get(k, 0.0)) * dt
+            e = self.e[k] + (drive - self.cost * used.get(k, 0.0)) * dt
             if e >= 2.0:
                 fire.append(k)
                 e = 0.0
