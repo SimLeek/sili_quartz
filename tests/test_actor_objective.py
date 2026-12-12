@@ -743,3 +743,37 @@ def test_scan_site_wake_scales_the_dose_like_the_dose_itself():
     dosed = en._dose_values(site)
     assert all(abs(x - y) < 1e-12 for x, y in zip(woke[:3], dosed[:3]))  # drive, cost, decay as dose x2
     assert abs(woke[0] / base[0] - 2.0) < 1e-12
+
+
+def test_self_predictor_progress_is_positive_while_learning_then_fades_and_zero_for_noise():
+    import torch
+
+    from sili_quartz.energy.controllers import ProgressMeter
+    from sili_quartz.rl.actor_objective import SelfPredictor
+
+    torch.manual_seed(0)
+    d, L = 32, 8
+    sp = SelfPredictor(d, L, groups=8, dim=4, lr=1e-2, seed=0)
+
+    def hs_of(v):  # hidden states (L + 1 layers) with every layer's state token = v
+        return tuple(v.view(1, 1, d).expand(1, 1, d) for _ in range(L + 1))
+
+    # a learnable mapping: two states that alternate (a loop)
+    a_, b_ = torch.randn(d), torch.randn(d)
+    meter = ProgressMeter(windows=(10,))
+    prog = []
+    for t in range(400):
+        x, y = (a_, b_) if t % 2 == 0 else (b_, a_)
+        meter.update(sp.step(hs_of(x), 0, hs_of(y), 0))
+        prog.append(meter.progress(10))
+    assert max(prog[20:100]) > 0.01  # learning: error falling, progress positive
+    assert abs(sum(prog[-50:]) / 50) < 1e-3  # learned: progress gone (the loop pays once)
+
+    # noise: fresh random states every step, nothing to learn
+    sp2 = SelfPredictor(d, L, groups=8, dim=4, lr=1e-2, seed=1)
+    meter2 = ProgressMeter(windows=(10,))
+    prog2 = []
+    for t in range(400):
+        meter2.update(sp2.step(hs_of(torch.randn(d)), 0, hs_of(torch.randn(d)), 0))
+        prog2.append(meter2.progress(10))
+    assert abs(sum(prog2[100:]) / 300) < 0.05  # no lasting progress on noise

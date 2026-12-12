@@ -574,6 +574,41 @@ class EpisodicNovelty:
         return out
 
 
+class SelfPredictor(nn.Module):
+    """A predictor of the model's own next state, for learning progress as a reward (--reward progress).
+
+    State of a turn: the hidden state at the user turn's end, averaged within each of `groups` layer groups,
+    each projected to `dim` by a fixed random projection and scaled to unit RMS. A linear map predicts the
+    next turn's state from this one, trained on its own (inputs detached: it never changes the model) by
+    mean squared error. `step` returns the error before the update; its fall over time is the learning
+    progress (bend_proofs/learning_progress: 0 for a dark room and for noise, paid once per new learnable
+    structure, and it telescopes so it cannot be farmed)."""
+
+    def __init__(self, d_model: int, n_layers: int, groups: int = 8, dim: int = 64, lr: float = 1e-3,
+                 seed: int = 0):
+        super().__init__()
+        g = torch.Generator().manual_seed(seed)
+        self.register_buffer("proj", torch.randn(d_model, dim, generator=g) / dim ** 0.5)
+        self.groups, self.per = groups, max(1, n_layers // groups)
+        self.lin = nn.Linear(groups * dim, groups * dim)
+        self.opt = torch.optim.Adam(self.lin.parameters(), lr=lr)
+
+    @torch.no_grad()
+    def state(self, hs, pos: int) -> Tensor:
+        x = torch.stack([torch.stack([hs[1 + l][0, pos] for l in range(g * self.per, (g + 1) * self.per)]).float().mean(0)
+                         for g in range(self.groups)]) @ self.proj
+        x = x.flatten()
+        return x / (x.pow(2).mean().sqrt() + 1e-6)
+
+    def step(self, hs_a, pos_a: int, hs_b, pos_b: int) -> float:
+        xa, xb = self.state(hs_a, pos_a), self.state(hs_b, pos_b)
+        loss = (self.lin(xa) - xb).pow(2).mean()
+        self.opt.zero_grad(set_to_none=True)
+        loss.backward()
+        self.opt.step()
+        return float(loss.detach())
+
+
 class RNDNovelty(nn.Module):
     """Random network distillation (Burda et al. 2018) on internal features.
     A fixed random network and a trained predictor (both d -> hidden -> out)

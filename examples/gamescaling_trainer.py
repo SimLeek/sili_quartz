@@ -58,7 +58,7 @@ import torch
 from PIL import Image
 
 from sili_quartz.rl.actor_objective import (
-    Boredom, Dual, EpisodicNovelty, RNDNovelty, RewardMix, PerTokenTether, energy_drive,
+    Boredom, Dual, EpisodicNovelty, RNDNovelty, RewardMix, PerTokenTether, SelfPredictor, energy_drive,
     apply_calibration, setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means,
     measure_site_means,
     output_energy, participation_ratio, turn_positions,
@@ -284,7 +284,9 @@ def main() -> None:
                          "back into [0.8, 1.25] x their starting norms")
     ap.add_argument("--reward", default="mi",
                     help="PPO reward: mi | empower | energy | episodic | rnd, or a comma-separated combination of "
-                         "energy, episodic and rnd (each standardized by its own running statistics, then summed). "
+                         "energy, episodic, rnd and progress (each standardized by its own running statistics, then "
+                         "summed). progress: learning progress of a self-predictor (SelfPredictor; "
+                         "bend_proofs/learning_progress). "
                          "mi: the pointwise MI of the arm; empower: state empowerment (needs --tether chunks); "
                          "or energy curiosity: the drive reduction D(frame k) - D(frame k+1), D = share of the "
                          "input-side neurons energy forced or shut off on the frame (needs a fixed dose > 0)")
@@ -389,11 +391,20 @@ def main() -> None:
     band = RowNormBand(linears) if a.renorm else None
     drive_base: dict[int, tuple[int, float]] = {}  # frame position -> (count, sum of drive reductions)
     drives_set = set(a.reward.split(","))
-    assert drives_set <= {"mi", "energy", "episodic", "rnd"}, f"unknown --reward {a.reward}"
-    assert len(drives_set) == 1 or drives_set <= {"energy", "episodic", "rnd"}, "combine only energy, episodic, rnd"
+    assert drives_set <= {"mi", "energy", "episodic", "rnd", "progress"}, f"unknown --reward {a.reward}"
+    assert len(drives_set) == 1 or drives_set <= {"energy", "episodic", "rnd", "progress"}, \
+        "combine only energy, episodic, rnd, progress"
     mix = RewardMix()
     episodic = EpisodicNovelty() if "episodic" in drives_set else None
     rnd = RNDNovelty(d=model.config.text_config.hidden_size, seed=a.seed).to(a.device) if "rnd" in drives_set else None
+    selfpred = None
+    if "progress" in drives_set:
+        assert a.per_turn, "--reward progress: the per-turn learner"
+        from sili_quartz.energy.controllers import ProgressMeter
+
+        selfpred = SelfPredictor(model.config.text_config.hidden_size, len(model.model.language_model.layers),
+                                 seed=a.seed).to(a.device)
+        progress_meter = ProgressMeter(windows=(int(round(1.0 / (1.0 - a.critic_gamma))),))
     image_token = model.config.image_token_id
     query = None  # QuerySlots, set once the actor's rows say which cell size it used
     grid_of: dict = {}  # frame size -> image_grid_thw row
@@ -846,6 +857,11 @@ def main() -> None:
                 reps = torch.stack([hs_a[a.novelty_layer][0, run_a[0]:run_a[1]].mean(0),
                                     hs_b[a.novelty_layer][0, run_b[0]:run_b[1]].mean(0)]).float()
                 per_drive["episodic"] = {0: episodic(reps, [n_a, n_b])[1]}
+            sp_err = None
+            if selfpred is not None:  # learning progress of the self-predictor, on the credited transition
+                sp_err = selfpred.step(hs_a, turn_a["state"], hs_b, turn_b["state"])
+                progress_meter.update(sp_err)
+                per_drive["progress"] = {0: progress_meter.progress(progress_meter.windows[0])}
             rewards = mix(per_drive) if per_drive and all(per_drive.values()) else {}
             # the prediction of turn t's next frame
             tres = None
@@ -947,6 +963,7 @@ def main() -> None:
                    "newest_decision": rows[-1]["n"], "behind": rows[-1]["n"] - want[-1]["n"], "jumps": jumps,
                    "credit_lag": K, "reward_turns": [n_a, n_b],
                    **({"wake": round(wake_used, 3)} if a.wake_from_prediction else {}),
+                   **({"selfpred_err": round(sp_err, 5)} if sp_err is not None else {}),
                    "reforwarded": refwd,
                    "reward_mean": round(rewards[0], 4) if rewards else None,
                    **({f"reward_{k}": round(v[0], 4) for k, v in per_drive.items() if v}),
