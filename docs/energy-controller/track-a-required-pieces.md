@@ -468,6 +468,14 @@ Decisions (user, 2026-12-11):
    there is forced firing *inside* the calm band (self-activation, close to annealing), not far from
    the setpoint (user). Kept: arousal from input prediction error (`--wake-from-prediction`).
 
+8. Interestingness (user): interesting = surprise without noise, in three views (being the model,
+   acting like it, observing it), measured as entropy rate h and excess entropy E
+   (`bend_proofs/interestingness`, `tools/probes/interest_probe.py`). KL + drive give the interior
+   structure but no surprise on static input; surprise has to come from the tethered world. Candidate
+   reward: learning progress of a self-predictor (`bend_proofs/learning_progress`). KISS: each piece is its
+   own test, the self-predictor arm alone first, critic + predictor as a separate arm only if the
+   predictor's credit horizon is too short for learning to pay.
+
 Fix chain, each on L_CMB's settings and stacking (queued ahead of the held round):
 FX1_io (4397fc9) -> FX2_cal (94e8ff3, `--energy-calibration`) -> FX3_lag (a963ef0, `--credit-lag 1`,
 after a 15 min smoke) -> FX4_twitch (b4d17f9, `--twitch-rate 10 --twitch-hold-s 6`) -> FX5_wake
