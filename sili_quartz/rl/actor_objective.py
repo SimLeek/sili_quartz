@@ -67,6 +67,37 @@ def measure_site_means(model, run) -> tuple[list[float], list[float]]:
     return means[: len(mlp)], means[len(mlp):]
 
 
+def calibrate_site(r10: float, r50: float, r90: float) -> tuple[float, float]:
+    """(drive_mult, decay_div) for one energy site from its neurons' mean activity over the site mean
+    (10th, 50th, 90th percentiles). A neuron of ratio r settles at energy e = div (1 - r / m):
+    - m = r50 div / (div - 1) puts the median neuron on the setpoint (e = 1);
+    - with rho = r / r50, div = min((2 - rho10) / (1 - rho10), (2 + rho90) / (rho90 - 1)) is the
+      narrowest band that still keeps the 10th..90th percentile neurons inside the fire and shut-off
+      limits (-2 < e < 2). Both bounds are > 1 for any spread, so div > 1 and m > 0.
+    A site with no spread on one side (rho10 = 1 or rho90 = 1) takes its bound from the other side."""
+    assert r50 > 0, "a site with a silent median neuron cannot be centred"
+    lo, hi = r10 / r50, r90 / r50
+    bounds = []
+    if lo < 1:
+        bounds.append((2 - lo) / (1 - lo))
+    if hi > 1:
+        bounds.append((2 + hi) / (hi - 1))
+    div = min(bounds) if bounds else DECAY_DIV
+    return r50 * div / (div - 1), div
+
+
+def apply_calibration(energy, cal: dict) -> None:
+    """Set each site's drive_mult / decay_div / cost_mult from an energy_calibrate.py file (its sites in
+    make_energy's order: MLP per layer, attention per layer, then the input sites). Call before set_dose."""
+    sites = cal["sites"]
+    assert len(sites) == len(energy.sites) - (1 if getattr(energy, "out_index", None) is not None else 0), \
+        f"calibration has {len(sites)} sites, energy has {len(energy.sites)}"
+    for site, c in zip(energy.sites, sites):
+        site.drive_mult = float(c["drive_mult"])
+        site.decay_div = float(c["decay_div"])
+        site.cost_mult = float(c.get("cost_mult", 1.0))
+
+
 def io_modules(model) -> list[nn.Module]:
     """Input neurons: the token embeddings and the vision merger's output (image tokens)."""
     return [model.model.language_model.embed_tokens, model.model.visual.merger]

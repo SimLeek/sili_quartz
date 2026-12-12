@@ -59,7 +59,8 @@ from PIL import Image
 
 from sili_quartz.rl.actor_objective import (
     Boredom, Dual, EpisodicNovelty, RNDNovelty, RewardMix, PerTokenTether, energy_drive,
-    setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means, measure_site_means,
+    apply_calibration, setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means,
+    measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
 from sili_quartz.energy.energy import PRECISION_DEFAULT, REACTIVITY_DEFAULT, REACTIVITY_MAX
@@ -174,6 +175,10 @@ def main() -> None:
     ap.add_argument("--energy-io-side", choices=("both", "in"), default="both",
                     help="with --energy-io: both = input and output neurons; in = input neurons only, no energy "
                          "on the action choice (actor and trainer must match)")
+    ap.add_argument("--energy-calibration", type=Path, default=None,
+                    help="tools/energy_calibrate.py output: per-site drive multiplier, decay divisor and cost "
+                         "multiplier, and the site means they were measured against (used instead of the "
+                         "actor's energy_means.json)")
     ap.add_argument("--energy-io", action="store_true",
                     help="energy also on the input neurons (token embeddings, vision merger) and the output "
                          "neurons (action-choice probabilities); the actor must run with --energy-io too")
@@ -478,6 +483,11 @@ def main() -> None:
         with torch.no_grad():
             mlp_means, attn_means = measure_site_means(model, lambda: model(**first, logits_to_keep=1))
             io_means = measure_io_means(model, lambda: model(**first, logits_to_keep=1)) if a.energy_io else None
+    cal = None
+    if a.energy_calibration is not None:
+        cal = json.loads(a.energy_calibration.read_text())
+        mlp_means, attn_means = cal["means"]["mlp"], cal["means"]["attn"]
+        io_means = cal["means"]["io"]
     cols = choice_columns(tok, vocab.tolist()) if a.energy_io and a.energy_io_side == "both" else []
     if "energy" in drives_set:
         assert a.dose.startswith("fixed:") and float(a.dose.split(":")[1]) > 0, "--reward energy needs --dose fixed:x"
@@ -486,6 +496,11 @@ def main() -> None:
                          n_choice=len(cols), col=a.energy_col)
     assert not a.energy_io or len(energy.sites) >= 2 * len(mlp_means) + 2, \
         "--energy-io but no input-site energy was built (no input means)"
+    if cal is not None:
+        assert a.energy_io, "--energy-calibration covers the input sites: use it with --energy-io"
+        apply_calibration(energy, cal)
+        print(json.dumps({"energy_calibration": str(a.energy_calibration),
+                          "in_band_after": [s_["in_band_after"] for s_ in cal["sites"]]}), flush=True)
     energy.reactivity = a.energy_reactivity
     energy.reactivity_limit = a.energy_reactivity_limit or None
     energy.precision = a.energy_precision

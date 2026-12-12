@@ -689,3 +689,40 @@ def test_per_turn_tether_scale_pools_recent_transitions_so_a_still_frame_is_not_
     assert one[-1] > 1e6  # the still transition alone: copy error 0, the unit ~1e-9
     assert pooled[-1] < 10  # in units of the last 4 transitions' copy error
     assert abs(one[0] - pooled[0]) < 1e-6  # the first call: nothing to pool yet
+
+
+# --- per-site energy calibration (tools/energy_calibrate.py) -------------------------------------
+
+
+def test_calibrate_site_centres_the_median_and_holds_the_10_90_band():
+    from sili_quartz.rl.actor_objective import calibrate_site
+
+    for r10, r50, r90 in [(0.75, 0.93, 1.32), (0.49, 0.73, 0.85), (0.10, 0.54, 1.33), (0.95, 1.0, 1.05)]:
+        m, div = calibrate_site(r10, r50, r90)
+        assert m > 0 and div > 1
+        e = lambda r: div * (1 - r / m)  # noqa: E731  the settled energy of a neuron with ratio r
+        assert abs(e(r50) - 1.0) < 1e-9  # the median neuron sits on the setpoint
+        assert -2 - 1e-9 <= e(r90) and e(r10) <= 2 + 1e-9  # the 10th-90th percentiles stay inside the limits
+        assert min(abs(e(r90) + 2), abs(e(r10) - 2)) < 1e-9  # and the band is no wider than needed
+
+
+def test_calibrate_site_example_from_the_sandbox():
+    from sili_quartz.rl.actor_objective import calibrate_site
+
+    m, div = calibrate_site(0.75, 0.93, 1.32)  # MLP layer 0 on gameplay frames, base model
+    assert abs(div - min((2 - 0.75 / 0.93) / (1 - 0.75 / 0.93), (2 + 1.32 / 0.93) / (1.32 / 0.93 - 1))) < 1e-12
+    assert abs(m - 0.93 * div / (div - 1)) < 1e-12
+
+
+def test_scan_site_defaults_keep_the_shared_dose():
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = ScanSite(nn.Identity(), mean=0.5, cost=0.03)
+    en = ScanEnergy([site], decay_div=40.0)
+    drive, cost, decay, _ = en._dose_values(site)
+    assert (drive, cost, decay) == (0.03 * 0.5, 0.03, 0.03 * 0.5 / 40.0)
+    site.drive_mult, site.decay_div, site.cost_mult = 2.0, 5.0, 3.0
+    drive, cost, decay, _ = en._dose_values(site)
+    assert abs(cost - 0.09) < 1e-12 and abs(drive - 0.09 * 0.5 * 2.0) < 1e-12 and abs(decay - drive / 5.0) < 1e-12

@@ -153,6 +153,12 @@ class ScanSite:
     cost: float = 0.03
     flat_tokens: bool = False  # the module outputs (tokens, n), e.g. the vision merger
     density: float | None = None  # the KL's target active share; None = measured on the first call
+    # per-site calibration (energy_calibrate.py; 1.0 / None = the shared dose): a neuron of mean
+    # activity r x mean settles at energy decay_div * (1 - r / drive_mult), so drive_mult centres the
+    # site's median neuron on the setpoint and decay_div sets the calm band's width (+-2 / decay_div)
+    drive_mult: float = 1.0
+    decay_div: float | None = None  # None = the energy's own decay_div
+    cost_mult: float = 1.0
 
 
 class ScanEnergy:
@@ -237,10 +243,11 @@ class ScanEnergy:
 
     def _dose_values(self, site: ScanSite) -> list[float]:
         mc, mn, md = self.mult
-        cost = site.cost * mc
-        drive = cost * site.mean * md
+        cost = site.cost * site.cost_mult * mc
+        drive = cost * site.mean * site.drive_mult * md
         expl = min(0.001, site.cost * site.mean / 4) * mn
-        decay = drive / self.decay_div if self.decay_div else 0.0
+        div = site.decay_div if site.decay_div is not None else self.decay_div
+        decay = drive / div if div else 0.0
         return [drive, cost, decay, expl]
 
     def set_dose(self, cost_scale: float = 1.0, noise_scale: float = 1.0, drive_scale: float = 1.0) -> None:
