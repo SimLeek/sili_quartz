@@ -50,6 +50,7 @@ import argparse
 import contextlib
 import json
 import os
+import statistics
 import random
 import time
 from pathlib import Path
@@ -181,6 +182,11 @@ def main() -> None:
                          "has played out, so the first frame action t can change is t+2 (K = 1; a frame "
                          "change correlates with the previous decision's action, 2026-12-11). Holds K more "
                          "turns' graphs between steps")
+    ap.add_argument("--trap-signal", action="store_true",
+                    help="--per-turn with a tether: write RUN/trap.json for the actor's --twitch-gate model. surprised: "
+                         "the mean tether error over the last 13 steps is above 3.5 x its median over the run so far "
+                         "(3.5 = the 95th percentile of that window mean in play over its median, 5.05 / 1.44, measured "
+                         "on 10 runs: it flags 5% of play windows and 33% of menu traps)")
     ap.add_argument("--progress-gamma", type=float, default=None,
                     help="--reward ...,progress with the scalar --critic: the learning-progress reward gets its own "
                          "critic head with this discount instead of joining the reward mix. Learning progress costs "
@@ -786,6 +792,7 @@ def main() -> None:
             return f
 
         K = a.credit_lag
+        trap_hist: list[float] = []  # --trap-signal: every tether error so far (the run median), the last 13 (window)
         wake = {"ema": None, "w": 1.0}  # --wake-from-prediction: the tether error's running mean, the factor
         n_core = 2 * len(mlp_means)  # MLP and attention sites; the input sites come after them
         held_q: list = []  # turns t+1 .. t+K+1 forwarded by the last step (graphs held); refwd: turns forwarded twice
@@ -955,6 +962,15 @@ def main() -> None:
             shares = energy.setpoint_shares() if energy_aux is not None else {}
             dzs = meter.after_update()
             wake_used = wake["w"]
+            if a.trap_signal and tres is not None and tres.get("tether_mse") is not None:
+                trap_hist.append(float(tres["tether_mse"]))
+                if len(trap_hist) >= 13:
+                    win_ = sum(trap_hist[-13:]) / 13
+                    med_ = float(statistics.median(trap_hist))
+                    tmp_ = run / "trap.json.tmp"
+                    tmp_.write_text(json.dumps({"surprised": bool(win_ > 3.5 * med_), "window": round(win_, 4),
+                                                "median": round(med_, 4), "t": round(time.time(), 2)}))
+                    os.replace(tmp_, run / "trap.json")
             if a.wake_from_prediction and tres is not None and tres.get("tether_mse") is not None:
                 err_ = float(tres["tether_mse"])  # this turn's input prediction error sets the next turn's arousal
                 if wake["ema"] is not None and wake["ema"] > 0:

@@ -234,10 +234,12 @@ def main():
     ap.add_argument("--twitch-rate", type=float, default=0.0,
                     help="output energy as twitches (sili_quartz/rl/twitch.py): key and button columns together "
                          "fire this many times a minute (0 = off; infants in active sleep: ~10)")
-    ap.add_argument("--twitch-trapped-s", type=float, default=0.0,
-                    help="twitch only while trapped: no large screen change (mean |gray difference| >= 8 on a 16x9 "
-                         "thumbnail, as the observing view) for this many seconds (0 = always on). 6.5: 95% of the "
-                         "gaps between large changes in normal play (FX3, FX5, PG1: 6.4-6.7 s)")
+    ap.add_argument("--twitch-gate", choices=("always", "model"), default="always",
+                    help="model: twitch only while the model itself reads as trapped (pixels are for our probes, not "
+                         "the model): its actions are sure (mean surprisal of its sampled tokens over the last 13 "
+                         "decisions below 0.20, the 5th percentile in play) or its input is surprising (the "
+                         "learner's trap.json, from the tether error: --trap-file). Ground truth on 10 runs: sureness "
+                         "flags 5% of play windows and 21% of menu traps, input surprise 5% and 33%")
     ap.add_argument("--twitch-hold-s", type=float, default=6.0,
                     help="a key held without a break releases first after this many seconds (2 x breaking a log "
                          "by hand, 3 s: Minecraft resets mining progress on release)")
@@ -349,7 +351,7 @@ def main():
     client.set_want_control("ai")
     t_start, n, parsed = time.time(), 0, 0
     last_decision = time.perf_counter()
-    last_thumb, last_big = None, time.time()  # --twitch-trapped-s: the last large screen change
+    recent_surprisal: list[float] = []  # --twitch-gate model: per decision, -mean log p of the sampled tokens
     compute_est = 0.3  # running estimate of seconds per decision
     try:
         while (not a.decisions or n < a.decisions) and (not a.seconds or time.time() - t_start < a.seconds):
@@ -395,12 +397,19 @@ def main():
                             used[key_col[k_]] = used.get(key_col[k_], 0.0) + 1.0 / len(action.steps)
                 twitched = [col_name[c] for c in twitch.forced]
                 trapped = True
-                if a.twitch_trapped_s > 0:
-                    thumb = np.asarray(frame.convert("L").resize((16, 9)), np.float32)
-                    if last_thumb is not None and float(np.abs(thumb - last_thumb).mean()) >= 8.0:
-                        last_big = time.time()
-                    last_thumb = thumb
-                    trapped = time.time() - last_big > a.twitch_trapped_s
+                if a.twitch_gate == "model":
+                    lp_ = getattr(policy, "sampled_logp", None) or []
+                    if lp_:
+                        recent_surprisal.append(-sum(lp_) / len(lp_))
+                        del recent_surprisal[:-13]
+                    sure = len(recent_surprisal) == 13 and sum(recent_surprisal) / 13 < 0.20
+                    surprised = False
+                    if a.dose_file is not None:  # the learner's input-surprise signal, next to the dose file
+                        try:
+                            surprised = bool(json.loads((a.dose_file.parent / "trap.json").read_text())["surprised"])
+                        except (OSError, ValueError, KeyError):
+                            surprised = False
+                    trapped = sure or surprised
                 _fire, tired_ = twitch.end_decision(used, now_ - last_decision, charge=trapped)
                 tired = [col_name[c] for c in tired_]
                 last_decision = now_
@@ -431,7 +440,7 @@ def main():
             if twitch is not None:
                 row["twitched"] = twitched  # keys this decision pressed because their column fired
                 row["tired"] = tired  # keys the next decision cannot press (held past --twitch-hold-s)
-                if a.twitch_trapped_s > 0:
+                if a.twitch_gate == "model":
                     row["trapped"] = trapped
             if torch.cuda.is_available():  # the actor shares a 6 GB card with the game: watch its headroom
                 row["gpu_mib"] = round(torch.cuda.memory_allocated() / 2**20)
