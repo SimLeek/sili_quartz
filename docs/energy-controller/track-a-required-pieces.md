@@ -463,6 +463,16 @@ Decisions (user, 2026-12-11):
    from several decisions back still count.
 6. Proofs: gradient attribution per loss term, reachability of each energy site (including the loop
    through the model's own action tokens), and Bend laws (`--check-only`, never `--verdict`).
+7. Wakefulness, revised: a static-input sleep gate is left out of this set. A dark room is low
+   arousal, and gating on it would mostly put the model to sleep; sleep is a different mode, and REM
+   there is forced firing *inside* the calm band (self-activation, close to annealing), not far from
+   the setpoint (user). Kept: arousal from input prediction error (`--wake-from-prediction`).
+
+Fix chain, each on L_CMB's settings and stacking (queued ahead of the held round):
+FX1_io (4397fc9) -> FX2_cal (94e8ff3, `--energy-calibration`) -> FX3_lag (a963ef0, `--credit-lag 1`,
+after a 15 min smoke) -> FX4_twitch (b4d17f9, `--twitch-rate 10 --twitch-hold-s 6`) -> FX5_wake
+(e1817b6). Then the combination round again on FX4's settings (e1817b6, L_CMB2_*: noAQ, noDeb, noOn,
+ctx, two seeds each; FX4 is CMB2's first seed). The old L_CMB_* jobs stay held as the record.
 
 ## Plausible (still to test), roughly by how directly each addresses a known failure
 
