@@ -231,6 +231,12 @@ def main():
     ap.add_argument("--energy-io", action="store_true",
                     help="with --energy: also the input neurons (token embeddings, vision merger) and the "
                          "output neurons (action-choice probabilities)")
+    ap.add_argument("--twitch-rate", type=float, default=0.0,
+                    help="output energy as twitches (sili_quartz/rl/twitch.py): key and button columns together "
+                         "fire this many times a minute (0 = off; infants in active sleep: ~10)")
+    ap.add_argument("--twitch-hold-s", type=float, default=6.0,
+                    help="a key held without a break releases first after this many seconds (2 x breaking a log "
+                         "by hand, 3 s: Minecraft resets mining progress on release)")
     ap.add_argument("--button-release-steps", type=int, default=1,
                     help="mouse buttons: release a held button only after the model leaves it out of this many "
                          "33 ms steps in a row (1 = at once; 2 = ignore gaps shorter than a Minecraft tick, which "
@@ -252,6 +258,27 @@ def main():
         from sili_quartz.streaming.gamescaling import ActionGrammar
 
         policy.grammar = ActionGrammar(policy.tok, policy.vocab, policy.max_new_tokens)
+    twitch, key_col, col_name = None, {}, {}
+    if a.twitch_rate > 0:
+        from sili_quartz.rl.twitch import Twitch
+
+        from sili_quartz.streaming.gamescaling import KEY_VOCAB, TO_ROBONET, MOUSE_BUTTONS
+
+        # one column per key the agent can press (KEY_VOCAB with a robonet key or mouse button), holding
+        # every single-token form of its name; keys written as several tokens cannot be forced in one
+        forms: dict[str, list[int]] = {}
+        for j, t in enumerate(policy.vocab):
+            core = policy.tok.decode([t], skip_special_tokens=False).strip()
+            if core in KEY_VOCAB and (core in TO_ROBONET or core in MOUSE_BUTTONS):
+                forms.setdefault(core, []).append(j)
+        for k_, name in enumerate(sorted(forms)):
+            key_col[name], col_name[k_] = k_, name
+        twitch = Twitch([forms[col_name[k_]] for k_ in range(len(col_name))], a.twitch_rate, a.twitch_hold_s,
+                        seed=a.seed)
+        policy.twitch = twitch
+        print(json.dumps({"twitch": {"columns": len(col_name), "rate_per_min": a.twitch_rate,
+                                     "hold_s": a.twitch_hold_s, "drive_per_s": twitch.drive,
+                                     "cost_per_s": twitch.cost}}), flush=True)
     client = make_client()
     if not client.connect(timeout_s=180):  # robonet can restart during startup (liveness) on a busy disk
         raise SystemExit("robonet bridge not reachable")
@@ -317,6 +344,7 @@ def main():
     executor = (PipelinedExecutor if pipelined else RobonetExecutor)(client, button_release_steps=a.button_release_steps)
     client.set_want_control("ai")
     t_start, n, parsed = time.time(), 0, 0
+    last_decision = time.perf_counter()
     compute_est = 0.3  # running estimate of seconds per decision
     try:
         while (not a.decisions or n < a.decisions) and (not a.seconds or time.time() - t_start < a.seconds):
@@ -352,6 +380,18 @@ def main():
             frame_age = time.time() - client.frame_time
             action, completion = policy.act(frame)
             compute_est = 0.8 * compute_est + 0.2 * policy.last_seconds
+            twitched = tired = None
+            if twitch is not None:  # step the key columns' energy by this decision's use and time
+                now_ = time.perf_counter()
+                used: dict[int, float] = {}
+                for keys_ in action.steps:
+                    for k_ in set(keys_):
+                        if k_ in key_col:
+                            used[key_col[k_]] = used.get(key_col[k_], 0.0) + 1.0 / len(action.steps)
+                twitched = [col_name[c] for c in twitch.forced]
+                _fire, tired_ = twitch.end_decision(used, now_ - last_decision)
+                tired = [col_name[c] for c in tired_]
+                last_decision = now_
             if pipelined:
                 executor.submit(action, frame_time)
             else:
@@ -376,6 +416,9 @@ def main():
                    "prefill_s": round(policy.last_prefill_s, 3), "decode_s": round(policy.last_decode_s, 3),
                    "reused": policy.last_reused, "frame_age": round(frame_age, 3),
                    "query_pool": getattr(policy, "query_pool", 0), "button_filled": executor.filled}
+            if twitch is not None:
+                row["twitched"] = twitched  # keys this decision pressed because their column fired
+                row["tired"] = tired  # keys the next decision cannot press (held past --twitch-hold-s)
             if torch.cuda.is_available():  # the actor shares a 6 GB card with the game: watch its headroom
                 row["gpu_mib"] = round(torch.cuda.memory_allocated() / 2**20)
                 row["gpu_mib_reserved"] = round(torch.cuda.memory_reserved() / 2**20)

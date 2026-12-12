@@ -352,6 +352,7 @@ class GameScalingPolicy:
         self.prefill = PREFILL_REASONING if (reasoning or think_tokens) else PREFILL_DIRECT
         self.temperature = temperature
         self.logit_post = None  # callable(logits) -> logits before sampling, e.g. output energy
+        self.twitch = None  # sili_quartz.rl.twitch.Twitch: output energy as twitches (fired / exhausted keys)
         self.grammar = None  # ActionGrammar: sample only completions that parse
         self.max_new_tokens = max_new_tokens or (2048 if reasoning else 64)
         self.generator = generator
@@ -468,13 +469,19 @@ class GameScalingPolicy:
             logits = self.logit_post(logits)
         if self.grammar is not None:
             logits = logits.masked_fill(~self.grammar.mask(gtext, made, logits.device), float("-inf"))
+        forced = None
+        if self.twitch is not None:  # exhausted keys masked; a fired key taken where the grammar allows it
+            logits, forced = self.twitch.adjust(logits)
         if self.temperature > 0:
             logp = (logits.float() / self.temperature).log_softmax(-1)
-            idx = int(torch.multinomial(logp.exp(), 1, generator=self.generator))
+            idx = int(torch.multinomial(logp.exp(), 1, generator=self.generator)) if forced is None else forced
         else:
             logp = logits.float().log_softmax(-1)
-            idx = int(logits.argmax(-1))
+            idx = int(logits.argmax(-1)) if forced is None else forced
+        # a twitched token keeps the model's own log-probability: the learner credits it as the agent's
         self.sampled_logp.append(float(logp[idx]))
+        if self.twitch is not None:
+            self.twitch.took(idx)
         return idx
 
     def _decode_fast(self, logits) -> str:
