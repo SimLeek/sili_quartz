@@ -64,9 +64,12 @@ class _EV:
 
 
 class WarmCritic(nn.Module):
-    def __init__(self, in_dim: int, heads: list[str], gamma: float = 0.9):
+    def __init__(self, in_dim: int, heads: list[str], gamma: float = 0.9, gammas: dict[str, float] | None = None):
+        """gammas: a discount per head (default: gamma for every head), e.g. a longer horizon for a reward
+        whose payoff comes later than its cost (learning progress: bend_proofs/learning_progress)."""
         super().__init__()
         self.heads, self.gamma = heads, gamma
+        self.gammas = {h: (gammas or {}).get(h, gamma) for h in heads}
         self.live = nn.Linear(in_dim, len(heads))
         self.best = copy.deepcopy(self.live).requires_grad_(False)
         self.ev_live = {h: _EV() for h in heads}
@@ -93,10 +96,10 @@ class WarmCritic(nn.Module):
                 continue
             rk = torch.tensor([r[k] for k in ks], device=c_in.device, dtype=v.dtype)
             idx, nxt = torch.tensor(ks, device=c_in.device), torch.tensor(ks, device=c_in.device) + 1
-            t_live = rk + self.gamma * v[nxt, j].detach()
+            t_live = rk + self.gammas[h] * v[nxt, j].detach()
             td_live = t_live - v[idx, j]
             losses.append(td_live.pow(2).mean())
-            t_best = rk + self.gamma * vb[nxt, j]
+            t_best = rk + self.gammas[h] * vb[nxt, j]
             td_best = t_best - vb[idx, j]
             betas = []
             for q in range(len(ks)):  # transition by transition: beta before the transition's own update

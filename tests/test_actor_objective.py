@@ -777,3 +777,15 @@ def test_self_predictor_progress_is_positive_while_learning_then_fades_and_zero_
         meter2.update(sp2.step(hs_of(torch.randn(d)), 0, hs_of(torch.randn(d)), 0))
         prog2.append(meter2.progress(10))
     assert abs(sum(prog2[100:]) / 300) < 0.05  # no lasting progress on noise
+
+
+def test_warm_critic_per_head_discount():
+    import torch
+
+    from sili_quartz.rl.critic import WarmCritic
+
+    c = WarmCritic(4, ["energy", "progress"], gamma=0.9, gammas={"progress": 0.99})
+    assert c.gammas == {"energy": 0.9, "progress": 0.99}
+    loss, adv, info = c.step_one(torch.ones(4), {"energy": 0.5, "progress": 1.0}, torch.zeros(4))
+    assert torch.isfinite(loss) and "progress" in info
+    assert WarmCritic(4, ["energy"], gamma=0.8).gammas == {"energy": 0.8}
