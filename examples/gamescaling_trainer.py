@@ -175,6 +175,12 @@ def main() -> None:
     ap.add_argument("--energy-io-side", choices=("both", "in"), default="both",
                     help="with --energy-io: both = input and output neurons; in = input neurons only, no energy "
                          "on the action choice (actor and trainer must match)")
+    ap.add_argument("--credit-lag", type=int, default=0,
+                    help="--per-turn: train turn t's action on the reward and critic transition t+K -> t+K+1 "
+                         "instead of t -> t+1. The actor is pipelined: frame t+1 is captured before action t "
+                         "has played out, so the first frame action t can change is t+2 (K = 1; a frame "
+                         "change correlates with the previous decision's action, 2026-12-11). Holds K more "
+                         "turns' graphs between steps")
     ap.add_argument("--energy-calibration", type=Path, default=None,
                     help="tools/energy_calibrate.py output: per-site drive multiplier, decay divisor and cost "
                          "multiplier, and the site means they were measured against (used instead of the "
@@ -656,7 +662,11 @@ def main() -> None:
         difference is one optimizer step). A merge folds the adapters into the base and resets them, so a
         graph held across one is dropped and that turn forwarded again (1 turn in --merge-every); so is a
         graph held across a jump. No window replay; when an actor snapshot newer than the learner's turn
-        exists, the learner fell behind and jumps to it."""
+        exists, the learner fell behind and jumps to it.
+
+        --credit-lag K: turn t's action is credited with the reward and critic transition t+K -> t+K+1 (the
+        first frames it can change when the actor is pipelined), so turns t+1 .. t+K+1 are forwarded and
+        held; a turn's graph is then held K + 1 steps and its gradient K + 1 updates stale."""
         nonlocal step, last_probe
         from sili_quartz.streaming.gamescaling import INTERO_MARK  # noqa: F401  (intero runs unsupported)
         from sili_quartz.streaming.query_slots import merged_grid, pool_cells
@@ -748,7 +758,9 @@ def main() -> None:
             energy.end_step()
             return f
 
-        held, refwd = None, 0  # turn t+1's forward from the last step; turns forwarded twice (merge, jump, start)
+        K = a.credit_lag
+        held_q: list = []  # turns t+1 .. t+K+1 forwarded by the last step (graphs held); refwd: turns forwarded twice
+        refwd = 0
         while (not a.seconds or time.time() - t_start < a.seconds) and (not a.steps or step < a.steps):
             if a.probe_every and time.time() - last_probe > a.probe_every:
                 last_probe = time.time()
@@ -758,19 +770,20 @@ def main() -> None:
             by_n = {r["n"]: r for r in rows}
             fresh = jump(by_n)
             if fresh is not None:
-                snap, jumps, held = fresh, jumps + 1, None
+                snap, jumps, held_q = fresh, jumps + 1, []
                 if tether is not None:
                     tether.reset()
-            if snap is None or snap["n"] + 2 not in by_n:
+            if snap is None or any(snap["n"] + 2 + j not in by_n for j in range(K + 1)):
                 if snap is None and len(rows) > 300 and not any(replay.glob("stream_*.pt")):
                     raise SystemExit("--per-turn: 300 decisions and no actor stream snapshot; run the actor "
                                      "with --stream-snapshot-every (or the trainer with --no-per-turn)")
                 time.sleep(0.05)
                 continue
-            row_t, row_n = by_n[snap["n"] + 1], by_n[snap["n"] + 2]
+            want = [by_n[snap["n"] + 1 + j] for j in range(K + 2)]  # turns t .. t+K+1
+            row_t, row_n = want[0], want[1]
             assert not row_t.get("intero_text"), "--per-turn: interoception runs are unsupported"
-            if not row_t.get("sampled") or not row_n.get("sampled"):
-                snap, held = None, None  # a turn without logged tokens: the stream cannot be followed; wait for a snapshot
+            if not all(r_.get("sampled") for r_ in want):
+                snap, held_q = None, []  # a turn without logged tokens: the stream cannot be followed; wait for a snapshot
                 continue
             if base_text is None:
                 base_text = turn_text(proc, system, USER_TEXT,
@@ -779,31 +792,48 @@ def main() -> None:
             energy.enabled = d > 0
             energy.set_dose(cost_scale=d, noise_scale=d)
             # turn t: the forward held from the last step, unless a merge or jump came between
-            cur = held if held is not None and held["n"] == row_t["n"] and held["merges"] == lora.merges else None
+            valid = lambda f_, r_: f_["n"] == r_["n"] and f_["merges"] == lora.merges  # noqa: E731
+            cur = held_q[0] if held_q and valid(held_q[0], row_t) else None
             if cur is None:
-                held = None  # free a stale graph before the new forward
+                held_q = []  # free stale graphs before the new forwards
                 cur = forward_turn(snap, row_t, a.seed * 1_000_003 + step, hold=False)
                 refwd += 1
-            # turn t+1, with its graph held for the next step; detached it gives turn t's targets
-            meter.begin_step()  # the step meter samples t+1's tokens: the inputs this update acts on next
-            nf = forward_turn(cur["nxt"], row_n, a.seed * 1_000_003 + step + 1, hold=True)
+            # turns t+1 .. t+K+1, graphs held for the steps that train them; detached, t+1 gives turn t's
+            # tether target and t+K -> t+K+1 its reward
+            meter.begin_step()  # the step meter samples the newly forwarded turn's tokens
+            fut, prev_f = [], cur
+            for j in range(1, K + 2):
+                f_ = held_q[j] if j < len(held_q) and valid(held_q[j], want[j]) else None
+                if f_ is None:
+                    f_ = forward_turn(prev_f["nxt"], want[j], a.seed * 1_000_003 + step + j, hold=True)
+                fut.append(f_)
+                prev_f = f_
+            held_q = []
+            nf = fut[0]
+            rw_a, rw_b = (cur if K == 0 else fut[K - 1]), fut[K]  # the transition credited to turn t's action
             inp, turn, tids, ids_list, th, keep_act = (cur[k] for k in ("inp", "turn", "tids", "ids_list", "th", "keep_act"))
-            hs, logits, nxt, drive_t, gap_t = cur["hs"], cur["logits"], cur["nxt"], cur["drive"], cur["gap"]
+            hs, logits, nxt, gap_t = cur["hs"], cur["logits"], cur["nxt"], cur["gap"]
+            drive_t, drive_n = rw_a["drive"], rw_b["drive"]
             energy_aux, energy_kl = cur["energy_aux"], cur["energy_kl"]
             grid_t = inp["image_grid_thw"][0].tolist()
-            inp_n, turn_n, drive_n = nf["inp"], nf["turn"], nf["drive"]
+            inp_n, turn_n = nf["inp"], nf["turn"]
             hs_n = tuple(h.detach() for h in nf["hs"])
-            cur = None
+            hs_a = tuple(h.detach() for h in rw_a["hs"])
+            hs_b = tuple(h.detach() for h in rw_b["hs"])
+            turn_a, turn_b = rw_a["turn"], rw_b["turn"]
+            ids_a, ids_b = rw_a["ids_list"], rw_b["ids_list"]
+            n_a, n_b = rw_a["n"], rw_b["n"]
+            cur = rw_a = rw_b = None
             # rewards for turn t
             per_drive: dict[str, dict[int, float]] = {}
             if "energy" in drives_set and drive_t is not None and drive_n is not None:
                 per_drive["energy"] = {0: drive_t - drive_n}  # energy is carried, never reset: no position baseline
             if episodic is not None:
-                run_t = image_runs(ids_list, image_token, [turn["state"]])[0]
-                run_n = image_runs(inp_n["input_ids"][0].tolist(), image_token, [turn_n["state"]])[0]
-                reps = torch.stack([hs[a.novelty_layer][0, run_t[0]:run_t[1]].mean(0),
-                                    hs_n[a.novelty_layer][0, run_n[0]:run_n[1]].mean(0)]).detach().float()
-                per_drive["episodic"] = {0: episodic(reps, [row_t["n"], row_n["n"]])[1]}
+                run_a = image_runs(ids_a, image_token, [turn_a["state"]])[0]
+                run_b = image_runs(ids_b, image_token, [turn_b["state"]])[0]
+                reps = torch.stack([hs_a[a.novelty_layer][0, run_a[0]:run_a[1]].mean(0),
+                                    hs_b[a.novelty_layer][0, run_b[0]:run_b[1]].mean(0)]).float()
+                per_drive["episodic"] = {0: episodic(reps, [n_a, n_b])[1]}
             rewards = mix(per_drive) if per_drive and all(per_drive.values()) else {}
             # the prediction of turn t's next frame
             tres = None
@@ -821,8 +851,8 @@ def main() -> None:
                     tres = tether.step(hs_n, torch.arange(*run_n, device=a.device))
             # the critic: one transition
             loss_critic, adv, critic_info = None, {}, {}
-            c_t = hs[-1][0, turn["state"]].detach().float()
-            c_n = hs_n[-1][0, turn_n["state"]].detach().float()
+            c_t = hs_a[-1][0, turn_a["state"]].float()
+            c_n = hs_b[-1][0, turn_b["state"]].float()
             if critic is not None and rewards:
                 heads_r = {"energy": rewards[0]}
                 if a.critic_pred and tres is not None:
@@ -884,8 +914,8 @@ def main() -> None:
             grad_norm, grad_norm_t = apply_update(loss, loss_t)
             shares = energy.setpoint_shares() if energy_aux is not None else {}
             dzs = meter.after_update()
-            del hs, hs_n, logits, loss, loss_t
-            held, nf = nf, None  # one reference: a jump or merge then frees it before the turn is re-forwarded
+            del hs, hs_n, hs_a, hs_b, logits, loss, loss_t
+            held_q, nf, fut = fut, None, None  # one reference: a jump or merge then frees them before re-forwarding
             step += 1
             trained += 1
             dual.update(float(pr))
@@ -895,7 +925,8 @@ def main() -> None:
             synced, ret, _ = finish_step()
             snap = nxt
             row = {"t": round(time.time(), 3), "step": step, "per_turn": True, "turn": row_t["n"],
-                   "newest_decision": rows[-1]["n"], "behind": rows[-1]["n"] - row_n["n"], "jumps": jumps,
+                   "newest_decision": rows[-1]["n"], "behind": rows[-1]["n"] - want[-1]["n"], "jumps": jumps,
+                   "credit_lag": K, "reward_turns": [n_a, n_b],
                    "reforwarded": refwd,
                    "reward_mean": round(rewards[0], 4) if rewards else None,
                    **({f"reward_{k}": round(v[0], 4) for k, v in per_drive.items() if v}),
