@@ -482,6 +482,25 @@ after a 15 min smoke) -> FX4_twitch (b4d17f9, `--twitch-rate 10 --twitch-hold-s 
 (e1817b6). Then the combination round again on FX4's settings (e1817b6, L_CMB2_*: noAQ, noDeb, noOn,
 ctx, two seeds each; FX4 is CMB2's first seed). The old L_CMB_* jobs stay held as the record.
 
+### Fix chain results and the forward ablation (2026-12-12)
+
+One change per row (menu share, longest menu stretch, game stats per hour in the world):
+L_CMB in menus 0.98-1.00 from minute 50; FX1 (input energy) and FX2 (calibration) still locked in (watchdog
+at 72 and 118 min); **FX3 (credit lag) 0.00 after minute 10, longest 1.1 min**: the credit fix is what broke
+the menu dark room. From FX3 on no run stays in a menu long (L_CMB2_noAQ: longest 28.8 min against
+L_CMB_noAQ's 91.3), and no run's observing view reaches (0, 0). FX4 (twitch) cut mining 36 -> 10 per hour
+against FX3, but every twitch run with a learning signal recovered above FX3 (FX5 59, PG1 42, PG2 45); the
+model has no sleep mode, so waking twitches are its only forced exploration (user). FX5 kept the screen
+interesting longest (Q2-Q3), PG1 dipped and recovered in its last quarter. PG1's measured learning time is
+short (median 1 step), so PG2's derived gamma equals the base critic's (0.9): PG2 only tests a separate head.
+
+Forward ablation (user: combine what is not contradictory, keep what stays interesting over time): the
+pieces act on different parts of the loop (energy dose, credit, actor outputs, arousal from the input
+prediction error now, learning progress of the self-predictor over windows), so none excludes another.
+C1_combo = FX4 + arousal + progress (vs FX5 and PG1), a second seed, C1_notwitch (the twitch question), and
+second seeds of FX5 and PG1. The rest of the L_CMB2 ablations waits behind them and should be rebased on the
+winning combination.
+
 ## Plausible (still to test), roughly by how directly each addresses a known failure
 
 | piece | addresses | status |
