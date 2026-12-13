@@ -85,3 +85,27 @@ def test_no_charge_while_gated_off_but_held_keys_still_tire():
     assert tired == [1] and t <= 6.0  # held without a break: released within the hold limit
     fire, _ = tw.end_decision({}, 0.5, charge=True)
     assert fire == [0]  # charging again: the column that was nearly full fires
+
+
+def test_frustration_bursts_decay_repeat_smaller_and_reset():
+    from sili_quartz.rl.twitch import FrustrationBursts
+
+    fb = FrustrationBursts(tau_s=60.0, decay_per_burst=0.6, reset_s=180.0)
+    lvl, b0 = fb.update(True, 0.0, trigger=-1.0)
+    assert b0["index"] == 0 and b0["amp"] == 1.0 and abs(lvl - 1.0) < 1e-12
+    lvl, none_ = fb.update(True, 60.0)  # still frustrated: no new burst, the level decays
+    assert none_ is None and abs(lvl - math.exp(-1.0)) < 1e-9
+    fb.update(False, 70.0)
+    lvl, b1 = fb.update(True, 100.0)  # a new onset in the same episode: smaller
+    assert b1["index"] == 1 and abs(b1["amp"] - 0.6) < 1e-12
+    fb.update(False, 110.0)
+    _, b2 = fb.update(True, 110.0 + 181.0)  # after more than reset_s without frustration: full size again
+    assert b2["index"] == 0 and b2["amp"] == 1.0
+    assert fb.active_id(110.0 + 181.0) == b2["id"]
+
+
+def test_twitch_drive_scale():
+    tw = Twitch([[1]], rate_per_min=6.0, hold_s=6.0)
+    tw.e = [0.0]
+    tw.end_decision({}, 10.0, scale=0.5)
+    assert abs(tw.e[0] - tw.drive * 0.5 * 10.0) < 1e-12

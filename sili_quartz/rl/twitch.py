@@ -75,13 +75,15 @@ class Twitch:
             self.pending.discard(k)
             self.forced.append(k)
 
-    def end_decision(self, used: dict[int, float], dt: float, charge: bool = True) -> tuple[list[int], list[int]]:
+    def end_decision(self, used: dict[int, float], dt: float, charge: bool = True,
+                     scale: float = 1.0) -> tuple[list[int], list[int]]:
         """used: column -> share of the decision's key slots holding it. Steps every column by dt seconds;
         returns (columns that fire next decision, columns exhausted for it). charge False: no drive this
-        decision (twitching gated off, e.g. while the agent is not trapped); use still tires held keys."""
+        decision (twitching gated off, e.g. while the agent is not trapped); scale: the drive's multiplier
+        (a frustration burst's level, or the LC tonic scale). Use still tires held keys either way."""
         self.pending, self.blocked, self.forced = set(), set(), []
         fire, tired = [], []
-        drive = self.drive if charge else 0.0
+        drive = self.drive * max(0.0, scale) if charge else 0.0
         for k in range(len(self.cols)):
             e = self.e[k] + (drive - self.cost * used.get(k, 0.0)) * dt
             if e >= 2.0:
@@ -93,3 +95,47 @@ class Twitch:
             self.e[k] = e
         self.pending, self.blocked = set(fire), set(tired)
         return fire, tired
+
+
+class FrustrationBursts:
+    """Twitch drive from frustration, as extinction bursts (bend_proofs-free; numbers from the literature,
+    docs/results/2026-12-13-frustration-twitch.md):
+
+    - a burst starts when frustration starts (bursts sit in the first minute of extinction: Katz & Lattal
+      2020, 21 of 106 in the first minute, 0 of 106 over a whole session) and its level decays with
+      tau_s = 60 s;
+    - each further burst in the same frustration episode is decay_per_burst = 0.6 x the previous one
+      (session-level extinction responding 120 -> 51 -> 33 -> 20, ratios ~0.4-0.65: Fisher et al. 2022);
+    - the episode, and the amplitude, resets after reset_s = 3 tau of no frustration (the level is then
+      e^-3 of a burst's start: spontaneous recovery).
+
+    `update(frustrated, now)` -> (level, new burst record or None). Levels of overlapping bursts add."""
+
+    def __init__(self, tau_s: float = 60.0, decay_per_burst: float = 0.6, reset_s: float = 180.0):
+        self.tau_s, self.decay, self.reset_s = tau_s, decay_per_burst, reset_s
+        self.bursts: list[dict] = []
+        self.next_id, self.episode_index, self.was, self.last_frustrated = 0, 0, False, None
+
+    def update(self, frustrated: bool, now: float, trigger: float | None = None) -> tuple[float, dict | None]:
+        new = None
+        if frustrated:
+            if self.last_frustrated is not None and now - self.last_frustrated > self.reset_s:
+                self.episode_index = 0  # a stretch without frustration: amplitude resets
+            if not self.was:  # onset: a burst
+                new = {"id": self.next_id, "start": round(now, 2), "index": self.episode_index,
+                       "amp": round(self.decay ** self.episode_index, 4), "trigger": trigger}
+                self.bursts.append(new)
+                self.next_id += 1
+                self.episode_index += 1
+            self.last_frustrated = now
+        self.was = frustrated
+        self.bursts = [b for b in self.bursts if now - b["start"] < 10 * self.tau_s]
+        level = sum(b["amp"] * math.exp(-(now - b["start"]) / self.tau_s) for b in self.bursts)
+        return level, new
+
+    def active_id(self, now: float) -> int | None:
+        """The burst contributing most now (for attributing twitches to it), or None."""
+        if not self.bursts:
+            return None
+        b = max(self.bursts, key=lambda b: b["amp"] * math.exp(-(now - b["start"]) / self.tau_s))
+        return b["id"]

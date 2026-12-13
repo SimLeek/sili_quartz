@@ -182,6 +182,14 @@ def main() -> None:
                          "has played out, so the first frame action t can change is t+2 (K = 1; a frame "
                          "change correlates with the previous decision's action, 2026-12-11). Holds K more "
                          "turns' graphs between steps")
+    ap.add_argument("--drive-signal", choices=("none", "frustration", "lc"), default="none",
+                    help="--per-turn: write RUN/drive.json for the actor's --twitch-gate frustration|lc. frustration "
+                         "(extinction bursts): the critic predicts (explained variance > 0.5: frustration needs a "
+                         "learned expectation, Amsel & Ward 1965) and a 10-step average of its advantage is below "
+                         "-0.69, 3 noise standard deviations of that average on unit-variance advantages "
+                         "(sqrt(0.1 / 1.9) = 0.23). lc (Aston-Jones & Cohen 2005 tonic mode): scale = "
+                         "(E0 - engagement) / E0 clipped to [0, 1], engagement from learning progress of the "
+                         "self-predictor over 10 and 100 steps (needs --reward ...,progress)")
     ap.add_argument("--trap-signal", action="store_true",
                     help="--per-turn with a tether: write RUN/trap.json for the actor's --twitch-gate model. surprised: "
                          "the mean tether error over the last 13 steps is above 3.5 x its median over the run so far "
@@ -531,6 +539,9 @@ def main() -> None:
                          n_choice=len(cols), col=a.energy_col)
     assert not a.energy_io or len(energy.sites) >= 2 * len(mlp_means) + 2, \
         "--energy-io but no input-site energy was built (no input means)"
+    assert a.drive_signal != "lc" or "progress" in drives_set, "--drive-signal lc needs --reward ...,progress"
+    assert a.drive_signal != "frustration" or (a.critic and a.critic_kind == "scalar"), \
+        "--drive-signal frustration needs the scalar --critic"
     assert a.progress_gamma is None or ("progress" in drives_set and a.critic and a.critic_kind == "scalar"), \
         "--progress-gamma needs --reward ...,progress and the scalar --critic"
     assert not a.wake_from_prediction or (a.per_turn and a.tether != "none"), \
@@ -792,6 +803,11 @@ def main() -> None:
             return f
 
         K = a.credit_lag
+        drive_st = {"ema": None}  # --drive-signal frustration: the advantage's 10-step average
+        lc_meter = None
+        if a.drive_signal == "lc":
+            from sili_quartz.energy.controllers import ENGAGEMENT_NEUTRAL, ProgressMeter as _PM, engagement as _eng
+            lc_meter = _PM(windows=(10, 100))
         trap_hist: list[float] = []  # --trap-signal: every tether error so far (the run median), the last 13 (window)
         wake = {"ema": None, "w": 1.0}  # --wake-from-prediction: the tether error's running mean, the factor
         n_core = 2 * len(mlp_means)  # MLP and attention sites; the input sites come after them
@@ -962,6 +978,25 @@ def main() -> None:
             shares = energy.setpoint_shares() if energy_aux is not None else {}
             dzs = meter.after_update()
             wake_used = wake["w"]
+            drive_out = None
+            if a.drive_signal == "frustration" and 0 in adv:
+                x_ = float(adv[0])
+                drive_st["ema"] = x_ if drive_st["ema"] is None else 0.9 * drive_st["ema"] + 0.1 * x_
+                beta_ = float(critic_info.get("energy", {}).get("beta", 0.0))
+                drive_out = {"frustrated": bool(beta_ > 0.5 and drive_st["ema"] < -0.69),
+                             "ema": round(drive_st["ema"], 4), "beta": round(beta_, 4)}
+            if lc_meter is not None and sp_err is not None:
+                lc_meter.update(sp_err)
+                if lc_meter.ready(100):
+                    u_long = lc_meter.utility(100)
+                    eng_ = _eng(lc_meter.utility(10) - u_long * (10 / 100) ** 1.5, u_long)
+                    drive_out = {"lc_scale": round(min(1.0, max(0.0, (ENGAGEMENT_NEUTRAL - eng_) / ENGAGEMENT_NEUTRAL)), 4),
+                                 "engagement": round(eng_, 4)}
+            if drive_out is not None:
+                drive_out["t"] = round(time.time(), 2)
+                tmp_d = run / "drive.json.tmp"
+                tmp_d.write_text(json.dumps(drive_out))
+                os.replace(tmp_d, run / "drive.json")
             if a.trap_signal and tres is not None and tres.get("tether_mse") is not None:
                 trap_hist.append(float(tres["tether_mse"]))
                 if len(trap_hist) >= 13:
@@ -992,6 +1027,7 @@ def main() -> None:
                    "credit_lag": K, "reward_turns": [n_a, n_b],
                    **({"wake": round(wake_used, 3)} if a.wake_from_prediction else {}),
                    **({"selfpred_err": round(sp_err, 5)} if sp_err is not None else {}),
+                   **({"drive_signal": drive_out} if drive_out is not None else {}),
                    "reforwarded": refwd,
                    "reward_mean": round(rewards[0], 4) if rewards else None,
                    **({f"reward_{k}": round(v[0], 4) for k, v in per_drive.items() if v}),

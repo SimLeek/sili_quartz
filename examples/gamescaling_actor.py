@@ -234,12 +234,16 @@ def main():
     ap.add_argument("--twitch-rate", type=float, default=0.0,
                     help="output energy as twitches (sili_quartz/rl/twitch.py): key and button columns together "
                          "fire this many times a minute (0 = off; infants in active sleep: ~10)")
-    ap.add_argument("--twitch-gate", choices=("always", "model"), default="always",
+    ap.add_argument("--twitch-gate", choices=("always", "model", "frustration", "lc"), default="always",
                     help="model: twitch only while the model itself reads as trapped (pixels are for our probes, not "
                          "the model): its actions are sure (mean surprisal of its sampled tokens over the last 13 "
                          "decisions below 0.20, the 5th percentile in play) or its input is surprising (the "
                          "learner's trap.json, from the tether error: --trap-file). Ground truth on 10 runs: sureness "
-                         "flags 5%% of play windows and 21%% of menu traps, input surprise 5%% and 33%%")
+                         "flags 5%% of play windows and 21%% of menu traps, input surprise 5%% and 33%%. "
+                         "frustration: extinction bursts (sili_quartz/rl/twitch.FrustrationBursts) from the "
+                         "learner's RUN/drive.json (--drive-signal frustration); lc: drive scaled by its lc_scale "
+                         "(--drive-signal lc). Each burst is logged (burst_start) and each twitch attributed to the "
+                         "burst that drove it (twitch_burst)")
     ap.add_argument("--twitch-hold-s", type=float, default=6.0,
                     help="a key held without a break releases first after this many seconds (2 x breaking a log "
                          "by hand, 3 s: Minecraft resets mining progress on release)")
@@ -351,7 +355,11 @@ def main():
     client.set_want_control("ai")
     t_start, n, parsed = time.time(), 0, 0
     last_decision = time.perf_counter()
-    recent_surprisal: list[float] = []  # --twitch-gate model: per decision, -mean log p of the sampled tokens
+    recent_surprisal: list[float] = []
+    bursts = None
+    if a.twitch_gate == "frustration":
+        from sili_quartz.rl.twitch import FrustrationBursts
+        bursts = FrustrationBursts()  # --twitch-gate model: per decision, -mean log p of the sampled tokens
     compute_est = 0.3  # running estimate of seconds per decision
     try:
         while (not a.decisions or n < a.decisions) and (not a.seconds or time.time() - t_start < a.seconds):
@@ -410,7 +418,19 @@ def main():
                         except (OSError, ValueError, KeyError):
                             surprised = False
                     trapped = sure or surprised
-                _fire, tired_ = twitch.end_decision(used, now_ - last_decision, charge=trapped)
+                scale, new_burst, drive_sig = 1.0, None, None
+                if a.twitch_gate in ("frustration", "lc") and a.dose_file is not None:
+                    try:
+                        drive_sig = json.loads((a.dose_file.parent / "drive.json").read_text())
+                    except (OSError, ValueError):
+                        drive_sig = None
+                    if a.twitch_gate == "frustration":
+                        fr_ = bool(drive_sig and drive_sig.get("frustrated"))
+                        scale, new_burst = bursts.update(fr_, time.time(),
+                                                         trigger=drive_sig.get("ema") if drive_sig else None)
+                    else:
+                        scale = float(drive_sig.get("lc_scale", 0.0)) if drive_sig else 0.0
+                _fire, tired_ = twitch.end_decision(used, now_ - last_decision, charge=trapped, scale=scale)
                 tired = [col_name[c] for c in tired_]
                 last_decision = now_
             if pipelined:
@@ -442,6 +462,12 @@ def main():
                 row["tired"] = tired  # keys the next decision cannot press (held past --twitch-hold-s)
                 if a.twitch_gate == "model":
                     row["trapped"] = trapped
+                if a.twitch_gate in ("frustration", "lc"):
+                    row["twitch_scale"] = round(scale, 4)
+                    if new_burst is not None:
+                        row["burst_start"] = new_burst  # one record per burst: id, start, index, amp, trigger
+                    if twitched and bursts is not None:
+                        row["twitch_burst"] = bursts.active_id(time.time())  # which burst drove this twitch
             if torch.cuda.is_available():  # the actor shares a 6 GB card with the game: watch its headroom
                 row["gpu_mib"] = round(torch.cuda.memory_allocated() / 2**20)
                 row["gpu_mib_reserved"] = round(torch.cuda.memory_reserved() / 2**20)
