@@ -32,8 +32,10 @@ HEARTS = (slice(300, 322), slice(195, 310))   # health row, 640x360 replay
 HOTBAR = (slice(330, 358), slice(195, 445))
 
 
-def in_world(path: Path) -> bool:
-    a = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32)
+def in_world(path: Path | Image.Image) -> bool:
+    """The HUD is drawn (hearts and hotbar), on a 640x360 frame: a replay path or an image in memory."""
+    im = path if isinstance(path, Image.Image) else Image.open(path)
+    a = np.asarray(im.convert("RGB"), dtype=np.float32)
     h = a[HEARTS]
     r, g, b = h[..., 0], h[..., 1], h[..., 2]
     hearts = int(((r > 150) & (r > 2.5 * g) & (r > 2.5 * b)).sum())

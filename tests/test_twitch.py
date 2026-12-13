@@ -1,10 +1,26 @@
-"""Output energy as twitches (sili_quartz/rl/twitch.py): the rates, firing, exhaustion and the sampler hooks."""
+"""Output energy as twitches (sili_quartz/rl/twitch.py): an energy_scan site on the key columns; the rates,
+firing, shut-off, gating and the sampler hooks."""
 
 import math
 
 import torch
 
+from sili_quartz.energy.energy_scan import ScanEnergy
 from sili_quartz.rl.twitch import Twitch, twitch_rates
+
+
+def _set(tw, levels):
+    tw.energy.states[0] = torch.tensor(levels, dtype=torch.float32)
+
+
+def test_the_twitch_is_a_scan_energy_site():
+    tw = Twitch([[1], [2]], rate_per_min=10.0, hold_s=6.0)
+    assert isinstance(tw.energy, ScanEnergy) and tw.energy.sites == [tw.site]
+    drive, cost, decay, _ = tw.energy._dose_values(tw.site)  # per second, from the site like any other
+    assert math.isclose(drive, tw.drive, rel_tol=1e-9) and math.isclose(cost, tw.cost, rel_tol=1e-9)
+    assert math.isclose(decay, drive / 40.0, rel_tol=1e-9)
+    tw.end_decision({0: 1.0}, 0.5)
+    assert tw.levels() == tw.energy.states[0].tolist()  # the state lives in the energy, nowhere else
 
 
 def test_rates_hit_the_targets():
@@ -16,27 +32,29 @@ def test_rates_hit_the_targets():
 
 def test_an_unused_column_fires_after_two_over_drive_seconds_and_resets():
     tw = Twitch([[5]], rate_per_min=1.0, hold_s=6.0)
-    tw.e = [0.0]
-    t_fire = 2.0 / tw.drive
+    _set(tw, [0.0])
+    t_fire = 2.0 / tw.drive  # energy's decay leak (drive / 40 per second) makes it -40 ln(0.95) / 2 = 2.6% later
     fire, tired = tw.end_decision({}, t_fire * 0.99)
     assert fire == [] and tired == []
-    fire, tired = tw.end_decision({}, t_fire * 0.02)
-    assert fire == [0] and tw.e == [0.0] and tw.pending == {0}
+    fire, tired = tw.end_decision({}, t_fire * 0.045)
+    assert fire == [0] and tw.levels() == [0.0] and tw.pending == {0}
 
 
 def test_a_held_column_tires_after_hold_s_and_is_blocked_once():
     tw = Twitch([[3]], rate_per_min=10.0, hold_s=6.0)
-    tw.e = [0.0]
+    _set(tw, [0.0])
     t = 0.0
     while True:
         _, tired = tw.end_decision({0: 1.0}, 0.5)
         t += 0.5
         if tired:
             break
-    assert 5.5 <= t <= 6.0 + 1e-9  # first release at the hold limit (in 0.5 s decisions)
+    assert 5.5 <= t <= 6.5 + 1e-9  # first release at the hold limit (0.5 s decisions; the decay leak, large
+    # with one column, can add one decision)
     assert tw.blocked == {0}
-    _, tired = tw.end_decision({}, 0.5)  # the next decision: released, recovering from 0
-    assert tired == [] and tw.blocked == set()
+    assert tw.levels() == [-2.0]  # energy holds a shut-off neuron at -2
+    _, tired = tw.end_decision({}, 0.5)  # the next decision: released, recharging from -2
+    assert tired == [] and tw.blocked == set() and -2.0 < tw.levels()[0] < -1.5  # one column: drive 1/3 per s
 
 
 def test_adjust_masks_tired_columns_and_forces_a_fired_one_where_allowed():
@@ -75,9 +93,9 @@ def test_a_column_with_two_token_forms_is_one_key():
 
 def test_no_charge_while_gated_off_but_held_keys_still_tire():
     tw = Twitch([[5], [6]], rate_per_min=60.0, hold_s=6.0)
-    tw.e = [1.9, 0.0]
+    _set(tw, [1.9, 0.0])
     fire, _ = tw.end_decision({}, 100.0, charge=False)  # long gated-off stretch: column 0 never reaches 2
-    assert fire == [] and abs(tw.e[0] - 1.9) < 1e-12
+    assert fire == [] and abs(tw.levels()[0] - 1.9) < 0.05  # drive_mult 0 also stops the decay (decay = drive/div); noise 0.001 sqrt(100 s)
     t, tired = 0.0, []
     while not tired:
         _, tired = tw.end_decision({1: 1.0}, 0.5, charge=False)
@@ -106,6 +124,13 @@ def test_frustration_bursts_decay_repeat_smaller_and_reset():
 
 def test_twitch_drive_scale():
     tw = Twitch([[1]], rate_per_min=6.0, hold_s=6.0)
-    tw.e = [0.0]
+    _set(tw, [0.0])
     tw.end_decision({}, 10.0, scale=0.5)
-    assert abs(tw.e[0] - tw.drive * 0.5 * 10.0) < 1e-12
+    assert tw.site.drive_mult == 0.5  # gating is energy's drive knob
+    assert abs(tw.levels()[0] - tw.drive * 0.5 * 10.0) < 0.01
+
+
+def test_unused_columns_twitch_at_the_target_rate():
+    tw = Twitch([[i] for i in range(70)], rate_per_min=10.0, hold_s=6.0, seed=3)
+    fires = sum(len(tw.end_decision({}, 0.7)[0]) for _ in range(int(30 * 60 / 0.7)))  # 30 minutes
+    assert 10.0 * 30 * 0.85 <= fires <= 10.0 * 30 * 1.05  # ~10 a minute; the decay leak lowers it a few %

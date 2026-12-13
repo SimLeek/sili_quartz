@@ -1,21 +1,33 @@
-"""Output energy as twitches: integrate-and-fire on the actor's key and button columns, in seconds.
+"""Output energy as twitches: the energy of sili_quartz.energy.energy_scan on the actor's key and button
+columns, stepped once per decision, in seconds.
 
 Why (user, 2026-12-11): the combination round sat in a menu for 91 minutes with a near-deterministic
 policy; nothing on the output side ever acted without being chosen. Infants in active sleep twitch, and
-the feedback from those twitches trains the body map. Per key column c, every decision, over its dt:
+the feedback from those twitches trains the body map.
 
-    e_c <- e_c + (drive - cost * use_c) * dt        use_c: share of the decision's key slots holding c
+The key columns are one energy site (a `ScanSite` over `nn.Identity`, as `make_energy`'s output site), one
+neuron per key, its activity the share of the decision's key slots holding that key. Each decision steps it
+once through `ScanEnergy.apply`, so `energy_scan`'s dynamics, thresholds and dose apply unchanged:
 
-- e_c >= 2: **fire**, the next decision presses c once (one sub-step, about one 0.5 s twitch), e_c = 0;
-- e_c <= -2: **exhausted**, the next decision cannot press c (a brief release), e_c = 0.
+    c = e (1 - decay) + drive + noise,   e <- c - cost * use
 
-The two rates come from targets, not tuning:
+- e >= 2: **fire**, the next decision presses the key once (one sub-step, about a 0.5 s twitch), e = 0;
+- e <= -2: **shut off**, the next decision cannot press it (a brief release); e is held at -2 and recharges.
 
-- drive = 2 R / (60 n): the n columns together twitch R times a minute (human infants in active sleep,
-  about 5-25 per minute over the whole body, mostly 7-15: Sokoloff et al. 2020, Dev. Psychobiol. 62:697);
-- cost = drive + 2 / H: a column held without a break lasts H seconds before its first release. Minecraft
-  resets a block's mining progress on release, so H must exceed the time to break what the agent mines
-  first: a log by hand, 3 s; H = 6 s.
+The site's dose (`ScanEnergy._dose_values`: cost = site cost, drive = cost * mean * drive_mult, decay =
+drive / decay_div, noise) is per second here and multiplied by each decision's dt (noise by sqrt(dt)). The
+rates come from targets, not tuning:
+
+- drive = 2 R / (60 n): the n keys together twitch R times a minute (human infants in active sleep, about
+  5-25 per minute over the whole body, mostly 7-15: Sokoloff et al. 2020, Dev. Psychobiol. 62:697);
+- cost = drive + 2 / H: a key held without a break lasts about H seconds before its first release.
+  Minecraft resets a block's mining progress on release, so H must exceed the time to break what the
+  agent mines first: a log by hand, 3 s; H = 6 s. The site's mean is drive / cost, the share of time a key
+  can be held indefinitely.
+
+The site has its own ScanEnergy at dose 1: the actor runs the model's energy at dose 0 (the learner trains
+with it), and twitching needs a nonzero dose on the output side. Gating (trapped, frustration bursts, LC)
+sets the site's drive_mult, energy's own drive knob; held keys tire whatever the gate.
 
 A twitched token is logged with the model's own log-probability (not the forced 1), so the learner credits
 it as the agent's own action, as reafference would. About R tokens a minute; a small, stated bias.
@@ -26,6 +38,9 @@ from __future__ import annotations
 import math
 
 import torch
+from torch import nn
+
+from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
 
 def twitch_rates(rate_per_min: float, n_cols: int, hold_s: float) -> tuple[float, float]:
@@ -36,25 +51,40 @@ def twitch_rates(rate_per_min: float, n_cols: int, hold_s: float) -> tuple[float
     return drive, drive + 2.0 / hold_s
 
 
+def twitch_site(rate_per_min: float, n_cols: int, hold_s: float) -> ScanSite:
+    """The key columns' energy site, its dose per second: _dose_values gives cost = cost/s and
+    drive = cost * mean = drive/s."""
+    drive, cost = twitch_rates(rate_per_min, n_cols, hold_s)
+    return ScanSite(nn.Identity(), mean=drive / cost, scale=1.0, cost=cost)
+
+
 class Twitch:
     """cols: one entry per key column, the indices (into the sampler's logits) of that key's single-token
     forms (a key name can be several vocabulary tokens, e.g. with and without a leading space). The
     sampler calls `adjust(logits)` at every position (after the grammar mask) and `took(idx)` with what it
-    sampled; the actor calls `end_decision(used, dt)` after each decision, used keyed by column number."""
+    sampled; the actor calls `end_decision(used, dt)` after each decision, used keyed by column number.
+    The energy is `self.energy` (a ScanEnergy, site 0); `levels()` reads it."""
 
-    def __init__(self, cols: list[list[int]], rate_per_min: float, hold_s: float, seed: int = 0):
+    def __init__(self, cols: list[list[int]], rate_per_min: float, hold_s: float, seed: int = 0,
+                 decay_div: float = 40.0):
         self.cols = [list(c) for c in cols]
         self.col_of = {i: k for k, c in enumerate(self.cols) for i in c}
-        self.drive, self.cost = twitch_rates(rate_per_min, len(self.cols), hold_s)
+        self.site = twitch_site(rate_per_min, len(self.cols), hold_s)
+        self.energy = ScanEnergy([self.site], decay_div=decay_div)
+        self.drive, self.cost = twitch_rates(rate_per_min, len(self.cols), hold_s)  # per second, for the log
         # start spread over [0, 2): columns fire at staggered times, not all at once after the first interval
         g = torch.Generator().manual_seed(seed)
-        self.e = (torch.rand(len(self.cols), generator=g) * 2.0).tolist()
+        self.energy.load_states([torch.rand(len(self.cols), generator=g) * 2.0], "cpu")
+        self.gen = torch.Generator().manual_seed(seed + 1)
         self.pending: set[int] = set()   # fired columns: press once in this decision
-        self.blocked: set[int] = set()   # exhausted columns: not pressed in this decision
+        self.blocked: set[int] = set()   # shut-off columns: not pressed in this decision
         self.forced: list[int] = []      # columns this decision's twitches pressed (for the log)
 
+    def levels(self) -> list[float]:
+        return self.energy.states[0].tolist()
+
     def adjust(self, logits: torch.Tensor) -> tuple[torch.Tensor, int | None]:
-        """(logits with exhausted columns' tokens masked, a fired column's token to take here or None). A
+        """(logits with shut-off columns' tokens masked, a fired column's token to take here or None). A
         fired column is taken at the first position where the grammar allows one of its tokens; masking
         never removes every option."""
         if self.blocked:
@@ -77,29 +107,32 @@ class Twitch:
 
     def end_decision(self, used: dict[int, float], dt: float, charge: bool = True,
                      scale: float = 1.0) -> tuple[list[int], list[int]]:
-        """used: column -> share of the decision's key slots holding it. Steps every column by dt seconds;
-        returns (columns that fire next decision, columns exhausted for it). charge False: no drive this
-        decision (twitching gated off, e.g. while the agent is not trapped); scale: the drive's multiplier
-        (a frustration burst's level, or the LC tonic scale). Use still tires held keys either way."""
-        self.pending, self.blocked, self.forced = set(), set(), []
-        fire, tired = [], []
-        drive = self.drive * max(0.0, scale) if charge else 0.0
-        for k in range(len(self.cols)):
-            e = self.e[k] + (drive - self.cost * used.get(k, 0.0)) * dt
-            if e >= 2.0:
-                fire.append(k)
-                e = 0.0
-            elif e <= -2.0:
-                tired.append(k)
-                e = 0.0
-            self.e[k] = e
-        self.pending, self.blocked = set(fire), set(tired)
+        """used: column -> share of the decision's key slots holding it. Steps the site once over dt seconds;
+        returns (columns that fire next decision, columns shut off for it). charge False: drive_mult 0 this
+        decision (twitching gated off); scale: drive_mult otherwise (a frustration burst's level, the LC
+        tonic scale). Use still tires held keys either way."""
+        self.site.drive_mult = max(0.0, scale) if charge else 0.0
+        drive, cost, decay, expl = self.energy._dose_values(self.site)
+        self.energy.doses[0] = torch.tensor([drive * dt, cost * dt, decay * dt, expl * math.sqrt(max(dt, 0.0))])
+        x = torch.zeros(1, 1, len(self.cols))
+        for k, u in used.items():
+            x[0, 0, k] = float(u)
+        state = torch.get_rng_state()
+        torch.manual_seed(int(torch.randint(0, 2**31 - 1, (1,), generator=self.gen)))  # apply's noise
+        try:
+            out = self.energy.apply(0, x)[0, 0]
+        finally:
+            torch.set_rng_state(state)
+        e = self.energy.states[0]
+        fire = [k for k in range(len(self.cols)) if float(out[k]) == 2.0 and float(e[k]) == 0.0]
+        tired = [k for k in range(len(self.cols)) if float(e[k]) <= -2.0]
+        self.pending, self.blocked, self.forced = set(fire), set(tired), []
         return fire, tired
 
 
 class FrustrationBursts:
-    """Twitch drive from frustration, as extinction bursts (bend_proofs-free; numbers from the literature,
-    docs/results/2026-12-13-frustration-twitch.md):
+    """Twitch drive from frustration, as extinction bursts (numbers from the literature,
+    docs/results/2026-12-13-frustration-twitch.md); the level is the twitch site's drive_mult:
 
     - a burst starts when frustration starts (bursts sit in the first minute of extinction: Katz & Lattal
       2020, 21 of 106 in the first minute, 0 of 106 over a whole session) and its level decays with

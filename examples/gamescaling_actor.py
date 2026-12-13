@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -44,8 +45,8 @@ from PIL import Image
 from sili_quartz.streaming.query_slots import QUERY_POOL
 from sili_quartz.streaming.stream_state import snapshot as stream_snapshot
 from sili_quartz.streaming.gamescaling import (
-    MINECRAFT_KEYS, MINECRAFT_RULES, GameScalingPolicy, PipelinedExecutor, RobonetExecutor, StreamingPolicy,
-    build_system_prompt, intero_text, parse_action,
+    MINECRAFT_KEYS, MINECRAFT_RULES, STEPS, Action, GameScalingPolicy, PipelinedExecutor, RobonetExecutor,
+    StreamingPolicy, build_system_prompt, intero_text, parse_action,
 )
 
 
@@ -244,6 +245,22 @@ def main():
                          "learner's RUN/drive.json (--drive-signal frustration); lc: drive scaled by its lc_scale "
                          "(--drive-signal lc). Each burst is logged (burst_start) and each twitch attributed to the "
                          "burst that drove it (twitch_burst)")
+    ap.add_argument("--energy-calibration", type=Path, default=None,
+                    help="with --energy --energy-io: the learner's per-site calibration (tools/energy_calibrate.py), "
+                         "so an actor playing at a nonzero dose runs the same energy the learner trains with")
+    ap.add_argument("--frustration-wake", action="store_true",
+                    help="with --twitch-gate frustration and --energy: the frustration level also raises every "
+                         "model site's dose (ScanSite.wake = 1 + level: LC arousal is a gain over the whole "
+                         "network, Aston-Jones & Cohen 2005), not only the twitch site's drive")
+    ap.add_argument("--inject-key", default=None,
+                    help="trap test (docs/results/2026-12-13-frustration-twitch.md): after --inject-every seconds of "
+                         "play (HUD drawn) in which the agent did not press this key itself, send it through the "
+                         "executor as an environment event (never one of the model's tokens), e.g. T opens chat; "
+                         "the trap ends at the agent's own Esc or Enter (logged: trap_end)")
+    ap.add_argument("--inject-every", type=float, default=180.0)
+    ap.add_argument("--trap-timeout", type=float, default=120.0,
+                    help="an unescaped trap is closed with an injected Esc after this many seconds (logged as a "
+                         "timeout): below the session's 180 s still-screen watchdog, so a trap cannot end the run")
     ap.add_argument("--twitch-hold-s", type=float, default=6.0,
                     help="a key held without a break releases first after this many seconds (2 x breaking a log "
                          "by hand, 3 s: Minecraft resets mining progress on release)")
@@ -256,6 +273,10 @@ def main():
                          "run with --grammar too)")
     a = ap.parse_args()
     assert not a.intero or a.energy, "--intero reads the energy: run with --energy"
+    assert a.energy_calibration is None or (a.energy and a.energy_io), "--energy-calibration: with --energy --energy-io"
+    assert not a.frustration_wake or (a.energy and a.twitch_gate == "frustration"), \
+        "--frustration-wake: with --energy and --twitch-gate frustration"
+    assert a.inject_key is None or a.inject_key in ("T",), "--inject-key: T only (a command key could run commands)"
 
     if a.random_from:
         policy = ReplayRandomPolicy(a.random_from, a.seed)
@@ -308,8 +329,14 @@ def main():
         # --energy-io silently ran with no input-site energy (2026-12-11)
         io_means = measure_io_means(policy.model, lambda: policy.model(**inputs))
         cols = choice_columns(policy.tok, policy.vocab) if a.energy_io and a.energy_io_side == "both" else []
-        energy = make_energy(policy.model, mlp_means, attn_means, io_means=io_means if a.energy_io else None,
+        cal = json.loads(a.energy_calibration.read_text()) if a.energy_calibration is not None else None
+        e_means = (cal["means"]["mlp"], cal["means"]["attn"], cal["means"]["io"]) if cal else (mlp_means, attn_means, io_means)
+        energy = make_energy(policy.model, e_means[0], e_means[1], io_means=e_means[2] if a.energy_io else None,
                              n_choice=len(cols), col=a.energy_col)
+        if cal is not None:
+            from sili_quartz.rl.actor_objective import apply_calibration
+
+            apply_calibration(energy, cal)
         energy.set_dose(cost_scale=0.0, noise_scale=0.0)
         if a.intero_dose is not None:
             energy.effects = False  # read the energy, do not apply it
@@ -359,7 +386,19 @@ def main():
     bursts = None
     if a.twitch_gate == "frustration":
         from sili_quartz.rl.twitch import FrustrationBursts
-        bursts = FrustrationBursts()  # --twitch-gate model: per decision, -mean log p of the sampled tokens
+        bursts = FrustrationBursts()  # also without twitching: the level and bursts are logged
+    frust_level, new_burst = 0.0, None
+    in_world = None
+    if a.inject_key:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "probes"))
+        from menu_share import in_world
+    play_s, trap, n_traps, inj_clock = 0.0, None, 0, time.perf_counter()
+
+    def play(act: Action, ftime: float) -> None:
+        if pipelined:
+            executor.submit(act, ftime)
+        else:
+            executor.execute(act)  # --twitch-gate model: per decision, -mean log p of the sampled tokens
     compute_est = 0.3  # running estimate of seconds per decision
     try:
         while (not a.decisions or n < a.decisions) and (not a.seconds or time.time() - t_start < a.seconds):
@@ -396,6 +435,18 @@ def main():
             action, completion = policy.act(frame)
             compute_est = 0.8 * compute_est + 0.2 * policy.last_seconds
             twitched = tired = None
+            new_burst = None
+            if bursts is not None:  # frustration from the learner's drive.json: extinction bursts
+                try:
+                    drive_sig = json.loads((a.dose_file.parent / "drive.json").read_text()) if a.dose_file else None
+                except (OSError, ValueError):
+                    drive_sig = None
+                frust_level, new_burst = bursts.update(bool(drive_sig and drive_sig.get("frustrated")), time.time(),
+                                                       trigger=drive_sig.get("ema") if drive_sig else None)
+                if a.frustration_wake and energy is not None:  # arousal over every model site
+                    for s_ in energy.sites:
+                        s_.wake = 1.0 + frust_level
+                    energy.set_dose(*energy.mult)
             if twitch is not None:  # step the key columns' energy by this decision's use and time
                 now_ = time.perf_counter()
                 used: dict[int, float] = {}
@@ -418,25 +469,44 @@ def main():
                         except (OSError, ValueError, KeyError):
                             surprised = False
                     trapped = sure or surprised
-                scale, new_burst, drive_sig = 1.0, None, None
-                if a.twitch_gate in ("frustration", "lc") and a.dose_file is not None:
+                scale = 1.0
+                if a.twitch_gate == "frustration":
+                    scale = frust_level
+                elif a.twitch_gate == "lc" and a.dose_file is not None:
                     try:
-                        drive_sig = json.loads((a.dose_file.parent / "drive.json").read_text())
+                        scale = float(json.loads((a.dose_file.parent / "drive.json").read_text()).get("lc_scale", 0.0))
                     except (OSError, ValueError):
-                        drive_sig = None
-                    if a.twitch_gate == "frustration":
-                        fr_ = bool(drive_sig and drive_sig.get("frustrated"))
-                        scale, new_burst = bursts.update(fr_, time.time(),
-                                                         trigger=drive_sig.get("ema") if drive_sig else None)
-                    else:
-                        scale = float(drive_sig.get("lc_scale", 0.0)) if drive_sig else 0.0
+                        scale = 0.0
                 _fire, tired_ = twitch.end_decision(used, now_ - last_decision, charge=trapped, scale=scale)
                 tired = [col_name[c] for c in tired_]
                 last_decision = now_
-            if pipelined:
-                executor.submit(action, frame_time)
-            else:
-                executor.execute(action)
+            inj = trap_end = None
+            if a.inject_key:  # the trap test: an environment event, never one of the model's tokens
+                now_i = time.perf_counter()
+                dt_i, inj_clock = now_i - inj_clock, now_i
+                own = {k_ for s_ in action.steps for k_ in s_}
+                if trap is None:
+                    if a.inject_key in own:
+                        play_s = 0.0  # the agent pressed it itself
+                    elif in_world(frame):
+                        play_s += dt_i
+                        if play_s >= a.inject_every:
+                            n_traps += 1
+                            trap = {"id": n_traps, "t0": time.time(), "n0": n + 1, "decisions": 0}
+                            inj = a.inject_key
+                            play(Action(steps=[[a.inject_key]] + [[] for _ in range(STEPS - 1)], parsed=True),
+                                 frame_time)
+                else:
+                    trap["decisions"] += 1
+                    out_ = sorted(own & {"Esc", "Enter"})
+                    timed_out = not out_ and time.time() - trap["t0"] > a.trap_timeout
+                    if out_ or timed_out:
+                        trap_end = {"id": trap["id"], "seconds": round(time.time() - trap["t0"], 2),
+                                    "decisions": trap["decisions"], "key": out_[0] if out_ else "timeout"}
+                        trap, play_s = None, 0.0
+            play(action, frame_time)
+            if trap_end is not None and trap_end["key"] == "timeout":
+                play(Action(steps=[["Esc"]] + [[] for _ in range(STEPS - 1)], parsed=True), frame_time)
             n += 1
             parsed += action.parsed
             if saver is not None:
@@ -457,6 +527,17 @@ def main():
                    "prefill_s": round(policy.last_prefill_s, 3), "decode_s": round(policy.last_decode_s, 3),
                    "reused": policy.last_reused, "frame_age": round(frame_age, 3),
                    "query_pool": getattr(policy, "query_pool", 0), "button_filled": executor.filled}
+            if bursts is not None:
+                row["frust_level"] = round(frust_level, 4)
+                if new_burst is not None:
+                    row["burst_start"] = new_burst  # one record per burst: id, start, index, amp, trigger
+            if a.inject_key:
+                if inj is not None:
+                    row["injected"] = {"key": inj, "trap": n_traps}  # sent after this decision's frame
+                if trap is not None and inj is None:
+                    row["trap"] = trap["id"]
+                if trap_end is not None:
+                    row["trap_end"] = trap_end
             if twitch is not None:
                 row["twitched"] = twitched  # keys this decision pressed because their column fired
                 row["tired"] = tired  # keys the next decision cannot press (held past --twitch-hold-s)
@@ -464,8 +545,6 @@ def main():
                     row["trapped"] = trapped
                 if a.twitch_gate in ("frustration", "lc"):
                     row["twitch_scale"] = round(scale, 4)
-                    if new_burst is not None:
-                        row["burst_start"] = new_burst  # one record per burst: id, start, index, amp, trigger
                     if twitched and bursts is not None:
                         row["twitch_burst"] = bursts.active_id(time.time())  # which burst drove this twitch
             if torch.cuda.is_available():  # the actor shares a 6 GB card with the game: watch its headroom
