@@ -76,3 +76,17 @@ self-predictor (`bend_proofs/learning_progress`: 0 for a dark room and for noise
 learnable structure, cannot be farmed, and costs before it pays). Queued as two arms, one piece each
 (user, KISS): PG1_pred (FX4 + `--reward ...,progress`) and PG2_pred_critic (PG1 + progress on its own
 critic head, `--progress-gamma` from PG1's measured learning time).
+
+## Correction (2026-12-13, PR #8 review)
+
+- **Being view: biased h.** Segments were joined with never-repeating separator symbols, and each one adds
+  singleton pairs: on a constant process that reads h > 0.1 bits. The per-group h above is biased up (by an
+  amount that grows with the number of segments), and E down. The probe now counts within segments only;
+  the being numbers here need a rerun before they are compared with anything.
+- **Acting view: h3 is not valid.** The acting alphabet is 477 symbols (6.5 bits per decision); at depth 3
+  the plug-in estimate collapses toward 0 on any sequence of this length, shuffled or not (it fails the
+  probe's iid-shuffle check). The acting h3 values, and the reading "acting h3 << h: short action loops"
+  (also in later round reports), were that collapse, not loops. With a 16-symbol coarse alphabet the PG runs
+  show no near-deterministic or near-constant 90 s windows; the dark-room run CMB_noAQ shows 43%
+  (bend_proofs/interestingness/README.md, "The open quadrant").
+- The observing view (19 symbols) passes the check at quarter length, depth 3.
