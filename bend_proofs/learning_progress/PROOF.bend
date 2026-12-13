@@ -52,3 +52,30 @@ def Laws.threshold_above_two_thirds():
 
 def Laws.threshold_below_seven_tenths():
   {==}
+
+def Laws.value_myopic_9_leaves():
+  {==}
+
+def Laws.value_myopic_8_stays():
+  {==}
+
+def Laws.value_half_0_stays():
+  {==}
+
+def Laws.value_half_1_stays():
+  {==}
+
+def Laws.value_half_2_leaves():
+  {==}
+
+def Laws.value_two_thirds_stays():
+  {==}
+
+def Laws.value_seven_tenths_leaves():
+  {==}
+
+def Laws.value_three_quarters_leaves():
+  {==}
+
+def Laws.value_recovery_exceeds_dip():
+  {==}

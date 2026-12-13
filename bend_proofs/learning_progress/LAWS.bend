@@ -231,3 +231,65 @@ law threshold_below_seven_tenths:
 # which is what the critic + predictor arm sets from the measured learning time. A penalty does the same
 # job for a short horizon (law 11) but must be sized to the dip and also penalizes learned, useful states;
 # a flat penalty does nothing (law 8).
+
+# --- the value algebra, computed (review 2026-12-13) ---------------------------------------------------
+#
+# Laws 9-14 check numbers derived by hand; an error in the derivation would pass them. Here the values are
+# computed from the predictor's own windows (laws 5-6: the dip and the two recoveries come from Pr.win), and
+# only gamma = p / q and the penalty b are inputs. Leaving beats staying iff V_switch > V_stay, with
+#   V_switch = -dip + r1 gamma + r2 gamma^2 - b gamma^3 / (1 - gamma),   V_stay = -b / (1 - gamma);
+# times q^2 (q - p) > 0 both sides are whole: leave iff pos > neg, with
+#   pos = r1 p q (q - p) + r2 p^2 (q - p) + b q^3,   neg = dip q^2 (q - p) + b p^3.
+# "leaves": neg + 1 - pos == 0 (pos > neg); "stays": pos - neg == 0 (pos <= neg), in truncated subtraction.
+
+def Val.dip() -> Nat:
+  Nat.sub(Pr.win(4n, 3n), Pr.win(4n, 2n))
+
+def Val.r1() -> Nat:
+  Nat.sub(Pr.win(4n, 3n), Pr.win(4n, 4n))
+
+def Val.r2() -> Nat:
+  Nat.sub(Pr.win(4n, 4n), Pr.win(4n, 5n))
+
+def Val.pos(+p: Nat, +q: Nat, +b: Nat) -> Nat:
+  Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.mul(Val.r1(), p), q), Nat.sub(q, p)),
+                  Nat.mul(Nat.mul(Nat.mul(Val.r2(), p), p), Nat.sub(q, p))),
+          Nat.mul(b, Nat.mul(q, Nat.mul(q, q))))
+
+def Val.neg(+p: Nat, +q: Nat, +b: Nat) -> Nat:
+  Nat.add(Nat.mul(Nat.mul(Val.dip(), Nat.mul(q, q)), Nat.sub(q, p)), Nat.mul(b, Nat.mul(p, Nat.mul(p, p))))
+
+# LAW 15 (law 9, computed). Myopic (gamma = 0/1): a penalty of 9 leaves, 8 does not (the dip is 8).
+law value_myopic_9_leaves:
+  {Nat.sub(Nat.add(Val.neg(0n, 1n, 9n), 1n), Val.pos(0n, 1n, 9n)) == 0n : Nat}
+
+law value_myopic_8_stays:
+  {Nat.sub(Val.pos(0n, 1n, 8n), Val.neg(0n, 1n, 8n)) == 0n : Nat}
+
+# LAW 16 (laws 10-11, computed). gamma = 1/2: no penalty stays, b = 1 stays, b = 2 leaves.
+law value_half_0_stays:
+  {Nat.sub(Val.pos(1n, 2n, 0n), Val.neg(1n, 2n, 0n)) == 0n : Nat}
+
+law value_half_1_stays:
+  {Nat.sub(Val.pos(1n, 2n, 1n), Val.neg(1n, 2n, 1n)) == 0n : Nat}
+
+law value_half_2_leaves:
+  {Nat.sub(Nat.add(Val.neg(1n, 2n, 2n), 1n), Val.pos(1n, 2n, 2n)) == 0n : Nat}
+
+# LAW 17 (laws 12-14, computed). No penalty: gamma = 2/3 stays, 7/10 and 3/4 leave. The threshold is in
+# (2/3, 7/10): the root of the sequence's own -dip + r1 gamma + r2 gamma^2 (0.685 for this one, not verified
+# beyond the interval).
+law value_two_thirds_stays:
+  {Nat.sub(Val.pos(2n, 3n, 0n), Val.neg(2n, 3n, 0n)) == 0n : Nat}
+
+law value_seven_tenths_leaves:
+  {Nat.sub(Nat.add(Val.neg(7n, 10n, 0n), 1n), Val.pos(7n, 10n, 0n)) == 0n : Nat}
+
+law value_three_quarters_leaves:
+  {Nat.sub(Nat.add(Val.neg(3n, 4n, 0n), 1n), Val.pos(3n, 4n, 0n)) == 0n : Nat}
+
+# LAW 18. The general condition: a threshold below gamma = 1 exists iff the recoveries exceed the dip (as
+# gamma -> 1, V_switch -> r1 + r2 - dip with no penalty). Here 11 + 1 > 8; by law 7 that excess is the
+# errors learned away (4 per window), so it holds for any switch to structure the predictor can learn.
+law value_recovery_exceeds_dip:
+  {Nat.sub(Nat.add(Val.dip(), 1n), Nat.add(Val.r1(), Val.r2())) == 0n : Nat}
