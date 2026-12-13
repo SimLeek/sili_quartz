@@ -186,7 +186,7 @@ def main() -> None:
                     help="--per-turn with a tether: write RUN/trap.json for the actor's --twitch-gate model. surprised: "
                          "the mean tether error over the last 13 steps is above 3.5 x its median over the run so far "
                          "(3.5 = the 95th percentile of that window mean in play over its median, 5.05 / 1.44, measured "
-                         "on 10 runs: it flags 5% of play windows and 33% of menu traps)")
+                         "on 10 runs: it flags 5%% of play windows and 33%% of menu traps)")
     ap.add_argument("--progress-gamma", type=float, default=None,
                     help="--reward ...,progress with the scalar --critic: the learning-progress reward gets its own "
                          "critic head with this discount instead of joining the reward mix. Learning progress costs "

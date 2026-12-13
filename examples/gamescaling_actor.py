@@ -239,7 +239,7 @@ def main():
                          "the model): its actions are sure (mean surprisal of its sampled tokens over the last 13 "
                          "decisions below 0.20, the 5th percentile in play) or its input is surprising (the "
                          "learner's trap.json, from the tether error: --trap-file). Ground truth on 10 runs: sureness "
-                         "flags 5% of play windows and 21% of menu traps, input surprise 5% and 33%")
+                         "flags 5%% of play windows and 21%% of menu traps, input surprise 5%% and 33%%")
     ap.add_argument("--twitch-hold-s", type=float, default=6.0,
                     help="a key held without a break releases first after this many seconds (2 x breaking a log "
                          "by hand, 3 s: Minecraft resets mining progress on release)")
