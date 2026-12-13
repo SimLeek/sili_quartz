@@ -16,6 +16,15 @@ processes and loops have h ~ 0, noise has E ~ 0 (the laws).
   scene cluster it lands in (k-means, 16 clusters, fit on the run's frames). A still or slowly drifting
   screen is then nearly constant, so drift does not count as structure.
 Also h3 = H(next | previous 3): a loop longer than one step shows as h3 well below h.
+
+The profile (review of 2026-12-13): h > 0 and E > 0 at lag 1 is an open quadrant, and a loop plus a little noise
+is inside it (bend_proofs/interestingness law 17). `profile` gives h(k) = H(next | previous k) for k = 0..K
+from block entropies counted within segments only, E(K) = H(K) - K h(K) (the finite-K excess entropy,
+Crutchfield & Feldman 2003), and both again on the same segments shuffled (iid with the same symbol counts:
+true h(K) = H(1), E = 0, so they measure the estimator's bias at this length and alphabet). h(k) cannot rise
+with k, so the minimum over k <= K is h(K): a noisy loop has h(1) well above h(K) ~ 0; noise has
+h(K) ~ h_iid(K) and E(K) ~ E_iid(K). `--windows W` reports it over sliding windows of W decisions (half
+overlapping) instead of quarters, so a short loop is not averaged into a quarter.
 - being: the model's own activity. Runs of SEG consecutive decisions, each turn replayed with the W - 1
   before it through each checkpoint; per layer group (8 groups), the hidden state at the user turn's end,
   projected to 8 dims by a fixed random projection and clustered (16 clusters, fit per group over every
@@ -74,6 +83,59 @@ def h_k(seq: list, k: int) -> float:
     return entropy(grams(k + 1)) - entropy(grams(k))
 
 
+def block_entropy(seqs: list[list], L: int) -> float:
+    """H of the length-L blocks, counted within each sequence only (no block crosses a segment boundary)."""
+    if L == 0:
+        return 0.0
+    c = Counter(tuple(s[i:i + L]) for s in seqs for i in range(len(s) - L + 1))
+    return entropy(c)
+
+
+def profile(seqs: list[list], K: int = 4, shuffles: int = 10, seed: int = 0) -> dict:
+    """h(k) for k = 0..K (h(0) = H(1)), E(K) = H(K) - K h(K), and h(K), E(K) of the segments shuffled
+    (h_iid, E_iid: the estimator's bias), all in bits, counts summed over segments."""
+    def stats(ss):
+        H = [block_entropy(ss, L) for L in range(K + 2)]
+        h = [H[k + 1] - H[k] for k in range(K + 1)]
+        return h, H[K] - K * h[K]
+    h, E = stats(seqs)
+    rng = random.Random(seed)
+    hi, Ei = [], []
+    for _ in range(shuffles):
+        a_, b_ = stats([rng.sample(list(s), len(s)) for s in seqs])
+        hi.append(a_[K])
+        Ei.append(b_)
+    return {"h": [round(x, 4) for x in h], "E": round(E, 4), "h_iid": round(sum(hi) / len(hi), 4),
+            "E_iid": round(sum(Ei) / len(Ei), 4)}
+
+
+def windows(seq: list, W: int, K: int) -> list[dict]:
+    """profile over sliding windows of W steps, half overlapping."""
+    return [profile([seq[i:i + W]], K, shuffles=5) for i in range(0, len(seq) - W + 1, max(1, W // 2))]
+
+
+def window_summary(ws: list[dict], K: int) -> str:
+    """Quantiles of r = h(K) / h_iid(K) (0: deterministic at depth K, 1: no more predictable than iid) and of
+    E(K) - E_iid(K); and the share of windows near-deterministic at K (r < 1/4) that still look surprising at
+    lag 1 (h(1) / h_iid >= 1/4): loops the lag-1 quadrant would call interesting."""
+    if not ws:
+        return "no windows"
+    n_all = len(ws)
+    # valid: the estimator recovers an iid process's true h(K) = H(1) on this window's own shuffle, within 20%
+    # (with sparse K-grams h(K) collapses toward 0 for real and shuffled data alike, and r means nothing)
+    ws = [w for w in ws if w["h"][0] > 0 and w["h_iid"] >= 0.8 * w["h"][0]]
+    if not ws:
+        return f"{n_all} windows, none valid (K-grams too sparse: longer windows or smaller K)"
+    r = sorted(w["h"][K] / w["h_iid"] if w["h_iid"] > 0 else 0.0 for w in ws)
+    e = sorted(w["E"] - w["E_iid"] for w in ws)
+    q = lambda v, f: v[min(len(v) - 1, int(f * len(v)))]  # noqa: E731
+    det = [w for w in ws if (w["h"][K] / w["h_iid"] if w["h_iid"] > 0 else 0.0) < 0.25]
+    fake = [w for w in det if w["h_iid"] > 0 and w["h"][1] / w["h_iid"] >= 0.25]
+    return (f"{len(ws)}/{n_all} windows valid; r(K) q10/50/90 {q(r, .1):.2f}/{q(r, .5):.2f}/{q(r, .9):.2f}; "
+            f"E-E_iid q10/50/90 {q(e, .1):.2f}/{q(e, .5):.2f}/{q(e, .9):.2f}; "
+            f"near-deterministic {len(det) / len(ws):.0%}, of which lag-1 surprising {len(fake) / len(ws):.0%}")
+
+
 def quarters(seq: list) -> list[tuple[float, float, float]]:
     q = len(seq) // 4
     return [(*h_and_e(seq[i * q:(i + 1) * q]), h_k(seq[i * q:(i + 1) * q], 3)) for i in range(4)]
@@ -88,6 +150,25 @@ def kmeans(X: np.ndarray, k: int, iters: int = 25, seed: int = 0) -> tuple[np.nd
             if (lab == j).any():
                 C[j] = X[lab == j].mean(0)
     return ((X[:, None, :] - C[None]) ** 2).sum(-1).argmin(1), C
+
+
+def coarse_actions(run: Path) -> list:
+    """16 symbols per decision: mouse moved (any axis >= 3), any of W/A/S/D, Space, a mouse button. The full
+    acting alphabet (hundreds of symbols, ~6.5 bits) is too large for history depth > 1 with plug-in
+    counts; this one keeps movement, jumping and clicking, which is what a bunny hop or a click loop is."""
+    rows = [json.loads(l) for l in open(run / "actor.jsonl") if l.startswith('{"t"')]
+    out = []
+    for r in rows:
+        t = r["text"].replace("<|action_start|>", "").replace("<|action_end|>", "")
+        parts = [p.strip() for p in t.split(";")]
+        try:
+            dx, dy, _ = [float(x) for x in parts[0].split()]
+        except ValueError:
+            dx = dy = 0.0
+        keys = {k for p in parts[1:] for k in p.split()}
+        out.append((abs(dx) >= 3 or abs(dy) >= 3, bool(keys & {"W", "A", "S", "D"}), "Space" in keys,
+                    bool(keys & {"LB", "RB", "MB"})))
+    return out
 
 
 def actions(run: Path) -> list:
@@ -131,7 +212,7 @@ def being(a) -> None:
 
     from behavior_stats import frame_class
     from gamescaling_trainer import assistant_content, read_rows
-    from sili_quartz.rl.actor_objective import turn_positions
+    from sili_quartz.rl.actor_objective import layer_group_bounds, turn_positions
     from sili_quartz.rl.continual import load_checkpoint
     from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt
 
@@ -168,7 +249,7 @@ def being(a) -> None:
         if ck != "base":
             load_checkpoint(model, ck)
         L = model.config.text_config.num_hidden_layers
-        per = L // 8
+        gb = layer_group_bounds(L, 8)
         if proj is None:
             g = torch.Generator().manual_seed(a.seed)
             proj = torch.randn(model.config.text_config.hidden_size, 8, generator=g).to(a.device) / 8.0
@@ -183,7 +264,7 @@ def being(a) -> None:
                         turns = turn_positions(ids, tok, prefill="<|action_start|")
                         st = turns[-1]["state"]
                         hs = model(**inp, output_hidden_states=True, logits_to_keep=1).hidden_states
-                        traj.append(torch.stack([torch.stack([hs[1 + l][0, st] for l in range(g_ * per, (g_ + 1) * per)]).mean(0)
+                        traj.append(torch.stack([torch.stack([hs[1 + l][0, st] for l in range(gb[g_], gb[g_ + 1])]).mean(0)
                                                  for g_ in range(8)]).float() @ proj)
                 states[(ck, cls, si)] = torch.stack(traj).cpu().numpy()
         del model
@@ -198,15 +279,12 @@ def being(a) -> None:
                 for si in range(len(segs[cls])):
                     x = states[(ck, cls, si)][:, g_]
                     seqs.append(((x[:, None, :] - C[None]) ** 2).sum(-1).argmin(1).tolist())
-                # pairs within each segment only: join with a separator symbol that never repeats
-                seq, sep = [], 0
-                for s_ in seqs:
-                    seq += s_ + [f"|{sep}"]
-                    sep += 1
-                h, e = h_and_e(seq)
+                # blocks within each segment only, counts summed over segments (until 2026-12-13 the
+                # segments were joined by never-repeating separators, whose singleton pairs raised h)
+                pf = profile(seqs, K=3, shuffles=20)
                 out_rows.append({"checkpoint": ck if ck == "base" else Path(ck).stem, "class": cls,
-                                 "group": g_, "h": round(h, 3), "h3": round(h_k(seq, 3), 3), "E": round(e, 3),
-                                 "segments": len(seqs)})
+                                 "group": g_, "h": round(pf["h"][1], 3), "h3": round(pf["h"][3], 3),
+                                 "E": round(pf["E"] - pf["E_iid"], 3), "profile": pf, "segments": len(seqs)})
     with open(a.out, "a") as fh:
         for r in out_rows:
             fh.write(json.dumps(r) + "\n")
@@ -219,9 +297,11 @@ def being(a) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="view", required=True)
-    for v in ("acting", "observing"):
+    for v in ("acting", "acting16", "observing"):
         s = sub.add_parser(v)
         s.add_argument("runs", nargs="+", type=Path)
+        s.add_argument("--windows", type=int, default=0, help="sliding windows of this many decisions (0: quarters)")
+        s.add_argument("--k", type=int, default=4, help="history depth K of the profile")
     b = sub.add_parser("being")
     b.add_argument("checkpoints", nargs="+")
     b.add_argument("--ref", type=Path, required=True)
@@ -237,7 +317,10 @@ def main() -> None:
         being(a)
         return
     for run in a.runs:
-        seq = actions(run) if a.view == "acting" else frames(run)
+        seq = {"acting": actions, "acting16": coarse_actions, "observing": frames}[a.view](run)
+        if a.windows:
+            print(f"{run.name:>14} {a.view}: " + window_summary(windows(seq, a.windows, a.k), a.k))
+            continue
         print(f"{run.name:>14} {a.view}: " + " | ".join(f"h {h:.2f} h3 {h3:.2f} E {e:.2f}" for h, e, h3 in quarters(seq)))
 
 

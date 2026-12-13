@@ -574,6 +574,13 @@ class EpisodicNovelty:
         return out
 
 
+def layer_group_bounds(n_layers: int, groups: int) -> list[int]:
+    """Contiguous near-equal groups covering every layer: group g is layers bounds[g] .. bounds[g + 1] - 1.
+    (n_layers // groups per group dropped the top n_layers % groups layers; equal when it divides.)"""
+    assert 1 <= groups <= n_layers
+    return [round(g * n_layers / groups) for g in range(groups + 1)]
+
+
 class SelfPredictor(nn.Module):
     """A predictor of the model's own next state, for learning progress as a reward (--reward progress).
 
@@ -589,13 +596,15 @@ class SelfPredictor(nn.Module):
         super().__init__()
         g = torch.Generator().manual_seed(seed)
         self.register_buffer("proj", torch.randn(d_model, dim, generator=g) / dim ** 0.5)
-        self.groups, self.per = groups, max(1, n_layers // groups)
+        self.groups = groups
+        self.bounds = layer_group_bounds(n_layers, groups)
         self.lin = nn.Linear(groups * dim, groups * dim)
         self.opt = torch.optim.Adam(self.lin.parameters(), lr=lr)
 
     @torch.no_grad()
     def state(self, hs, pos: int) -> Tensor:
-        x = torch.stack([torch.stack([hs[1 + l][0, pos] for l in range(g * self.per, (g + 1) * self.per)]).float().mean(0)
+        b = self.bounds
+        x = torch.stack([torch.stack([hs[1 + l][0, pos] for l in range(b[g], b[g + 1])]).float().mean(0)
                          for g in range(self.groups)]) @ self.proj
         x = x.flatten()
         return x / (x.pow(2).mean().sqrt() + 1e-6)
