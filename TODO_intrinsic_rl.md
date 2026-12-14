@@ -526,9 +526,17 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       history varied. kNN conditional MI (KSG-style) of I(action; next-frame change | state) over a bank of
       recent turns: state = hidden state at the user turn's end, action = hidden state at the action
       tokens, next-frame change = the tether target cells (real frames, so no prediction gate needed). No
-      extra forwards. Exclude neighbours within a few seconds (a stretch is near copies of itself). First
-      check offline that the chosen layer groups situations, not pixels (death screens from different
-      runs closer to each other than to world frames). Probe form (K actions + slots, empowerment_check.py)
+      extra forwards. Exclude neighbours within a few seconds (a stretch is near copies of itself).
+      The state the neighbours are found in is the open question; one arm each (user, 2026-12-14):
+      (a) a middle layer's hidden state, raw (the comparison); (b) Never Give Up / E3B style (Badia et al.
+      2020, Henaff et al. 2022): a small head trained by inverse dynamics (predict the action from state
+      and next state), which keeps what the agent controls and drops what it does not (water, jiggling
+      hearts); (c) bisimulation (Zhang et al. 2021, deep bisimulation for control): states are close when
+      they lead to the same rewards and similar next states. Not the depth-column averages: the tether
+      ties them to the next input, so they are the predicted input, not the situation. Before the arms,
+      offline on labelled trap-run frames (death screen, highlighted button, menus, chat, world), every
+      layer at once: do a frame's neighbours (other runs, or > 1 min apart) share its label, and are
+      death screens differing only in water/hearts closer than ones differing in the highlighted button? Probe form (K actions + slots, empowerment_check.py)
       stays as the fallback and the cross-check. Build while the runs go.
 - [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
       the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
