@@ -503,8 +503,11 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
 - [ ] `PROBE_stuck`: the same two output-site arms on the simulated death screen, frozen checkpoints.
 - [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
       the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
-      if at least one probe shows a loss when it is gone (stuck/still-screen time, trap escape time,
-      context use, repertoire/coverage, health). Nothing kept on assumption; slow, but worth it.
+      if at least one probe shows a loss when it is gone: every probe in `tools/probes/` (agency,
+      coverage, empowerment, interest, repertoire, trait, world model, context use, recurrence,
+      self-critic, thought influence, concept direction, circuit graph, layer diversity, spectrum, energy
+      site, LoRA drift, noise floor, menu share) plus the run metrics (still-screen time, trap escape
+      time, health). Nothing kept on assumption; slow (likely > 42 h), but worth it.
 
 ## Next PR: longer time horizons (user, 2026-12-14)
 
