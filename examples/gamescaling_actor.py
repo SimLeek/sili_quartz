@@ -111,6 +111,10 @@ def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, t
     return GameScalingPolicy(model, processor, system, history_len=history, temperature=temperature)
 
 
+# --twitch-mouse columns: name -> direction (x right, y down)
+MOUSE_COLS = {"+X": (1, 0), "-X": (-1, 0), "+Y": (0, 1), "-Y": (0, -1)}
+
+
 def make_client():
     from robonet.bridge.ai_client_base import RobonetAIClient
 
@@ -249,9 +253,24 @@ def main():
                     help="with --energy --energy-io: the learner's per-site calibration (tools/energy_calibrate.py), "
                          "so an actor playing at a nonzero dose runs the same energy the learner trains with")
     ap.add_argument("--frustration-wake", action="store_true",
-                    help="with --twitch-gate frustration and --energy: the frustration level also raises every "
-                         "model site's dose (ScanSite.wake = 1 + level: LC arousal is a gain over the whole "
-                         "network, Aston-Jones & Cohen 2005), not only the twitch site's drive")
+                    help="with --energy and --twitch-gate frustration or --tonic: the frustration level (plus the "
+                         "tonic level with --tonic) also raises every model site's dose (ScanSite.wake = 1 + level: "
+                         "LC arousal is a gain over the whole network, Aston-Jones & Cohen 2005), not only the "
+                         "twitch site's drive")
+    ap.add_argument("--tonic", action="store_true",
+                    help="tonic drive (LC tonic mode: Aston-Jones & Cohen 2005): the learner's lc_scale "
+                         "(--drive-signal lc or frustration,lc; about 0.43 while nothing is learned, 0 under real "
+                         "progress) adds to the twitch drive and, with --frustration-wake, to the wake. Unlike "
+                         "frustration it does not fade while the agent stays stuck (2026-12-14: frustration bursts "
+                         "stop once the critic expects the stuck state)")
+    ap.add_argument("--twitch-mouse", type=float, default=0.0,
+                    help="with --twitch-rate: four more twitch columns (+X, -X, +Y, -Y), each fire moving the mouse "
+                         "this far in thousandths of the screen (100 = 10%%, above a Minecraft button's height, 76), "
+                         "so twitches can aim too (keys alone cannot reach a button). Applied after sampling, not "
+                         "credited as the model's tokens; the next frames show the effect (reafference). 0 = off")
+    ap.add_argument("--sim-death-screen", type=Path, default=None,
+                    help="test without the game: this death-screen screenshot stands in for robonet "
+                         "(sili_quartz/streaming/sim_screen.py); the run stops at respawn (logged: respawn)")
     ap.add_argument("--inject-key", default=None,
                     help="trap test (docs/results/2026-12-13-frustration-twitch.md): after --inject-every seconds of "
                          "play (HUD drawn, no chat of the agent's own open), send it through the executor as an "
@@ -275,8 +294,10 @@ def main():
     a = ap.parse_args()
     assert not a.intero or a.energy, "--intero reads the energy: run with --energy"
     assert a.energy_calibration is None or (a.energy and a.energy_io), "--energy-calibration: with --energy --energy-io"
-    assert not a.frustration_wake or (a.energy and a.twitch_gate == "frustration"), \
-        "--frustration-wake: with --energy and --twitch-gate frustration"
+    assert not a.frustration_wake or (a.energy and (a.twitch_gate == "frustration" or a.tonic)), \
+        "--frustration-wake: with --energy and --twitch-gate frustration or --tonic"
+    assert not a.tonic or a.dose_file is not None, "--tonic reads RUN/drive.json next to --dose-file"
+    assert not a.twitch_mouse or a.twitch_rate > 0, "--twitch-mouse: with --twitch-rate"
     assert a.inject_key is None or a.inject_key in ("T",), "--inject-key: T only (a command key could run commands)"
 
     if a.random_from:
@@ -305,16 +326,26 @@ def main():
                 forms.setdefault(core, []).append(j)
         for k_, name in enumerate(sorted(forms)):
             key_col[name], col_name[k_] = k_, name
+        if a.twitch_mouse:  # mouse columns: no tokens to force, a fire moves the mouse after sampling
+            for name in MOUSE_COLS:
+                key_col[name] = len(col_name)
+                col_name[key_col[name]] = name
+                forms[name] = []
         twitch = Twitch([forms[col_name[k_]] for k_ in range(len(col_name))], a.twitch_rate, a.twitch_hold_s,
                         seed=a.seed)
         policy.twitch = twitch
         print(json.dumps({"twitch": {"columns": len(col_name), "rate_per_min": a.twitch_rate,
                                      "hold_s": a.twitch_hold_s, "drive_per_s": twitch.drive,
                                      "cost_per_s": twitch.cost}}), flush=True)
-    client = make_client()
-    if not client.connect(timeout_s=180):  # robonet can restart during startup (liveness) on a busy disk
-        raise SystemExit("robonet bridge not reachable")
-    threading.Thread(target=client.run, daemon=True).start()
+    if a.sim_death_screen is not None:
+        from sili_quartz.streaming.sim_screen import SimDeathScreen
+
+        client = SimDeathScreen(a.sim_death_screen)
+    else:
+        client = make_client()
+        if not client.connect(timeout_s=180):  # robonet can restart during startup (liveness) on a busy disk
+            raise SystemExit("robonet bridge not reachable")
+        threading.Thread(target=client.run, daemon=True).start()
     while client.frame is None:
         time.sleep(0.05)
     energy = applier = saver = None
@@ -436,19 +467,22 @@ def main():
             frame_age = time.time() - client.frame_time
             action, completion = policy.act(frame)
             compute_est = 0.8 * compute_est + 0.2 * policy.last_seconds
-            twitched = tired = None
+            twitched = tired = mouse_twitch = None
             new_burst = None
-            if bursts is not None:  # frustration from the learner's drive.json: extinction bursts
+            drive_sig = None  # the learner's drive.json (frustration, lc_scale)
+            if a.dose_file is not None and (bursts is not None or a.tonic or a.twitch_gate == "lc"):
                 try:
-                    drive_sig = json.loads((a.dose_file.parent / "drive.json").read_text()) if a.dose_file else None
+                    drive_sig = json.loads((a.dose_file.parent / "drive.json").read_text())
                 except (OSError, ValueError):
                     drive_sig = None
+            tonic_level = float((drive_sig or {}).get("lc_scale", 0.0)) if a.tonic else 0.0
+            if bursts is not None:  # frustration from the learner's drive.json: extinction bursts
                 frust_level, new_burst = bursts.update(bool(drive_sig and drive_sig.get("frustrated")), time.time(),
                                                        trigger=drive_sig.get("ema") if drive_sig else None)
-                if a.frustration_wake and energy is not None:  # arousal over every model site
-                    for s_ in energy.sites:
-                        s_.wake = 1.0 + frust_level
-                    energy.set_dose(*energy.mult)
+            if a.frustration_wake and energy is not None:  # arousal over every model site
+                for s_ in energy.sites:
+                    s_.wake = 1.0 + frust_level + tonic_level
+                energy.set_dose(*energy.mult)
             if twitch is not None:  # step the key columns' energy by this decision's use and time
                 now_ = time.perf_counter()
                 used: dict[int, float] = {}
@@ -456,6 +490,20 @@ def main():
                     for k_ in set(keys_):
                         if k_ in key_col:
                             used[key_col[k_]] = used.get(key_col[k_], 0.0) + 1.0 / len(action.steps)
+                if a.twitch_mouse:
+                    mx, my, mz = action.mouse
+                    for name, (ux, uy) in MOUSE_COLS.items():  # use: the model moved this way by half a twitch
+                        if ux * mx + uy * my >= a.twitch_mouse / 2:
+                            used[key_col[name]] = 1.0
+                    fired = [name for name in MOUSE_COLS if key_col[name] in twitch.pending]
+                    if fired:
+                        dx = a.twitch_mouse * sum(MOUSE_COLS[nm][0] for nm in fired)
+                        dy = a.twitch_mouse * sum(MOUSE_COLS[nm][1] for nm in fired)
+                        action.mouse = (mx + dx, my + dy, mz)
+                        mouse_twitch = [dx, dy]
+                        for nm in fired:
+                            twitch.pending.discard(key_col[nm])
+                            twitch.forced.append(key_col[nm])
                 twitched = [col_name[c] for c in twitch.forced]
                 trapped = True
                 if a.twitch_gate == "model":
@@ -473,12 +521,11 @@ def main():
                     trapped = sure or surprised
                 scale = 1.0
                 if a.twitch_gate == "frustration":
-                    scale = frust_level
-                elif a.twitch_gate == "lc" and a.dose_file is not None:
-                    try:
-                        scale = float(json.loads((a.dose_file.parent / "drive.json").read_text()).get("lc_scale", 0.0))
-                    except (OSError, ValueError):
-                        scale = 0.0
+                    scale = frust_level + tonic_level
+                elif a.twitch_gate == "lc":
+                    scale = float((drive_sig or {}).get("lc_scale", 0.0))
+                elif a.tonic:
+                    scale = tonic_level
                 _fire, tired_ = twitch.end_decision(used, now_ - last_decision, charge=trapped, scale=scale)
                 tired = [col_name[c] for c in tired_]
                 last_decision = now_
@@ -559,7 +606,9 @@ def main():
                 row["tired"] = tired  # keys the next decision cannot press (held past --twitch-hold-s)
                 if a.twitch_gate == "model":
                     row["trapped"] = trapped
-                if a.twitch_gate in ("frustration", "lc"):
+                if mouse_twitch is not None:
+                    row["mouse_twitch"] = mouse_twitch  # added to this decision's mouse move (not its tokens)
+                if a.twitch_gate in ("frustration", "lc") or a.tonic:
                     row["twitch_scale"] = round(scale, 4)
                     if twitched and bursts is not None:
                         row["twitch_burst"] = bursts.active_id(time.time())  # which burst drove this twitch
@@ -586,6 +635,8 @@ def main():
                 row["lora_sweeps"] = lora_applier.sweeps
                 if a.weight_return:
                     row["lora_returned"] = lora_applier.returned
+            if a.tonic:
+                row["tonic_level"] = round(tonic_level, 4)
             if energy is not None:
                 row["dose"] = dose if a.intero_dose is None else a.intero_dose
             if a.intero:
@@ -596,6 +647,15 @@ def main():
                     fh.write(json.dumps(row) + "\n")
             if n <= 3 or n % 10 == 0:
                 print(json.dumps({k: row[k] for k in ("n", "parsed", "text", "seconds", "prompt_tokens")}), flush=True)
+            if getattr(client, "done", False):  # --sim-death-screen: respawned
+                if pipelined:
+                    time.sleep(0.25)  # the chunk that respawned has been played
+                res = {"respawn": client.result, "decisions": n}
+                print(json.dumps(res), flush=True)
+                if a.log:
+                    with open(a.log, "a") as fh:
+                        fh.write(json.dumps(res) + "\n")
+                break
     except KeyboardInterrupt:
         pass
     finally:

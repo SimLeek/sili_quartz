@@ -182,8 +182,10 @@ def main() -> None:
                          "has played out, so the first frame action t can change is t+2 (K = 1; a frame "
                          "change correlates with the previous decision's action, 2026-12-11). Holds K more "
                          "turns' graphs between steps")
-    ap.add_argument("--drive-signal", choices=("none", "frustration", "lc"), default="none",
-                    help="--per-turn: write RUN/drive.json for the actor's --twitch-gate frustration|lc. frustration "
+    ap.add_argument("--drive-signal", default="none",
+                    help="none, frustration, lc, or both comma-separated (frustration,lc: phasic bursts and the "
+                         "tonic level together). --per-turn: write RUN/drive.json for the actor's --twitch-gate "
+                         "frustration|lc and --tonic. frustration "
                          "(extinction bursts): the critic predicts (explained variance > 0.5: frustration needs a "
                          "learned expectation, Amsel & Ward 1965) and a 10-step average of its advantage is below "
                          "-0.69, 3 noise standard deviations of that average on unit-variance advantages "
@@ -539,8 +541,10 @@ def main() -> None:
                          n_choice=len(cols), col=a.energy_col)
     assert not a.energy_io or len(energy.sites) >= 2 * len(mlp_means) + 2, \
         "--energy-io but no input-site energy was built (no input means)"
-    assert a.drive_signal != "lc" or "progress" in drives_set, "--drive-signal lc needs --reward ...,progress"
-    assert a.drive_signal != "frustration" or (a.critic and a.critic_kind == "scalar"), \
+    drive_sigs = set(a.drive_signal.split(",")) - {"none"}
+    assert drive_sigs <= {"frustration", "lc"}, f"--drive-signal: none, frustration, lc or both, not {a.drive_signal}"
+    assert "lc" not in drive_sigs or "progress" in drives_set, "--drive-signal lc needs --reward ...,progress"
+    assert "frustration" not in drive_sigs or (a.critic and a.critic_kind == "scalar"), \
         "--drive-signal frustration needs the scalar --critic"
     assert a.progress_gamma is None or ("progress" in drives_set and a.critic and a.critic_kind == "scalar"), \
         "--progress-gamma needs --reward ...,progress and the scalar --critic"
@@ -805,7 +809,7 @@ def main() -> None:
         K = a.credit_lag
         drive_st = {"ema": None}  # --drive-signal frustration: the advantage's 10-step average
         lc_meter = None
-        if a.drive_signal == "lc":
+        if "lc" in drive_sigs:
             from sili_quartz.energy.controllers import ENGAGEMENT_NEUTRAL, ProgressMeter as _PM, engagement as _eng
             lc_meter = _PM(windows=(10, 100))
         trap_hist: list[float] = []  # --trap-signal: every tether error so far (the run median), the last 13 (window)
@@ -979,7 +983,7 @@ def main() -> None:
             dzs = meter.after_update()
             wake_used = wake["w"]
             drive_out = None
-            if a.drive_signal == "frustration" and 0 in adv:
+            if "frustration" in drive_sigs and 0 in adv:
                 x_ = float(adv[0])
                 drive_st["ema"] = x_ if drive_st["ema"] is None else 0.9 * drive_st["ema"] + 0.1 * x_
                 beta_ = float(critic_info.get("energy", {}).get("beta", 0.0))
@@ -990,7 +994,8 @@ def main() -> None:
                 if lc_meter.ready(100):
                     u_long = lc_meter.utility(100)
                     eng_ = _eng(lc_meter.utility(10) - u_long * (10 / 100) ** 1.5, u_long)
-                    drive_out = {"lc_scale": round(min(1.0, max(0.0, (ENGAGEMENT_NEUTRAL - eng_) / ENGAGEMENT_NEUTRAL)), 4),
+                    drive_out = {**(drive_out or {}),
+                                 "lc_scale": round(min(1.0, max(0.0, (ENGAGEMENT_NEUTRAL - eng_) / ENGAGEMENT_NEUTRAL)), 4),
                                  "engagement": round(eng_, 4)}
             if drive_out is not None:
                 drive_out["t"] = round(time.time(), 2)

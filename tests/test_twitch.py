@@ -134,3 +134,16 @@ def test_unused_columns_twitch_at_the_target_rate():
     tw = Twitch([[i] for i in range(70)], rate_per_min=10.0, hold_s=6.0, seed=3)
     fires = sum(len(tw.end_decision({}, 0.7)[0]) for _ in range(int(30 * 60 / 0.7)))  # 30 minutes
     assert 10.0 * 30 * 0.85 <= fires <= 10.0 * 30 * 1.05  # ~10 a minute; the decay leak lowers it a few %
+
+
+def test_a_column_without_tokens_fires_but_is_never_forced_or_masked():
+    """--twitch-mouse: a mouse direction is a column with no tokens; it fires like any other, the caller
+    applies the fire, and blocking it (tired) masks nothing."""
+    tw = Twitch([[1], []], rate_per_min=10.0, hold_s=6.0)
+    tw.pending, tw.blocked = {1}, {1}
+    logits = torch.tensor([0.0, 5.0, 1.0])
+    out, forced = tw.adjust(logits)
+    assert forced is None and torch.equal(out, logits)
+    _set(tw, [0.0, 1.999])
+    fire, _ = tw.end_decision({}, 2.0, scale=1.0)
+    assert 1 in fire and 1 in tw.pending

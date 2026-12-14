@@ -63,6 +63,8 @@ class Twitch:
     forms (a key name can be several vocabulary tokens, e.g. with and without a leading space). The
     sampler calls `adjust(logits)` at every position (after the grammar mask) and `took(idx)` with what it
     sampled; the actor calls `end_decision(used, dt)` after each decision, used keyed by column number.
+    A column with no tokens (a mouse direction) is never forced or masked here: the caller applies its
+    fires (takes it out of `pending`, adds it to `forced`).
     The energy is `self.energy` (a ScanEnergy, site 0); `levels()` reads it."""
 
     def __init__(self, cols: list[list[int]], rate_per_min: float, hold_s: float, seed: int = 0,
@@ -87,8 +89,9 @@ class Twitch:
         """(logits with shut-off columns' tokens masked, a fired column's token to take here or None). A
         fired column is taken at the first position where the grammar allows one of its tokens; masking
         never removes every option."""
-        if self.blocked:
-            idx = torch.tensor([i for k in self.blocked for i in self.cols[k]], device=logits.device)
+        blocked_idx = [i for k in self.blocked for i in self.cols[k]]  # columns without tokens block nothing
+        if blocked_idx:
+            idx = torch.tensor(blocked_idx, device=logits.device)
             keep = torch.isfinite(logits).clone()
             keep[idx] = False
             if bool(keep.any()):
