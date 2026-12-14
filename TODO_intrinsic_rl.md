@@ -501,6 +501,14 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       raises every site's dose). Question: does the output side learn from its own forced firings, with
       the setpoint error on the action choices, compared with B (`twitch.py` key twitches, input side only)?
 - [ ] `PROBE_stuck`: the same two output-site arms on the simulated death screen, frozen checkpoints.
+- [ ] `PROBE_empower` (queued): does empowerment through the slot tether separate stuck stretches from
+      play on the trained checkpoints? On 2026-11-27 it did not (chunk tether, not action-aware, 1.9 error
+      vs copy's 0.16: every screen 150-170 nats). If it does now (tether skill well above 0, stuck clearly
+      below play, agreeing with `action_effect.py`): low empowerment as a stuck signal beside frustration
+      and the tonic floor (user, 2026-12-14). It reads the trap itself ("nothing I try changes what I
+      will see"), where frustration fades once the critic expects it. Low, not zero: menus and the death
+      screen's cursor are real control. K forwards per reading, so the learner GPU every N turns, into
+      drive.json as frustration and lc_scale are.
 - [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
       the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
       if at least one probe shows a loss when it is gone: every probe in `tools/probes/` (agency,
