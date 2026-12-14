@@ -501,6 +501,10 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       raises every site's dose). Question: does the output side learn from its own forced firings, with
       the setpoint error on the action choices, compared with B (`twitch.py` key twitches, input side only)?
 - [ ] `PROBE_stuck`: the same two output-site arms on the simulated death screen, frozen checkpoints.
+- [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
+      the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
+      if at least one probe shows a loss when it is gone (stuck/still-screen time, trap escape time,
+      context use, repertoire/coverage, health). Nothing kept on assumption; slow, but worth it.
 
 ## Next PR: longer time horizons (user, 2026-12-14)
 
