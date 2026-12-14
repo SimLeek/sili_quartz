@@ -519,9 +519,17 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       predictor above it; the floor is the tether's own error on still cells, measured, not set). sigma2
       from those same frames,
       not from the replay it trained on (in Nov sigma2 came from its own replay, so a poor world model still
-      claimed control). Port: `--reward empower` in the per-turn learner, from the snapshot after turn t's
-      frame, K probe actions each followed by the slot block, read at the slots (as empowerment_check.py).
-      Build while the runs go; queue once `PROBE_empower` shows the slot tether about meets copy.
+      claimed control).
+      Preferred form (user, 2026-12-14): from the logged history, not probes. Moments recur (any death
+      screen frame is close to any other in the model, a lake view to a lake view), so other actions taken
+      in nearby states, with their real next frames, are the counterfactuals; energy and twitches make that
+      history varied. kNN conditional MI (KSG-style) of I(action; next-frame change | state) over a bank of
+      recent turns: state = hidden state at the user turn's end, action = hidden state at the action
+      tokens, next-frame change = the tether target cells (real frames, so no prediction gate needed). No
+      extra forwards. Exclude neighbours within a few seconds (a stretch is near copies of itself). First
+      check offline that the chosen layer groups situations, not pixels (death screens from different
+      runs closer to each other than to world frames). Probe form (K actions + slots, empowerment_check.py)
+      stays as the fallback and the cross-check. Build while the runs go.
 - [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
       the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
       if at least one probe shows a loss when it is gone: every probe in `tools/probes/` (agency,
