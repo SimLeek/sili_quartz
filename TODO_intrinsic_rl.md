@@ -490,6 +490,37 @@ objective makes worth choosing is the actual safeguard.
     sentences) on replay frames. Prediction: agency weak on base and stronger after 10b; self vs
     other near the null until something ties its words to its body.
 
+## Before merge: best RL combo at today's horizon (user, 2026-12-14)
+
+Pick the best combo given the one-turn learner below. Energy stays on every layer (`--energy-io`
+adds the input neurons; `--energy-io-side both` also the output neurons over the action choices).
+Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every 180 s):
+
+- [ ] `TRAP_OUT*` x 3 seeds: energy on the output neurons (its forced firing is the project's twitch),
+      no `twitch.py`, crossed with drive: none / frustration / tonic floor / both (`--frustration-wake`
+      raises every site's dose). Question: does the output side learn from its own forced firings, with
+      the setpoint error on the action choices, compared with B (`twitch.py` key twitches, input side only)?
+- [ ] `PROBE_stuck`: the same two output-site arms on the simulated death screen, frozen checkpoints.
+
+## Next PR: longer time horizons (user, 2026-12-14)
+
+The learner today (`gamescaling_trainer.py`, `--per-turn`) backpropagates through one turn (K+1 with
+`--credit-lag`): earlier context, both the attention KV and the linear-attention layers' recurrent state,
+is a detached snapshot. Credit for an action reaches earlier turns only through the critic's one-step
+bootstrap. So "frustrated, twitched Tab, then escaped" trains only the last turn, not the lead-up.
+
+To try:
+- [ ] e-BPTT onto the recurrent state: top-k synapse credit carried across turns at fixed memory, kept
+      as long as the eligibility lasts (torch version exists for the Titans/memory models, PR #4; not
+      wired into GameScaling).
+- [ ] Backprop through the context: hold the last N turns' graphs (memory grows with N); a baseline for
+      e-BPTT.
+- [ ] Probe/learner for horizon and complexity: how far ahead the policy plans, whether it prefers
+      long-term over short-term payoff, and model complexity. Have: `context_use_probe.py` (how far back
+      input influences the action), `self_critic_probe.py --horizon` (critic return over N turns),
+      `recurrence_probe.py`. Missing: forward horizon, i.e. which delay of payoff the policy's choices
+      follow (e.g. action preference vs. delayed-reward offsets), and a complexity measure tied to it.
+
 ## Intention carriers
 
 Short thoughts, Qwen3.5's own recurrent state, a longer KV window, a slower decision
