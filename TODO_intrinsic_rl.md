@@ -509,6 +509,12 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       will see"), where frustration fades once the critic expects it. Low, not zero: menus and the death
       screen's cursor are real control. K forwards per reading, so the learner GPU every N turns, into
       drive.json as frustration and lc_scale are.
+- [ ] Prediction-gated empowerment as a reward in general, not only as a stuck signal (user, 2026-12-14).
+      Tried before as arm A2 / `--reward empower` (now in history/, with the chunk tether): no use then
+      because prediction was worse than copy. Gate with no tuned threshold: count only cells (or turns)
+      where the tether beats copy on recent held-out frames (skill > 0), and sigma2 from those same frames,
+      not from the replay it trained on (in Nov sigma2 came from its own replay, so a poor world model still
+      claimed control). Try once `PROBE_empower` shows the slot tether's skill is clearly above 0.
 - [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
       the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
       if at least one probe shows a loss when it is gone: every probe in `tools/probes/` (agency,
