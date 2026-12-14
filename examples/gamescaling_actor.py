@@ -254,9 +254,10 @@ def main():
                          "network, Aston-Jones & Cohen 2005), not only the twitch site's drive")
     ap.add_argument("--inject-key", default=None,
                     help="trap test (docs/results/2026-12-13-frustration-twitch.md): after --inject-every seconds of "
-                         "play (HUD drawn) in which the agent did not press this key itself, send it through the "
-                         "executor as an environment event (never one of the model's tokens), e.g. T opens chat; "
-                         "the trap ends at the agent's own Esc or Enter (logged: trap_end)")
+                         "play (HUD drawn, no chat of the agent's own open), send it through the executor as an "
+                         "environment event (never one of the model's tokens), e.g. T opens chat; the trap ends at "
+                         "the agent's own Esc or Enter (logged: trap_end). The agent's own press of the key in play "
+                         "is logged (own_open) and pauses the clock until its Esc/Enter or --trap-timeout")
     ap.add_argument("--inject-every", type=float, default=180.0)
     ap.add_argument("--trap-timeout", type=float, default=120.0,
                     help="an unescaped trap is closed with an injected Esc after this many seconds (logged as a "
@@ -393,6 +394,7 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "probes"))
         from menu_share import in_world
     play_s, trap, n_traps, inj_clock = 0.0, None, 0, time.perf_counter()
+    own_open, n_own = None, 0  # the agent's own chat: (id, opened at) while open
 
     def play(act: Action, ftime: float) -> None:
         if pipelined:
@@ -480,14 +482,24 @@ def main():
                 _fire, tired_ = twitch.end_decision(used, now_ - last_decision, charge=trapped, scale=scale)
                 tired = [col_name[c] for c in tired_]
                 last_decision = now_
-            inj = trap_end = None
+            inj = trap_end = own_start = own_end = None
             if a.inject_key:  # the trap test: an environment event, never one of the model's tokens
                 now_i = time.perf_counter()
                 dt_i, inj_clock = now_i - inj_clock, now_i
                 own = {k_ for s_ in action.steps for k_ in s_}
                 if trap is None:
-                    if a.inject_key in own:
-                        play_s = 0.0  # the agent pressed it itself
+                    # The agent's own chat is not play and does not restart the clock (arms with energy in the
+                    # actor type T every few seconds: restarting gave them one trap in two hours, 2026-12-14).
+                    if own_open is not None:
+                        out_ = sorted(own & {"Esc", "Enter"})
+                        if out_ or time.time() - own_open[1] > a.trap_timeout:
+                            own_end = {"id": own_open[0], "seconds": round(time.time() - own_open[1], 2),
+                                       "key": out_[0] if out_ else "timeout"}
+                            own_open = None
+                    elif a.inject_key in own and in_world(frame):
+                        n_own += 1
+                        own_open = (n_own, time.time())
+                        own_start = n_own
                     elif in_world(frame):
                         play_s += dt_i
                         if play_s >= a.inject_every:
@@ -538,6 +550,10 @@ def main():
                     row["trap"] = trap["id"]
                 if trap_end is not None:
                     row["trap_end"] = trap_end
+                if own_start is not None:
+                    row["own_open"] = own_start  # the agent opened chat itself (the willful counterpart of a trap)
+                if own_end is not None:
+                    row["own_end"] = own_end  # id, seconds, key (Esc/Enter, or timeout: no longer counted)
             if twitch is not None:
                 row["twitched"] = twitched  # keys this decision pressed because their column fired
                 row["tired"] = tired  # keys the next decision cannot press (held past --twitch-hold-s)
