@@ -538,6 +538,10 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       layer at once: do a frame's neighbours (other runs, or > 1 min apart) share its label, and are
       death screens differing only in water/hearts closer than ones differing in the highlighted button? Probe form (K actions + slots, empowerment_check.py)
       stays as the fallback and the cross-check. Build while the runs go.
+      Validity (user, 2026-12-14): a 2 h model should predict well enough, especially on changed screens,
+      so the gate should open on nearly every trained model. Log the gate's open share (turns and cells,
+      changed vs still screens) per run. A run where it stayed shut never ran empowerment: report it as
+      invalid (a no-op, the same as the base combo), never as "empowerment does not help".
 - [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
       the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
       if at least one probe shows a loss when it is gone: every probe in `tools/probes/` (agency,
