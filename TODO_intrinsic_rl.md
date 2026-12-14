@@ -506,7 +506,8 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       if at least one probe shows a loss when it is gone: every probe in `tools/probes/` (agency,
       coverage, empowerment, interest, repertoire, trait, world model, context use, recurrence,
       self-critic, thought influence, concept direction, circuit graph, layer diversity, spectrum, energy
-      site, LoRA drift, noise floor, menu share) plus the run metrics (still-screen time, trap escape
+      site, LoRA drift, noise floor, menu share, action effect on the screen, empowerment through the slot
+      tether) plus the run metrics (still-screen time, trap escape
       time, health). Nothing kept on assumption; slow (likely > 42 h), but worth it.
 
 ## Next PR: longer time horizons (user, 2026-12-14)
