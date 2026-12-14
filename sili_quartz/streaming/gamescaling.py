@@ -233,6 +233,41 @@ def action_prefix_state(s: str) -> str | None:
     return "done" if ACTION_END.startswith("<" + tag) else None
 
 
+def mouse_force_token(gtext: str, targets: dict[int, str], strings: list[str], logits) -> int | None:
+    """A mouse twitch written as the model's own tokens: the allowed token (finite logit) that moves the
+    action text toward the mouse field values in `targets` ({0: "100"} for X, {1: "-100"} for Y), the
+    model's most likely one among those that fit; None outside a targeted field or if none fits.
+    gtext: the vocab strings sampled so far (after the '<|action_start|' prefill)."""
+    import math
+
+    def best(fits) -> int | None:
+        cand = [i for i, s in enumerate(strings) if math.isfinite(float(logits[i])) and fits(s)]
+        return max(cand, key=lambda i: float(logits[i])) if cand else None
+
+    if gtext == "":  # the '>' that opens the action, possibly merged with X's sign (">-")
+        if 0 not in targets:
+            return None
+        return best(lambda s: s.startswith(">") and len(s) > 0 and targets[0].startswith(s[1:]))
+    head = gtext[1:]
+    if ";" in head:
+        return None
+    nums = head.split()
+    new = head == "" or head.endswith(" ")
+    idx = len(nums) if new else len(nums) - 1
+    partial = "" if new else nums[-1]
+    if idx not in targets:
+        return None
+    t = targets[idx]
+    if partial == t:  # the value is written: close the number (a space), nothing more
+        return best(lambda s: s != "" and s.strip() == "")
+    def extends(s: str) -> bool:  # more characters of the value: leading spaces only before it starts,
+        body = s.strip(" ")       # none inside or after (the closing space is its own step above)
+        return (body != "" and " " not in body and s.endswith(body) and (new or s.startswith(body))
+                and t.startswith(partial + body))
+
+    return best(extends)
+
+
 class ActionGrammar:
     """Masks the action vocabulary so every sampled completion parses: a
     token is allowed if the text stays a prefix of a valid action. Sampling
@@ -353,6 +388,7 @@ class GameScalingPolicy:
         self.temperature = temperature
         self.logit_post = None  # callable(logits) -> logits before sampling, e.g. output energy
         self.twitch = None  # sili_quartz.rl.twitch.Twitch: output energy as twitches (fired / exhausted keys)
+        self.mouse_targets: dict[int, str] = {}  # mouse twitches to write this decision: {0: X, 1: Y} values
         self.grammar = None  # ActionGrammar: sample only completions that parse
         self.max_new_tokens = max_new_tokens or (2048 if reasoning else 64)
         self.generator = generator
@@ -472,6 +508,9 @@ class GameScalingPolicy:
         forced = None
         if self.twitch is not None:  # exhausted keys masked; a fired key taken where the grammar allows it
             logits, forced = self.twitch.adjust(logits)
+        if self.mouse_targets and self.grammar is not None:  # a mouse twitch, written as the model's tokens
+            m_ = mouse_force_token(gtext, self.mouse_targets, self.grammar.strings, logits)
+            forced = m_ if m_ is not None else forced
         if self.temperature > 0:
             logp = (logits.float() / self.temperature).log_softmax(-1)
             idx = int(torch.multinomial(logp.exp(), 1, generator=self.generator)) if forced is None else forced

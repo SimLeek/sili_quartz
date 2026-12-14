@@ -266,8 +266,9 @@ def main():
     ap.add_argument("--twitch-mouse", type=float, default=0.0,
                     help="with --twitch-rate: four more twitch columns (+X, -X, +Y, -Y), each fire moving the mouse "
                          "this far in thousandths of the screen (100 = 10%%, above a Minecraft button's height, 76), "
-                         "so twitches can aim too (keys alone cannot reach a button). Applied after sampling, not "
-                         "credited as the model's tokens; the next frames show the effect (reafference). 0 = off")
+                         "so twitches can aim too (keys alone cannot reach a button). The sampler writes the move as "
+                         "the action's X or Y with the model's own log-probabilities, so the learner credits it as the "
+                         "agent's own movement, as a key twitch's token is (logged: mouse_twitch). 0 = off")
     ap.add_argument("--sim-death-screen", type=Path, default=None,
                     help="test without the game: this death-screen screenshot stands in for robonet "
                          "(sili_quartz/streaming/sim_screen.py); the run stops at respawn (logged: respawn)")
@@ -465,6 +466,10 @@ def main():
             frame_time = time.perf_counter()
             frame = Image.fromarray(client.frame)
             frame_age = time.time() - client.frame_time
+            if twitch is not None and a.twitch_mouse:  # fired mouse columns: X/Y values the sampler writes
+                tx = sum(ux for nm, (ux, _) in MOUSE_COLS.items() if key_col[nm] in twitch.pending)
+                ty = sum(uy for nm, (_, uy) in MOUSE_COLS.items() if key_col[nm] in twitch.pending)
+                policy.mouse_targets = {i: str(int(v * a.twitch_mouse)) for i, v in ((0, tx), (1, ty)) if v}
             action, completion = policy.act(frame)
             compute_est = 0.8 * compute_est + 0.2 * policy.last_seconds
             twitched = tired = mouse_twitch = None
@@ -491,19 +496,18 @@ def main():
                         if k_ in key_col:
                             used[key_col[k_]] = used.get(key_col[k_], 0.0) + 1.0 / len(action.steps)
                 if a.twitch_mouse:
-                    mx, my, mz = action.mouse
+                    mx, my, _mz = action.mouse
                     for name, (ux, uy) in MOUSE_COLS.items():  # use: the model moved this way by half a twitch
                         if ux * mx + uy * my >= a.twitch_mouse / 2:
                             used[key_col[name]] = 1.0
-                    fired = [name for name in MOUSE_COLS if key_col[name] in twitch.pending]
-                    if fired:
-                        dx = a.twitch_mouse * sum(MOUSE_COLS[nm][0] for nm in fired)
-                        dy = a.twitch_mouse * sum(MOUSE_COLS[nm][1] for nm in fired)
-                        action.mouse = (mx + dx, my + dy, mz)
-                        mouse_twitch = [dx, dy]
-                        for nm in fired:
-                            twitch.pending.discard(key_col[nm])
-                            twitch.forced.append(key_col[nm])
+                    if policy.mouse_targets:  # the sampler wrote the twitch as X/Y: the fires are spent
+                        got = {i: v for i, v in policy.mouse_targets.items() if float(v) == (mx, my)[i]}
+                        if got:
+                            mouse_twitch = [float(got.get(0, 0)), float(got.get(1, 0))]
+                        for name, (ux, uy) in MOUSE_COLS.items():
+                            if key_col[name] in twitch.pending and (0 if ux else 1) in got:
+                                twitch.pending.discard(key_col[name])
+                                twitch.forced.append(key_col[name])
                 twitched = [col_name[c] for c in twitch.forced]
                 trapped = True
                 if a.twitch_gate == "model":
@@ -607,7 +611,7 @@ def main():
                 if a.twitch_gate == "model":
                     row["trapped"] = trapped
                 if mouse_twitch is not None:
-                    row["mouse_twitch"] = mouse_twitch  # added to this decision's mouse move (not its tokens)
+                    row["mouse_twitch"] = mouse_twitch  # [X, Y] this decision wrote because a mouse column fired
                 if a.twitch_gate in ("frustration", "lc") or a.tonic:
                     row["twitch_scale"] = round(scale, 4)
                     if twitched and bursts is not None:
