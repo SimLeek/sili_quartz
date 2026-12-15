@@ -1,7 +1,12 @@
 """Trap ranking with actions as the actor takes them: does each empowerment reward rank the actions in a trap
 state the right way round, when "same action" and "same state" must be similarities? GPU.
 
-    python tools/probes/trap_ranking2.py --death IMG --world IMG --calib RUN --pool RUN [--pool RUN] \
+History (user 2026-12-15): the history form ranked the trap's actions at or below chance with similarity
+matching (docs/results/2026-12-15-trap-ranking.md), and a live run's bank is too thin in any one trap to
+feed it. Kept to check back on later; the prediction form and the policy live on in
+tools/probes/trap_ranking.py, whose sim helpers this file imports.
+
+    python history/tools/probes/trap_ranking2.py --death IMG --world IMG --calib RUN --pool RUN [--pool RUN] \
         [--checkpoint CK] --out r.jsonl
 
 Follows trap_ranking.py (same simulated death screen, ground truth, trap paths and gain g; user 2026-12-15),
@@ -37,9 +42,10 @@ import numpy as np
 import torch
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_ROOT = Path(__file__).resolve().parents[3]  # history/tools/probes -> repo root
+sys.path.insert(0, str(_ROOT))
+sys.path.insert(0, str(_ROOT / "examples"))
+sys.path.insert(0, str(_ROOT / "tools" / "probes"))
 
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 from trap_ranking import PATHS, STATES, actions, gain, on_path, play, sim_at, thumb  # noqa: E402

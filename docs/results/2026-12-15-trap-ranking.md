@@ -3,6 +3,8 @@
 Offline probe on the simulated death screen (`sili_quartz/streaming/sim_screen.py`).
 No Minecraft or robonet involved, so the 2026-12-15 control-loss bug does not touch it.
 Data: Bee `~/results_data/trap_ranking.jsonl` (v1), `~/results_data/trap_ranking2.jsonl` (v2).
+Code: v2 with the history arms is `history/tools/probes/trap_ranking2.py` (parked, user 2026-12-15);
+`tools/probes/trap_ranking.py` now runs v2's action pool with the prediction form and policy only.
 
 ## Measures
 

@@ -569,6 +569,11 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       below): on death-screen stretches (the state is known from the death text, no neighbours needed), how
       often the agent retakes an action that changed nothing earlier in the stretch, against its own action
       frequencies in that stretch drawn with replacement.
+      Result (2026-12-15, docs/results/2026-12-15-trap-ranking.md): the prediction form ranks the trap's
+      actions above chance on both paths at every checkpoint (g 1.4-2.1 of a 2.6 ceiling); the history form
+      with similarity matching is at or below chance for every state reading, and a run's bank is too thin
+      in any one trap to feed it. History parked in history/tools/probes/trap_ranking2.py to check back on
+      (user 2026-12-15); the empowerment arm is the prediction form.
       Validity: a run whose estimator has g about 1 on the trap states never ran empowerment: report it as
       invalid (a no-op, the same as the base combo), never as "empowerment does not help". Log g per run.
 - [ ] Surprise as an addition to the effect reward (user, 2026-12-14: effect AND surprise, not or).

@@ -1,6 +1,7 @@
 """Does an empowerment estimator rank the actions in a trap state the right way round? GPU.
 
-    python tools/probes/trap_ranking.py --death IMG --world IMG --calib RUN [--checkpoint CK] --out r.jsonl
+    python tools/probes/trap_ranking.py --death IMG --world IMG --calib RUN --pool RUN [--pool RUN] \
+        [--checkpoint CK] --out r.jsonl
 
 The gate the trap law needs (bend_proofs/empowered_escape, TODO_intrinsic_rl.md, user 2026-12-15): in a
 state with A actions, e of which change the screen, an explorer that keeps the actions its reward rates
@@ -11,6 +12,8 @@ over the trap's steps for the whole trap. g > 1 exactly when TPR > FPR; a perfec
 Ground truth from the simulated death screen (sili_quartz/streaming/sim_screen.py), which can be reset:
 every action of a fixed set is played from the same state, and "effective" = the frame differs from the
 state's own frame, or the agent respawned (then the next frame is --world, a real post-respawn frame).
+Actions per test state: 83 canonical ones (idle, 8 moves, each key held) plus --sampled actions drawn from
+the --pool runs' own logs (continuous mouse moves, several keys over 6 steps), as the actor takes them.
 Two trap paths: keyboard (start --Tab--> Respawn focused --Enter/Space--> world) and mouse (cursor above
 Respawn --down--> hovering --LB--> world).
 
@@ -22,10 +25,10 @@ Estimators, each a reward per (state, action) from the real next frame:
   copy) covaries positively with the real change (s > 0); the derived gate (empowered_escape law
   `snr_gain`): cells taken in order of s / v while each still raises the summed SNR S^2 / V, i.e. while
   2 S s V + s^2 V > S^2 v (S, V: the totals so far); and, for comparison, cells where the tether beats copy.
-- hist_<layer> / hist_pixels: the history form. A bank of visits to random simulated states (cursor
-  anywhere, either focus), one uniform-random action each, with the real change. For a test state, its
-  --k nearest bank visits by the state reading; reward = log of the kernel density of the real change
-  among those visits with the same action, minus among all of them.
+Also per state, right_gain: the share of the right action(s) (those that advance the trap) among the
+actions rated above the state's mean, over their share among all actions. g counts any screen change.
+The history form (a bank of logged visits instead of a prediction) is in
+history/tools/probes/trap_ranking2.py: at or below chance (docs/results/2026-12-15-trap-ranking.md).
 - policy: log p of each action's tokens, the policy's own preference. Untrained for empowerment, so a
   baseline to compare after the empowerment arms, not a gate.
 """
@@ -112,6 +115,16 @@ def gain(r: np.ndarray, eff: np.ndarray) -> dict:
     return {"A": A, "e": e, "tpr": round(tpr, 4), "fpr": round(fpr, 4), "g": round(tpr / den, 4) if den > 0 else None}
 
 
+def right_gain(r: np.ndarray, right: np.ndarray):
+    """Share of the right actions among those rated above the state's mean, over their share among all."""
+    if not right.any():
+        return None
+    hi = r > r.mean()
+    if not hi.any():
+        return 0.0
+    return round(float((right & hi).sum() / hi.sum()) / float(right.mean()), 4)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--death", type=Path, required=True, help="death screen screenshot (sim base)")
@@ -123,10 +136,8 @@ def main() -> None:
     ap.add_argument("--tether-chunk", type=int, default=4)
     ap.add_argument("--query-pool", type=int, default=QUERY_POOL)
     ap.add_argument("--window", type=int, default=3, help="turns per context: window - 1 idle turns on the same screen")
-    ap.add_argument("--layers", default="3,10,18")
-    ap.add_argument("--bank-states", type=int, default=150)
-    ap.add_argument("--bank-visits", type=int, default=3000)
-    ap.add_argument("--k", type=int, default=600)
+    ap.add_argument("--pool", type=Path, action="append", required=True, help="runs whose logged actions are sampled")
+    ap.add_argument("--sampled", type=int, default=120, help="logged actions added to the canonical ones per state")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
@@ -143,7 +154,6 @@ def main() -> None:
         load_checkpoint(model, a.checkpoint)
     query = QuerySlots(model, tok, a.query_pool)
     image_id = model.config.image_token_id
-    layers = [int(v) for v in a.layers.split(",")]
     world = Image.open(a.world).convert("RGB").resize((640, 360))
     grids: dict = {}
 
@@ -233,68 +243,30 @@ def main() -> None:
     # the action tags are plain text (several tokens); find them by their "action" + "_start" / "_end" + "|" pairs
     start_pair = tok.encode("<|action_start|>", add_special_tokens=False)[2:4]
     end_pair = tok.encode("<|action_end|>", add_special_tokens=False)[3:5]
-    acts = actions()
-    act_ids = {t: j for j, t in enumerate(acts)}
+    canon = actions()
     idle = action_text()
+    # the action pool: logged actions of the --pool runs (no thoughts), as the model sees them
+    pool = []
+    for run in a.pool:
+        for r in read_rows(run / "actor.jsonl", run / "replay"):
+            if r.get("parsed") and not r.get("think_text"):
+                pool.append(assistant_content(r))
+    pool = list(dict.fromkeys(pool))
 
-    def state_reading(img):
-        """Hidden state at the end of the user turn (generation prompt), chosen layers; window - 1 idle turns."""
-        inp = render([(img, idle)] * (a.window - 1) + [(img, None)], tail=False, gen=True)
-        hs = model(**inp, output_hidden_states=True, logits_to_keep=1).hidden_states
-        return {L: hs[L][0, -1].float().cpu().numpy() for L in layers}
-
-    # 2. the bank: visits to random simulated states, one random action each, with the real change
-    with torch.no_grad():
-        bank_states = []
-        for _ in range(a.bank_states):
-            sim = sim_at(a.death, rng.random(), rng.random(), rng.choice([None, 0, 1]))
-            img = Image.fromarray(sim.frame)
-            bank_states.append((sim, state_reading(img), thumb(sim.frame)))
-        visits = []
-        for _ in range(a.bank_visits):
-            si = rng.randrange(len(bank_states))
-            t = rng.choice(acts)
-            s_ = play(bank_states[si][0], t)
-            nxt = thumb(np.asarray(world)) if s_.done else thumb(s_.frame)
-            visits.append((si, act_ids[t], nxt - bank_states[si][2]))
-    bank_d = np.stack([d for _, _, d in visits])
-    bank_a = np.array([j for _, j, _ in visits])
-    bank_si = np.array([si for si, _, _ in visits])
-    sub = bank_d[rng.sample(range(len(bank_d)), min(500, len(bank_d)))]
-    sq = (sub * sub).sum(1)
-    dist = np.sqrt(np.maximum(sq[:, None] + sq[None] - 2 * sub @ sub.T, 0.0))
-    bw = float(np.median(dist[dist > 1e-6])) if (dist > 1e-6).any() else 1.0  # most actions change nothing
-
-    def kde(x, D):
-        return float(np.mean(np.exp(-np.sum((D - x) ** 2, axis=1) / (2 * bw * bw)))) + 1e-12
-
-    def hist_rewards(reading_of, test_reading, deltas):
-        R0 = np.stack([reading_of(bs) for bs in bank_states])
-        R, q = R0 - R0.mean(0), test_reading - R0.mean(0)
-        sim_ = (R @ q) / (np.linalg.norm(R, axis=1) * np.linalg.norm(q) + 1e-8)
-        order = np.argsort(-sim_[bank_si], kind="stable")[:a.k]  # visits ranked by their state's similarity
-        out, missing = np.zeros(len(acts)), 0
-        for j, d in enumerate(deltas):
-            same = order[bank_a[order] == j]
-            if len(same) == 0:
-                missing += 1
-                continue
-            out[j] = math.log(kde(d, bank_d[same])) - math.log(kde(d, bank_d[order]))
-        return out, missing
-
-    # 3. test states
+    # 2. test states
     results = {}
     with torch.no_grad():
         for name, x, y, focus in STATES:
             sim = sim_at(a.death, x, y, focus)
             now = Image.fromarray(sim.frame)
+            acts = canon + rng.sample(pool, min(a.sampled, len(pool)))
             nexts, eff, right = [], [], []
             for t in acts:
                 s_ = play(sim, t)
                 nexts.append(world if s_.done else Image.fromarray(s_.frame))
                 eff.append(s_.done or not np.array_equal(s_.frame, sim.frame))
                 right.append(on_path(name, s_))
-            eff = np.array(eff)
+            eff, right = np.array(eff), np.array(right)
             # tether predictions and policy log p, one forward per action
             hist = [(now, idle)] * (a.window - 1)
             preds, logp = [], []
@@ -310,23 +282,17 @@ def main() -> None:
                 logp.append(float(sum(lg[i - st - 1, ids[i]] for i in range(st + 1, en + 1))))
             P = torch.stack(preds)  # (A, cells, d)
             T = torch.stack([target(im) for im in nexts])
-            row = {"state": name, "A": len(acts), "e": int(eff.sum()), "right": [acts[j] for j in np.flatnonzero(right)]}
+            row = {"state": name, "A": len(acts), "e": int(eff.sum()), "right": int(right.sum()),
+                   "right_canonical": [acts[j] for j in np.flatnonzero(right[:len(canon)])]}
             for wname, w in weights.items():
                 # log N(T_a | P_b) up to a constant, weighted per cell/dim
                 wv = (w / v.clamp(min=1e-12))[None]
                 ll = -0.5 * (T.pow(2) * wv).sum((1, 2))[:, None] + torch.einsum("acd,bcd->ab", T, wv * P) \
                      - 0.5 * (wv * P.pow(2)).sum((1, 2))[None]
                 r = (ll.diagonal() - (torch.logsumexp(ll, 1) - math.log(len(acts)))).cpu().numpy()
-                row[f"tether_{wname}"] = gain(r, eff)
-            reading = state_reading(now)
-            deltas = [thumb(np.asarray(im)) - thumb(sim.frame) for im in nexts]
-            for L in layers:
-                r, miss = hist_rewards(lambda bs, L=L: bs[1][L], reading[L], deltas)
-                row[f"hist_L{L}"] = {**gain(r, eff), "no_same_action": miss}
-            r, miss = hist_rewards(lambda bs: bs[2], thumb(sim.frame), deltas)
-            row["hist_pixels"] = {**gain(r, eff), "no_same_action": miss}
+                row[f"tether_{wname}"] = {**gain(r, eff), "right_gain": right_gain(r, right)}
             lp = np.array(logp)
-            row["policy"] = gain(lp, eff)
+            row["policy"] = {**gain(lp, eff), "right_gain": right_gain(lp, right)}
             row["policy_right_rank"] = [int((lp > lp[j]).sum()) + 1 for j in np.flatnonzero(right)]
             row["policy_right_mass"] = round(float(np.exp(lp[right] - np.logaddexp.reduce(lp)).sum()), 5) if any(right) else None
             results[name] = row
@@ -334,12 +300,13 @@ def main() -> None:
             with open(a.out, "a") as fh:
                 fh.write(json.dumps(row) + "\n")
 
-    est = [k for k in results["start"] if k.startswith(("tether_", "hist_")) or k == "policy"]
+    est = [k for k in results["start"] if k.startswith("tether_") or k == "policy"]
     for path, steps in PATHS.items():
         trap = {"path": path, "steps": steps}
         for k in est:
-            gs = [results[s_][k]["g"] for s_ in steps]
-            trap[k] = round(math.prod(gs), 4) if all(g is not None for g in gs) else None
+            for metric in ("g", "right_gain"):
+                gs = [results[s_][k][metric] for s_ in steps]
+                trap[f"{k}:{metric}"] = round(math.prod(gs), 4) if all(g is not None for g in gs) else None
         print(json.dumps(trap), flush=True)
         with open(a.out, "a") as fh:
             fh.write(json.dumps(trap) + "\n")
