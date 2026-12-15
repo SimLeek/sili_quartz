@@ -230,6 +230,9 @@ def main() -> None:
     with open(a.out, "a") as fh:
         fh.write(json.dumps(head) + "\n")
 
+    # the action tags are plain text (several tokens); find them by their "action" + "_start" / "_end" + "|" pairs
+    start_pair = tok.encode("<|action_start|>", add_special_tokens=False)[2:4]
+    end_pair = tok.encode("<|action_end|>", add_special_tokens=False)[3:5]
     acts = actions()
     act_ids = {t: j for j, t in enumerate(acts)}
     idle = action_text()
@@ -298,8 +301,8 @@ def main() -> None:
             for t in acts:
                 inp = render(hist + [(now, t)], tail=True)
                 ids = inp["input_ids"][0].tolist()
-                st = max(i for i, v_ in enumerate(ids) if v_ == tok.convert_tokens_to_ids("<|action_start|>"))
-                en = st + 1 + next(i for i, v_ in enumerate(ids[st + 1:]) if v_ == tok.convert_tokens_to_ids("<|action_end|>"))
+                st = max(i for i in range(len(ids) - 1) if ids[i:i + 2] == start_pair)  # "action", "_start"
+                en = next(i for i in range(st, len(ids) - 1) if ids[i:i + 2] == end_pair) + 1  # "_end", "|"
                 out = model(**inp, output_hidden_states=True, logits_to_keep=len(ids) - st)
                 sa, sb = query.slot_runs(ids)[-1]
                 preds.append(column(out.hidden_states, sa, sb))
