@@ -519,14 +519,19 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       pointwise term, log p(change | state, action) / p(change | state) (the per-sample KSG term, whose
       mean over actions is the CMI). Arms after the `TRAP_OUT*` batch: the best combo so far (already
       run, the baseline) plus `--reward ...,empower` with each state arm below.
-      Tried before as arm A2 / `--reward empower` (now in history/, with the chunk tether): no use then
-      because prediction was worse than copy. Gate with no tuned threshold: count only cells (or turns)
-      where the tether about meets or beats copy on recent held-out frames: error <= copy's error + the
-      energy floor (on a still frame copy is exact, and energy's perturbation keeps even a perfect
-      predictor above it; the floor is the tether's own error on still cells, measured, not set). sigma2
-      from those same frames,
-      not from the replay it trained on (in Nov sigma2 came from its own replay, so a poor world model still
-      claimed control).
+      Tried before as arm A2 / `--reward empower` (now in history/, with the chunk tether).
+      Gate (user, 2026-12-15): not prediction quality. "Beats copy" was an arbitrary line; a predictor can
+      be worse than copy and still rank actions right, or beat copy by predicting copy and rank nothing.
+      What the trap law needs is that, within a state, the reward rates the effective actions above the
+      ineffective ones. Per trap step with A actions, e effective: an explorer that keeps what its reward
+      rates effective picks the right action with probability TPR / (e TPR + (A - e) FPR), against 1/A
+      for uniform twitches, a gain g = TPR / (rho TPR + (1 - rho) FPR) per step (rho = e / A), g^L over the
+      trap. g > 1 exactly when TPR > FPR; a perfect estimator gives g = A / e = m, the law's m^L. TPR / FPR:
+      the share of effective / ineffective actions in that state whose reward is above the state's mean.
+      Effective = changes the screen against a no-op from the same state (so water and hearts, which change
+      anyway, do not count). Measured on counterfactual action sets, every action from the same state:
+      the simulated death screen (PROBE_stuck's harness), plain and with the button highlighted, and other
+      states that can be reset. The twitch floor keeps a missed right action reachable, at the uniform rate.
       Preferred form (user, 2026-12-14): from the logged history, not probes. Moments recur (any death
       screen frame is close to any other in the model, a lake view to a lake view), so other actions taken
       in nearby states, with their real next frames, are the counterfactuals; energy and twitches make that
@@ -541,18 +546,18 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       hearts); (c) bisimulation (Zhang et al. 2021, deep bisimulation for control): states are close when
       they lead to the same rewards and similar next states. Not the depth-column averages: the tether
       ties them to the next input, so they are the predicted input, not the situation. Before the arms,
-      offline on labelled trap-run frames (death screen, highlighted button, menus, chat, world), every
-      layer at once: do a frame's neighbours (other runs, or > 1 min apart) share its label, and are
-      death screens differing only in water/hearts closer than ones differing in the highlighted button? In
-      the same pass, with the same neighbours, on the finished trap runs: the repeat rate. In recurring
-      states (neighbours > 1 min apart), how often does the agent retake an action it already took there
-      that changed nothing (`action_effect.py`'s change), against a uniform draw with replacement? Near
-      the uniform rate = nothing remembers "tried this here" (room for the surprise addition below). Probe form (K actions + slots, empowerment_check.py)
-      stays as the fallback and the cross-check. Build while the runs go.
-      Validity (user, 2026-12-14): a 2 h model should predict well enough, especially on changed screens,
-      so the gate should open on nearly every trained model. Log the gate's open share (turns and cells,
-      changed vs still screens) per run. A run where it stayed shut never ran empowerment: report it as
-      invalid (a no-op, the same as the base combo), never as "empowerment does not help".
+      one probe on the counterfactual sets above: g per state for each state arm (and the probe form,
+      empowerment_check.py), and g^L for the death-screen trap. Not label purity of neighbours
+      (`state_neighbors.py`, 2026-12-14): it scored whole-vector similarity against pixel-defined labels,
+      not the reward, and a highlight that is a few hundred pixels of a frame, or a small sub-network that
+      drives the action, does not show in it (user, 2026-12-15). Same probe, policy side: the death frame
+      with and without the highlight pasted in, change in log p(click / Enter / Space). It reads outputs, so
+      any sub-network that already acts on the highlight shows up. Repeat rate (for the surprise addition
+      below): on death-screen stretches (the state is known from the death text, no neighbours needed), how
+      often the agent retakes an action that changed nothing earlier in the stretch, against its own action
+      frequencies in that stretch drawn with replacement.
+      Validity: a run whose estimator has g about 1 on the trap states never ran empowerment: report it as
+      invalid (a no-op, the same as the base combo), never as "empowerment does not help". Log g per run.
 - [ ] Surprise as an addition to the effect reward (user, 2026-12-14: effect AND surprise, not or).
       `empowered_escape` law 4: rewarding the surprise of the action just taken turns the effect-trained
       explorer's draw with replacement among the e effective actions into trying each once, at best a

@@ -42,8 +42,10 @@ count or episodic novelty falls with each visit. A term that decays geometricall
 total (`../escape_drive` law `geo_sum`), so it cannot be the part that holds the escape. That is the same
 reason frustration alone cannot. The effect itself is a property of the screen's dynamics,
 I(action; next input | state), and stays positive under a perfect predictor however often the state
-recurs. This is also why the gate is "the tether meets or beats copy" and not "the tether is still
-surprised".
+recurs. The estimator's gate follows from the same law, not from prediction quality: if within a trap
+state its reward rates effective actions above ineffective ones with rates TPR and FPR, the explorer's
+pick succeeds with probability TPR / (e TPR + (A - e) FPR) instead of 1/A, a gain g per step and g^L per
+trap. It helps exactly when TPR > FPR; a perfect ranking gives g = m.
 
 **What the surprise addition can add (law 4).** Rewarding the surprise of the action just taken makes the
 policy try (state, action) pairs whose outcome it has not learned yet, and stop once it has. That is
