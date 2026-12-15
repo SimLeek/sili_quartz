@@ -510,8 +510,15 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       screen's cursor are real control. K forwards per reading, so the learner GPU every N turns, into
       drive.json as frustration and lc_scale are.
 - [ ] Prediction-gated empowerment as an RL reward, the next addition after the current runs (user,
-      2026-12-14): a way to long-term behaviour and out of traps through RL, not through BPTT. Arms after
-      the `TRAP_OUT*` batch: the best combo so far with and without `--reward ...,empower`.
+      2026-12-14): a way to long-term behaviour and out of traps through RL, not through BPTT. Needed, by
+      `bend_proofs/empowered_escape`: in an L-step trap where a wrong pick undoes progress, uniform
+      twitches wait >= (e m)^L picks and an explorer that keeps the actions that changed the screen waits
+      <= L e^L (m = actions per effective one). The reward must be per action, local in time, and must not
+      decay with visits; surprise and novelty decay in a recurring trap, the action's effect does not. So
+      the question is which estimator (user, 2026-12-14), not whether. The reward per turn is the action's
+      pointwise term, log p(change | state, action) / p(change | state) (the per-sample KSG term, whose
+      mean over actions is the CMI). Arms after the `TRAP_OUT*` batch: the best combo so far (already
+      run, the baseline) plus `--reward ...,empower` with each state arm below.
       Tried before as arm A2 / `--reward empower` (now in history/, with the chunk tether): no use then
       because prediction was worse than copy. Gate with no tuned threshold: count only cells (or turns)
       where the tether about meets or beats copy on recent held-out frames: error <= copy's error + the
