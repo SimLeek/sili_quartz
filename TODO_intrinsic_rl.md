@@ -532,6 +532,9 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       anyway, do not count). Measured on counterfactual action sets, every action from the same state:
       the simulated death screen (PROBE_stuck's harness), plain and with the button highlighted, and other
       states that can be reset. The twitch floor keeps a missed right action reachable, at the uniform rate.
+      Which predicted cells to count (law 5, `snr_gain`): a cell with signal b (its predicted change
+      covarying with the real one) and error variance w joins the summed reward iff 2abV + b^2 V > a^2 w
+      (a, V: the set's totals). A threshold far below beating copy; b <= 0 cells never count.
       Preferred form (user, 2026-12-14): from the logged history, not probes. Moments recur (any death
       screen frame is close to any other in the model, a lake view to a lake view), so other actions taken
       in nearby states, with their real next frames, are the counterfactuals; energy and twitches make that
@@ -552,7 +555,10 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       not the reward, and a highlight that is a few hundred pixels of a frame, or a small sub-network that
       drives the action, does not show in it (user, 2026-12-15). Same probe, policy side: the death frame
       with and without the highlight pasted in, change in log p(click / Enter / Space). It reads outputs, so
-      any sub-network that already acts on the highlight shows up. Repeat rate (for the surprise addition
+      any sub-network that already acts on the highlight shows up. Untrained for empowerment it is only
+      the baseline (user, 2026-12-15: expect nothing before an arm trains on it); rerun on the arms'
+      checkpoints. Built: `tools/probes/trap_ranking.py`, queued as PROBE_trap_ranking after the
+      `TRAP_OUT*` batch. Repeat rate (for the surprise addition
       below): on death-screen stretches (the state is known from the death text, no neighbours needed), how
       often the agent retakes an action that changed nothing earlier in the stretch, against its own action
       frequencies in that stretch drawn with replacement.
