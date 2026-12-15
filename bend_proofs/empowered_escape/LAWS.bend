@@ -65,3 +65,26 @@ def Tri(n: Nat) -> Nat:
 law no_repeat:
   for +n: Nat
   {Nat.add(Tri(n), Tri(n)) == Nat.mul(n, 1n+n) : Nat}
+
+# --- when to gate the prediction (user, 2026-12-15) -----------------------------------------------------
+
+# The probe-form reward sums, over the predicted cells, how well each action's predicted change matches the
+# real one. Cell c adds signal s_c (the covariance of its predicted change with the real change) and noise
+# v_c (its error variance); for Gaussian noise the reward ranks effective over ineffective actions better
+# as the summed SNR S^2 / V grows (ranking error Phi(-S / sqrt(2V))), which raises the trap gain g.
+# Law 5a: (a + b)^2 = a^2 + ((a + a) b + b^2).
+law sq_expand:
+  for +a: Nat
+  for +b: Nat
+  {Nat.mul(Nat.add(a, b), Nat.add(a, b)) == Nat.add(Nat.mul(a, a), Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b))) : Nat}
+
+# Law 5: (a + b)^2 V = a^2 V + (2 a b + b^2) V. So a cell (b, w) joins a set (a, V) for the better iff
+# (a + b)^2 / (V + w) > a^2 / V, iff 2 a b V + b^2 V > a^2 w (a^2 V cancels). The gate is that
+# inequality, not "the cell beats copy": a cell with b > 0 is worth adding whenever its own b / w is
+# above about a / (2 V), half the set's signal per unit noise, however far its error is above copy's.
+# A cell with b <= 0 (its predicted change does not follow the real one) never is.
+law snr_gain:
+  for +a: Nat
+  for +b: Nat
+  for +V: Nat
+  {Nat.mul(Nat.mul(Nat.add(a, b), Nat.add(a, b)), V) == Nat.add(Nat.mul(Nat.mul(a, a), V), Nat.mul(Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b)), V)) : Nat}

@@ -59,3 +59,26 @@ def Laws.no_repeat(n):
       %Arith.mul_succ_r_sym(p, 1n+p) : {Nat.add(1n+p, Nat.add(1n+p, Nat.mul(p, 1n+p))) == Nat.add(1n+1n+p, _) : Nat}
       %Arith.add_succ_r_sym(p, Nat.add(p, Nat.mul(p, 1n+p))) : {1n+_ == Nat.add(1n+1n+p, Nat.add(p, Nat.mul(p, 1n+p))) : Nat}
       {==}
+
+# sq_expand, rewriting the left side, with P = a + b:
+#   P P = a P + b P                    distribute on the right
+#       = (a a + a b) + (b a + b b)    distribute on the left, twice
+#       = (a a + a b) + (a b + b b)    commute b a
+#       = a a + (a b + (a b + b b))    reassociate
+#       = a a + ((a b + a b) + b b)    reassociate
+#   and on the right side, (a + a) b = a b + a b.
+def Laws.sq_expand(a, b):
+  %Arith.mul_distrib_r_sym(a, b, Nat.add(a, b)) : {_ == Nat.add(Nat.mul(a, a), Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b))) : Nat}
+  %Arith.mul_distrib_l(a, a, b) : {Nat.add(_, Nat.mul(b, Nat.add(a, b))) == Nat.add(Nat.mul(a, a), Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b))) : Nat}
+  %Arith.mul_distrib_l(b, a, b) : {Nat.add(Nat.add(Nat.mul(a, a), Nat.mul(a, b)), _) == Nat.add(Nat.mul(a, a), Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b))) : Nat}
+  %Arith.mul_comm(a, b) : {Nat.add(Nat.add(Nat.mul(a, a), Nat.mul(a, b)), Nat.add(_, Nat.mul(b, b))) == Nat.add(Nat.mul(a, a), Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b))) : Nat}
+  %Arith.add_assoc_sym(Nat.mul(a, a), Nat.mul(a, b), Nat.add(Nat.mul(a, b), Nat.mul(b, b))) : {_ == Nat.add(Nat.mul(a, a), Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b))) : Nat}
+  %Arith.add_assoc(Nat.mul(a, b), Nat.mul(a, b), Nat.mul(b, b)) : {Nat.add(Nat.mul(a, a), _) == Nat.add(Nat.mul(a, a), Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b))) : Nat}
+  %Arith.mul_distrib_r_sym(a, a, b) : {Nat.add(Nat.mul(a, a), Nat.add(Nat.add(Nat.mul(a, b), Nat.mul(a, b)), Nat.mul(b, b))) == Nat.add(Nat.mul(a, a), Nat.add(_, Nat.mul(b, b))) : Nat}
+  {==}
+
+# snr_gain: fold the right side's two products over V into one, then law 5a inside it.
+def Laws.snr_gain(a, b, V):
+  %Arith.mul_distrib_r(Nat.mul(a, a), Nat.add(Nat.mul(Nat.add(a, a), b), Nat.mul(b, b)), V) : {Nat.mul(Nat.mul(Nat.add(a, b), Nat.add(a, b)), V) == _ : Nat}
+  %Laws.sq_expand(a, b) : {Nat.mul(Nat.mul(Nat.add(a, b), Nat.add(a, b)), V) == Nat.mul(_, V) : Nat}
+  {==}

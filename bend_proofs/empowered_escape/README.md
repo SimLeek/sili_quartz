@@ -47,6 +47,16 @@ state its reward rates effective actions above ineffective ones with rates TPR a
 pick succeeds with probability TPR / (e TPR + (A - e) FPR) instead of 1/A, a gain g per step and g^L per
 trap. It helps exactly when TPR > FPR; a perfect ranking gives g = m.
 
+**When to gate the prediction (law 5, user 2026-12-15).** The probe-form reward sums over predicted cells.
+A cell adds signal b (how its predicted change covaries with the real change) and noise w (its error
+variance); with Gaussian noise the ranking of effective over ineffective actions improves with the summed
+SNR a^2 / V, and the trap gain g with it. Law 5, (a + b)^2 V = a^2 V + (2ab + b^2) V, gives the gate:
+a cell raises the SNR iff 2abV + b^2 V > a^2 w. Not "the cell beats copy": a cell whose error is far
+above copy's still helps when its b / w is above about half the set's a / V, and a cell with b <= 0
+never does. Taken in order of b / w, cells join until the inequality fails. The Gaussian step (SNR to
+ranking error) is an assumption outside Bend's naturals; `tools/probes/trap_ranking.py` measures g with
+all cells, b > 0 cells, this gate, and the beats-copy cells, on the simulated death screen.
+
 **What the surprise addition can add (law 4).** Rewarding the surprise of the action just taken makes the
 policy try (state, action) pairs whose outcome it has not learned yet, and stop once it has. That is
 "what have I not tried here", learned one step at a time. At best it turns the effect-trained explorer's
