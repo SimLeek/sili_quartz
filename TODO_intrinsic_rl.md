@@ -549,6 +549,17 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       so the gate should open on nearly every trained model. Log the gate's open share (turns and cells,
       changed vs still screens) per run. A run where it stayed shut never ran empowerment: report it as
       invalid (a no-op, the same as the base combo), never as "empowerment does not help".
+- [ ] Surprise as an addition to the effect reward (user, 2026-12-14: effect AND surprise, not or).
+      `empowered_escape` law 4: rewarding the surprise of the action just taken turns the effect-trained
+      explorer's draw with replacement among the e effective actions into trying each once, at best a
+      factor below 2 per trap step (2^L over L steps, against m^L for the effect term). Output energy
+      during frustration already forces under-used output neurons, but over time, not per state.
+      Whether the per-state version helps is open (user: curious, not sure it is useful). Measure before
+      an arm, offline, with the same kNN bank: the repeat rate. In recurring states (neighbours > 1 min
+      apart), how often does the agent retake an action it already took there that changed nothing,
+      against the rate for a uniform draw (with replacement)? Near the uniform rate = no "tried this
+      here" memory; then the arm is the chosen empowerment combo with and without `+surprise`, judged on
+      the repeat rate and trap escape time.
 - [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
       the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
       if at least one probe shows a loss when it is gone: every probe in `tools/probes/` (agency,

@@ -47,3 +47,21 @@ law pow_split:
   for +m: Nat
   for +n: Nat
   {Pw(Nat.mul(e, m), n) == Nat.mul(Pw(e, n), Pw(m, n)) : Nat}
+
+# --- trying each option once, instead of drawing with replacement -------------------------------------
+
+# Tri(n) = 1 + 2 + ... + n
+def Tri(n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n++p:
+      Nat.add(1n+p, Tri(p))
+
+# Law 4: 2 (1 + ... + e) = e (e + 1). An explorer that remembers which of e options it has tried in a
+# state, and tries an untried one, finds the right one at position (e + 1) / 2 on average (the mean of
+# 1..e); drawing with replacement takes e. Per step of the trap the saving is a factor 2e / (e + 1) < 2,
+# so over L steps at most 2^L: exponential, but with base below 2, against m^L for the effect reward.
+law no_repeat:
+  for +n: Nat
+  {Nat.add(Tri(n), Tri(n)) == Nat.mul(n, 1n+n) : Nat}

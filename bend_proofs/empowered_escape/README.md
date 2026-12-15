@@ -7,15 +7,17 @@ From there, Enter or a click leaves. In both states many keys change something a
 Twitches (energy forced firing from frustration and the tonic floor) keep firing actions at random. A
 reward for actions that change the input lets the policy keep the ones that did.
 
-**Laws (`LAWS.bend`, `bend PROOF.bend --check-only`: all 3 check. Two false variants fail: the closed
-form with x^L in place of x^(L+1), and the restart equation with a wrong pick costing x E' in place of
-k E'.)**
+**Laws (`LAWS.bend`, `bend PROOF.bend --check-only`: all 4 check. Three false variants fail: the closed
+form with x^L in place of x^(L+1), the restart equation with a wrong pick costing x E' in place of k E',
+and law 4 with e^2 in place of e (e + 1).)**
 
 1. **`restart`**: Esc(x, L+1) = x (Esc(x, L) + 1) is the expected number of picks to make L right picks
    in a row, when each pick is right with chance 1/x and a wrong pick undoes the progress (first-step
    analysis: x E' = x (E + 1) + (x - 1) E').
 2. **`adds_power`**: Esc(x, L) = x + x^2 + ... + x^L.
 3. **`pow_split`**: (e m)^L = e^L m^L.
+4. **`no_repeat`**: 2 (1 + ... + e) = e (e + 1). Trying the e options in a state once each finds the
+   right one at (e + 1) / 2 on average; drawing with replacement takes e.
 
 **What follows.** A trap has A actions per step, e of which change the screen, so m = A / e. Uniform
 twitches spread over x = A = e m and wait at least (e m)^L picks (laws 1-2). An explorer whose policy
@@ -33,13 +35,24 @@ input. The Tab that highlights the button is paid for the highlight, and the Ent
 respawn. No step waits for credit from a later one. A reward only for escaping needs a credit horizon of
 at least L to reach the first step.
 
-**Why the effect, and not surprise or novelty.** A trap recurs: the agent sees the death screen over and
-over. Prediction error falls as the tether learns that the highlight follows Tab. Count or episodic
-novelty falls with each visit. Either one decays geometrically, so it delivers a bounded total
-(`../escape_drive` law `geo_sum`), the same reason frustration alone cannot hold the agent out of a
-trap. The effect itself is a property of the screen's dynamics, I(action; next input | state). It stays
-positive under a perfect predictor however often the state recurs. This is also why the gate is "the
-tether meets or beats copy" and not "the tether is still surprised".
+**Effect is required; surprise is an addition (user, 2026-12-14).** The reward is the effect term,
+optionally plus a surprise term; it is not a choice between them. A trap recurs: the agent sees the death
+screen over and over. Prediction error falls as the tether learns that the highlight follows Tab, and
+count or episodic novelty falls with each visit. A term that decays geometrically delivers a bounded
+total (`../escape_drive` law `geo_sum`), so it cannot be the part that holds the escape. That is the same
+reason frustration alone cannot. The effect itself is a property of the screen's dynamics,
+I(action; next input | state), and stays positive under a perfect predictor however often the state
+recurs. This is also why the gate is "the tether meets or beats copy" and not "the tether is still
+surprised".
+
+**What the surprise addition can add (law 4).** Rewarding the surprise of the action just taken makes the
+policy try (state, action) pairs whose outcome it has not learned yet, and stop once it has. That is
+"what have I not tried here", learned one step at a time. At best it turns the effect-trained explorer's
+draw with replacement among the e effective actions into trying each once. That saves a factor below 2
+per step, so at most 2^L over the trap, against m^L for the effect term. Output energy during frustration
+already forces output neurons that have been under-used, a kind of "untried" selection, but over time
+rather than per state. Whether the per-state version beats it is open; the probe for that is the repeat
+rate in `TODO_intrinsic_rl.md`.
 
 **What these laws assume, and what they do not prove.**
 - Eventual escape is already guaranteed by the tonic floor (`../escape_drive`). These laws are about

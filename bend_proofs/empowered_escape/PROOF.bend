@@ -41,3 +41,21 @@ def Laws.pow_split(e, m, n):
 
 def main() -> Nat:
   Laws.Esc(3n, 2n)
+
+# no_repeat, induction on n, with T = Tri(p), M = p (1+p):
+#   ((1+p) + T) + ((1+p) + T) = ((1+p) + (1+p)) + (T + T)   regroup
+#                             = ((1+p) + (1+p)) + M          induction hypothesis
+#                             = (1+p) + ((1+p) + M)          reassociate
+#   right side (1+p)(2+p) = (2+p) + p (2+p) = (2+p) + (p + M)
+#   both sides then reduce to 1 + 1 + (p + (p + M)) after pulling a successor out of p + (1 + .)
+def Laws.no_repeat(n):
+  match n:
+    case 0n:
+      {==}
+    case 1n++p:
+      %Arith.add_middle_swap(1n+p, 1n+p, Laws.Tri(p), Laws.Tri(p)) : {_ == Nat.mul(1n+p, 1n+1n+p) : Nat}
+      %Equal.sym(Nat, Nat.add(Laws.Tri(p), Laws.Tri(p)), Nat.mul(p, 1n+p), Laws.no_repeat(p)) : {Nat.add(Nat.add(1n+p, 1n+p), _) == Nat.mul(1n+p, 1n+1n+p) : Nat}
+      %Arith.add_assoc_sym(1n+p, 1n+p, Nat.mul(p, 1n+p)) : {_ == Nat.mul(1n+p, 1n+1n+p) : Nat}
+      %Arith.mul_succ_r_sym(p, 1n+p) : {Nat.add(1n+p, Nat.add(1n+p, Nat.mul(p, 1n+p))) == Nat.add(1n+1n+p, _) : Nat}
+      %Arith.add_succ_r_sym(p, Nat.add(p, Nat.mul(p, 1n+p))) : {1n+_ == Nat.add(1n+1n+p, Nat.add(p, Nat.mul(p, 1n+p))) : Nat}
+      {==}
