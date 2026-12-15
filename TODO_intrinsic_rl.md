@@ -543,7 +543,11 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       ties them to the next input, so they are the predicted input, not the situation. Before the arms,
       offline on labelled trap-run frames (death screen, highlighted button, menus, chat, world), every
       layer at once: do a frame's neighbours (other runs, or > 1 min apart) share its label, and are
-      death screens differing only in water/hearts closer than ones differing in the highlighted button? Probe form (K actions + slots, empowerment_check.py)
+      death screens differing only in water/hearts closer than ones differing in the highlighted button? In
+      the same pass, with the same neighbours, on the finished trap runs: the repeat rate. In recurring
+      states (neighbours > 1 min apart), how often does the agent retake an action it already took there
+      that changed nothing (`action_effect.py`'s change), against a uniform draw with replacement? Near
+      the uniform rate = nothing remembers "tried this here" (room for the surprise addition below). Probe form (K actions + slots, empowerment_check.py)
       stays as the fallback and the cross-check. Build while the runs go.
       Validity (user, 2026-12-14): a 2 h model should predict well enough, especially on changed screens,
       so the gate should open on nearly every trained model. Log the gate's open share (turns and cells,
@@ -554,12 +558,10 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       explorer's draw with replacement among the e effective actions into trying each once, at best a
       factor below 2 per trap step (2^L over L steps, against m^L for the effect term). Output energy
       during frustration already forces under-used output neurons, but over time, not per state.
-      Whether the per-state version helps is open (user: curious, not sure it is useful). Measure before
-      an arm, offline, with the same kNN bank: the repeat rate. In recurring states (neighbours > 1 min
-      apart), how often does the agent retake an action it already took there that changed nothing,
-      against the rate for a uniform draw (with replacement)? Near the uniform rate = no "tried this
-      here" memory; then the arm is the chosen empowerment combo with and without `+surprise`, judged on
-      the repeat rate and trap escape time.
+      Whether the per-state version helps is open (user: curious, not sure it is useful). The repeat
+      rate (offline, on the finished trap runs, before any arm: see the offline check above) says
+      whether there is room. The arm comes after the empowerment state arm is chosen: that combo with
+      and without `+surprise`, judged on the repeat rate and trap escape time.
 - [ ] Final leave-one-out ablation of the chosen combo, the last runs before merge (user, 2026-12-14):
       the full combo, and one arm per piece with only that piece removed, 3 seeds each. A piece stays only
       if at least one probe shows a loss when it is gone: every probe in `tools/probes/` (agency,
