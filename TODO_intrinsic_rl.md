@@ -496,6 +496,13 @@ Pick the best combo given the one-turn learner below. Energy stays on every laye
 adds the input neurons; `--energy-io-side both` also the output neurons over the action choices).
 Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every 180 s):
 
+- [ ] Reruns (2026-12-15): robonet dropped AI control after any 5 s actor gap and never returned it
+      (robot_network#9 fixes it; gaps are now only logged). 15 runs played blind after the loss and are
+      rerun, old dirs in Bee `~/runs/invalid_control_loss_2026-12-15/`: FX4_twitch, PG2_pred_critic,
+      C1_notwitch, L_CMB2_ctx_n2, TRAP_B, TRAP_A_n2, TRAP_C_n2, TRAP_B_n2, TRAP_T0_n3, TRAP_C_n3,
+      TRAP_B_n3 (blind from the start), TRAP_OUT, PG1_n3r2, TRAP_OUT_F, TRAP_OUT_T. Results built on them
+      (trap report, PROBE_empower, PROBE_neighbors, PROBE_stuck's B_n2 arms, action effect) are void.
+      Check after PROBE_trap_ranking and again after the reruns that the later runs still answer something.
 - [ ] `TRAP_OUT*` x 3 seeds: energy on the output neurons (its forced firing is the project's twitch),
       no `twitch.py`, crossed with drive: none / frustration / tonic floor / both (`--frustration-wake`
       raises every site's dose). Question: does the output side learn from its own forced firings, with

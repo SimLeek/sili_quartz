@@ -484,6 +484,11 @@ ctx, two seeds each; FX4 is CMB2's first seed). The old L_CMB_* jobs stay held a
 
 ### Fix chain results and the forward ablation (2026-12-12)
 
+**Invalid rows (2026-12-15).** Robonet handed the game to the human whenever the actor sent nothing for 5 s,
+and never gave it back (fixed in robot_network#9). Runs after that point played blind: FX4_twitch (last
+4 min), PG2_pred_critic (last 4 min), C1_notwitch (blind from minute 53), L_CMB2_ctx_n2 (from 36). Their
+numbers below are wrong and are being rerun; FX4's per-hour stats include the blind minutes.
+
 One change per row (menu share, longest menu stretch, game stats per hour in the world):
 L_CMB in menus 0.98-1.00 from minute 50; FX1 (input energy) and FX2 (calibration) still locked in (watchdog
 at 72 and 118 min); **FX3 (credit lag) 0.00 after minute 10, longest 1.1 min**: the credit fix is what broke
