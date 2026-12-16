@@ -259,6 +259,9 @@ def main():
                          "tonic level with --tonic) also raises every model site's dose (ScanSite.wake = 1 + level: "
                          "LC arousal is a gain over the whole network, Aston-Jones & Cohen 2005), not only the "
                          "twitch site's drive")
+    ap.add_argument("--wake-base", type=float, default=1.0,
+                    help="with --frustration-wake: wake = BASE + frustration level (+ tonic). 1 = arousal as a gain "
+                         "over the dose file's dose; 0 = energy only while frustrated (peak = dose x level)")
     ap.add_argument("--tonic", action="store_true",
                     help="tonic drive (LC tonic mode: Aston-Jones & Cohen 2005): the learner's lc_scale "
                          "(--drive-signal lc or frustration,lc; about 0.43 while nothing is learned, 0 under real "
@@ -489,7 +492,7 @@ def main():
                                                        trigger=drive_sig.get("ema") if drive_sig else None)
             if a.frustration_wake and energy is not None:  # arousal over every model site
                 for s_ in energy.sites:
-                    s_.wake = 1.0 + frust_level + tonic_level
+                    s_.wake = a.wake_base + frust_level + tonic_level
                 energy.set_dose(*energy.mult)
             if twitch is not None:  # step the key columns' energy by this decision's use and time
                 now_ = time.perf_counter()
@@ -651,6 +654,8 @@ def main():
                 row["tonic_level"] = round(tonic_level, 4)
             if energy is not None:
                 row["dose"] = dose if a.intero_dose is None else a.intero_dose
+                if a.frustration_wake:
+                    row["dose_eff"] = round(row["dose"] * energy.sites[0].wake, 4)  # dose x wake, the dose applied
             if a.intero:
                 row["intero_text"] = policy.intero_text
                 row["energy_intervened"] = energy.intervened_count()
