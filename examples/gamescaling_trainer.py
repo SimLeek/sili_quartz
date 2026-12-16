@@ -968,9 +968,11 @@ def main() -> None:
                     if surp["v"] is None or surp["v"].shape != res_.shape:
                         surp["v"], surp["n"] = res_.clone(), 0
                     v_ = surp["v"].clamp(min=1e-6)  # the variance before this turn
-                    if "surprise" in drives_set:
+                    # no reward until v has seen 20 turns: the first ratios run to 1e6 and would set RewardMix's
+                    # (never forgotten) scale for the whole run
+                    if "surprise" in drives_set and surp["n"] >= 20:
                         per_drive["surprise"] = {0: float(0.5 * (res_ / v_).sum())}
-                    if "noop_dev" in drives_set:
+                    if "noop_dev" in drives_set and surp["n"] >= 20:
                         t_i = time.time()
                         P_0 = idle_column(want[:K + 2], snap)
                         surp_s = round(time.time() - t_i, 3)
