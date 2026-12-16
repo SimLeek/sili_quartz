@@ -69,13 +69,15 @@ class ReplayRandomPolicy:
         return parse_action(text), text
 
 
-def save_stream(snap: dict, path: Path, old: Path) -> None:
-    """Write a stream snapshot (moved to the CPU here, off the decision loop) and drop the oldest."""
+def save_stream(snap: dict, path: Path, cutoff: int) -> None:
+    """Write a stream snapshot (moved to the CPU here, off the decision loop) and drop those numbered <= cutoff."""
     snap["layers"] = [{k: v.cpu() for k, v in layer.items()} for layer in snap["layers"]]
     tmp = path.with_suffix(".tmp")
     torch.save(snap, tmp)
     os.replace(tmp, path)
-    old.unlink(missing_ok=True)
+    for q in path.parent.glob("stream_*.pt"):
+        if int(q.stem.split("_")[1]) <= cutoff:
+            q.unlink(missing_ok=True)
 
 
 def load_policy(model_dir: str, device: str, dtype: torch.dtype, history: int, temperature: float,
@@ -349,7 +351,8 @@ def main():
         threading.Thread(target=client.run, daemon=True).start()
     while client.frame is None:
         time.sleep(0.05)
-    energy = applier = saver = None
+    energy = applier = saver = stream_pending = None
+    stream_skipped = 0
     if a.energy:
         from sili_quartz.rl.actor_objective import (choice_columns, decoder_attn_post, make_energy,
                                                  measure_io_means, measure_site_means, output_energy)
@@ -577,19 +580,24 @@ def main():
                 if energy is not None and a.energy_snapshot_every and n % a.energy_snapshot_every == 0:
                     saver.submit(torch.save, energy.snapshot_states(), a.replay_dir / f"energy_{n:06d}.pt")
                 snap_due = a.stream_snapshot_every and n % a.stream_snapshot_every == 0
+                if snap_due and stream_pending is not None and not stream_pending.done():
+                    # each queued snapshot holds ~100 MiB of GPU memory until written; a slow disk
+                    # stacked ~20 of them and ran the 2060 out of memory, so skip while one is pending
+                    snap_due, stream_skipped = False, stream_skipped + 1
                 if snap_due and hasattr(policy, "decoder"):  # the streaming policy's carried state
                     # copied now (the next decision updates the cache in place), moved and written in the saver
                     snap = {"layers": stream_snapshot(policy.cache, policy.decoder.types), "n": n,
                             "next_pos": policy.next_pos, "kv_len": policy.kv_len, "owed": policy.owed,
                             "sink": policy.sink, "window": policy.window_tokens()}
-                    old = a.replay_dir / f"stream_{n - a.stream_keep * a.stream_snapshot_every:06d}.pt"
-                    saver.submit(save_stream, snap, a.replay_dir / f"stream_{n:06d}.pt", old)
+                    stream_pending = saver.submit(save_stream, snap, a.replay_dir / f"stream_{n:06d}.pt",
+                                                  n - a.stream_keep * a.stream_snapshot_every)
             row = {"t": round(time.time(), 3), "n": n, "parsed": action.parsed, "truncated": action.truncated,
                    "text": action.text, "raw": completion, "dropped": action.dropped,
                    "seconds": round(policy.last_seconds, 3), "prompt_tokens": policy.last_prompt_tokens,
                    "prefill_s": round(policy.last_prefill_s, 3), "decode_s": round(policy.last_decode_s, 3),
                    "reused": policy.last_reused, "frame_age": round(frame_age, 3),
-                   "query_pool": getattr(policy, "query_pool", 0), "button_filled": executor.filled}
+                   "query_pool": getattr(policy, "query_pool", 0), "button_filled": executor.filled,
+                   "stream_skipped": stream_skipped}
             if bursts is not None:
                 row["frust_level"] = round(frust_level, 4)
                 if new_burst is not None:
