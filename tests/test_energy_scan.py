@@ -400,3 +400,60 @@ def test_signed_setpoint_trace_reads_underactive_above_overactive():
     assert s_sil[-1] > s_act[-1]
     assert (s_sil.abs() <= a_sil + 1e-6).all() and (s_act.abs() <= a_act + 1e-6).all()
     en.remove()
+
+
+def _rate_run(rates, h, floor=0.01, ceiling=100.0):
+    """h (B, T, n) through one site; rates None = one setpoint for the site. Returns the output and the
+    share of each neuron's last-half entries energy changed."""
+    from sili_quartz.rl.actor_objective import apply_rates
+
+    lin = nn.Identity()
+    en = ScanEnergy([ScanSite(lin, mean=1.0, cost=0.5)])
+    en.reactivity = en.precision = en.wake_gradient = 0.0
+    en.sites[0].decay_div = 5.0
+    en.sites[0].drive_mult = 5.0 / 4.0  # one setpoint: a neuron at the site mean sits on it
+    if rates is not None:
+        apply_rates(en, [rates], floor, ceiling)
+    en.set_dose(noise_scale=0.0)
+    out = lin(h)
+    en.remove()
+    half = h.shape[1] // 2
+    return out, (out[:, half:] != h[:, half:]).float().mean((0, 1))
+
+
+def test_per_neuron_rates_leave_each_neuron_at_its_own_rate_alone():
+    """Steady neurons at 5x, 1x and 0.2x the site mean: one site setpoint shuts the busy one off and
+    fires the sparse one; per-neuron setpoints at those rates leave all three alone."""
+    r = torch.tensor([5.0, 1.0, 0.2])
+    h = r.expand(1, 400, 3).clone()
+    _, changed_site = _rate_run(None, h)
+    _, changed_own = _rate_run(r, h)
+    assert changed_site[0] > 0.5 and changed_site[2] > 0.05 and changed_site[1] == 0
+    assert torch.all(changed_own == 0)
+
+
+def test_rate_floor_still_wakes_a_dead_neuron_and_ceiling_holds_a_runaway():
+    r = torch.tensor([0.0, 1.0, 50.0])  # a dead neuron, a normal one, a runaway one
+    h = r.expand(1, 400, 3).clone()
+    out, changed = _rate_run(r, h, floor=0.1, ceiling=10.0)
+    assert changed[0] > 0 and out[0, 200:, 0].max() > 0  # the dead neuron is forced to fire
+    assert changed[1] == 0
+    assert changed[2] > 0  # held to the ceiling: shut off
+
+
+def test_rate_normalisation_is_scanning_activity_over_its_own_rate():
+    """Per-neuron rates equal scanning h / rate with one setpoint and scaling the result back by the
+    rate, batch rows included (the state is per batch row and neuron)."""
+    torch.manual_seed(1)
+    r = torch.tensor([0.5, 2.0, 1.0, 4.0])
+    h = torch.rand(2, 60, 4) * r * 2
+    out_rate, _ = _rate_run(r, h)
+    lin = nn.Identity()
+    en = ScanEnergy([ScanSite(lin, mean=1.0, cost=0.5)])
+    en.reactivity = en.precision = en.wake_gradient = 0.0
+    en.sites[0].decay_div = 5.0
+    en.sites[0].drive_mult = 5.0 / 4.0
+    en.set_dose(noise_scale=0.0)
+    out_ref = lin(h / r) * r
+    en.remove()
+    torch.testing.assert_close(out_rate, out_ref)

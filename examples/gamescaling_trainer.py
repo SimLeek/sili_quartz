@@ -61,7 +61,7 @@ from PIL import Image
 
 from sili_quartz.rl.actor_objective import (
     Boredom, Dual, EpisodicNovelty, RNDNovelty, RewardMix, PerTokenTether, SelfPredictor, energy_drive,
-    apply_calibration, setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means,
+    apply_calibration, apply_rates, setpoint_site_weights, choice_columns, image_runs, input_share, make_energy, measure_io_means,
     measure_site_means,
     output_energy, participation_ratio, turn_positions,
 )
@@ -212,6 +212,14 @@ def main() -> None:
                     help="tools/energy_calibrate.py output: per-site drive multiplier, decay divisor and cost "
                          "multiplier, and the site means they were measured against (used instead of the "
                          "actor's energy_means.json)")
+    ap.add_argument("--energy-rates", type=Path, default=None,
+                    help="per-neuron setpoints (tools/energy_calibrate.py --rates-out): each neuron is held to "
+                         "its own long-run rate instead of its site's (actor and trainer must match); needs "
+                         "--energy-calibration, --rate-floor and --rate-ceiling")
+    ap.add_argument("--rate-floor", type=float, default=None,
+                    help="with --energy-rates: lowest own rate (over the site mean); a neuron below it is woken to it")
+    ap.add_argument("--rate-ceiling", type=float, default=None,
+                    help="with --energy-rates: highest own rate (over the site mean); a neuron above it is held to it")
     ap.add_argument("--energy-io", action="store_true",
                     help="energy also on the input neurons (token embeddings, vision merger) and the output "
                          "neurons (action-choice probabilities); the actor must run with --energy-io too")
@@ -556,9 +564,14 @@ def main() -> None:
         "--progress-gamma needs --reward ...,progress and the scalar --critic"
     assert not a.wake_from_prediction or (a.per_turn and a.tether != "none"), \
         "--wake-from-prediction needs --per-turn and a tether (its prediction error)"
+    assert a.energy_rates is None or (cal is not None and a.rate_floor is not None and a.rate_ceiling is not None), \
+        "--energy-rates: with --energy-calibration, --rate-floor and --rate-ceiling"
     if cal is not None:
         assert a.energy_io, "--energy-calibration covers the input sites: use it with --energy-io"
         apply_calibration(energy, cal)
+        if a.energy_rates is not None:
+            clipped = apply_rates(energy, torch.load(a.energy_rates), a.rate_floor, a.rate_ceiling)
+            print(json.dumps({"energy_rates": str(a.energy_rates), "clipped_share": clipped}), flush=True)
         print(json.dumps({"energy_calibration": str(a.energy_calibration),
                           "in_band_after": [s_["in_band_after"] for s_ in cal["sites"]]}), flush=True)
     energy.reactivity = a.energy_reactivity

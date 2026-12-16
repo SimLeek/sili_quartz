@@ -57,6 +57,9 @@ def main() -> None:
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--rates-out", type=Path, default=None,
+                    help="also save each site's per-neuron mean activity over the site mean (a list of tensors, "
+                         "make_energy's order) for per-neuron setpoints (actor_objective.apply_rates)")
     a = ap.parse_args()
 
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
@@ -116,9 +119,10 @@ def main() -> None:
     for h in handles:
         h.remove()
 
-    sites = []
+    sites, rates = [], []
     for i, nm in enumerate(names):
         r = (sums[i] / counts[i]) / site_mean[i]  # each neuron's mean |activity| over the site mean
+        rates.append(r.cpu())
         r10, r50, r90 = (float(torch.quantile(r, q)) for q in (0.1, 0.5, 0.9))
         m, div = calibrate_site(r10, r50, r90)
         sites.append({"name": nm, "r10": round(r10, 4), "r50": round(r50, 4), "r90": round(r90, 4),
@@ -129,6 +133,11 @@ def main() -> None:
     out = {"ref": str(a.ref), "windows": len(starts), "model": a.model,
            "means": {"mlp": mlp_means, "attn": attn_means, "io": io_means}, "sites": sites}
     a.out.write_text(json.dumps(out, indent=1))
+    if a.rates_out is not None:
+        torch.save(rates, a.rates_out)
+        for nm, r in zip(names, rates):
+            q = [float(torch.quantile(r, v)) for v in (0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999)]
+            print(f"{nm:>7} rate quantiles .1/1/10/50/90/99/99.9%: " + " ".join(f"{v:.3g}" for v in q))
     for s in sites:
         print(f"{s['name']:>7}: r {s['r10']:.2f}/{s['r50']:.2f}/{s['r90']:.2f}  drive x{s['drive_mult']:.3f}  "
               f"decay_div {s['decay_div']:.2f}  in band {s['in_band_before']:.0%} -> {s['in_band_after']:.0%}")

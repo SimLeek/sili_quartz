@@ -254,6 +254,14 @@ def main():
     ap.add_argument("--energy-calibration", type=Path, default=None,
                     help="with --energy --energy-io: the learner's per-site calibration (tools/energy_calibrate.py), "
                          "so an actor playing at a nonzero dose runs the same energy the learner trains with")
+    ap.add_argument("--energy-rates", type=Path, default=None,
+                    help="per-neuron setpoints (tools/energy_calibrate.py --rates-out): each neuron is held to "
+                         "its own long-run rate instead of its site's (actor and trainer must match); needs "
+                         "--energy-calibration, --rate-floor and --rate-ceiling")
+    ap.add_argument("--rate-floor", type=float, default=None,
+                    help="with --energy-rates: lowest own rate (over the site mean); a neuron below it is woken to it")
+    ap.add_argument("--rate-ceiling", type=float, default=None,
+                    help="with --energy-rates: highest own rate (over the site mean); a neuron above it is held to it")
     ap.add_argument("--frustration-wake", action="store_true",
                     help="with --energy and --twitch-gate frustration or --tonic: the frustration level (plus the "
                          "tonic level with --tonic) also raises every model site's dose (ScanSite.wake = 1 + level: "
@@ -300,6 +308,9 @@ def main():
     a = ap.parse_args()
     assert not a.intero or a.energy, "--intero reads the energy: run with --energy"
     assert a.energy_calibration is None or (a.energy and a.energy_io), "--energy-calibration: with --energy --energy-io"
+    assert a.energy_rates is None or (a.energy_calibration is not None and a.rate_floor is not None
+                                      and a.rate_ceiling is not None), \
+        "--energy-rates: with --energy-calibration, --rate-floor and --rate-ceiling"
     assert not a.frustration_wake or (a.energy and (a.twitch_gate == "frustration" or a.tonic)), \
         "--frustration-wake: with --energy and --twitch-gate frustration or --tonic"
     assert not a.tonic or a.dose_file is not None, "--tonic reads RUN/drive.json next to --dose-file"
@@ -376,6 +387,11 @@ def main():
             from sili_quartz.rl.actor_objective import apply_calibration
 
             apply_calibration(energy, cal)
+        if a.energy_rates is not None:
+            from sili_quartz.rl.actor_objective import apply_rates
+
+            clipped = apply_rates(energy, torch.load(a.energy_rates), a.rate_floor, a.rate_ceiling)
+            print(json.dumps({"energy_rates": str(a.energy_rates), "clipped_share": clipped}), flush=True)
         energy.set_dose(cost_scale=0.0, noise_scale=0.0)
         if a.intero_dose is not None:
             energy.effects = False  # read the energy, do not apply it

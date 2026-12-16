@@ -98,6 +98,24 @@ def apply_calibration(energy, cal: dict) -> None:
         site.cost_mult = float(c.get("cost_mult", 1.0))
 
 
+def apply_rates(energy, rates: list[Tensor], floor: float, ceiling: float) -> dict:
+    """Per-neuron setpoints (ScanSite.rate) from energy_calibrate.py --rates-out: each neuron's own mean
+    activity over its site mean, clipped to [floor, ceiling] (a dead neuron is still woken up to the
+    floor, a runaway one held to the ceiling). Every neuron at its own rate then sits on the setpoint:
+    drive_mult = div / (div - 1) (calibrate_site with r50 = 1); decay_div keeps the site's band. Call
+    after apply_calibration, before set_dose. Returns the share of each site's neurons clipped."""
+    assert len(rates) == len(energy.sites) - (1 if getattr(energy, "out_index", None) is not None else 0), \
+        f"{len(rates)} rate vectors, energy has {len(energy.sites)} sites"
+    clipped = {}
+    for i, (site, r) in enumerate(zip(energy.sites, rates)):
+        r = r.float()
+        clipped[i] = float(((r < floor) | (r > ceiling)).float().mean())
+        site.rate = r.clamp(floor, ceiling)
+        div = site.decay_div if site.decay_div is not None else energy.decay_div
+        site.drive_mult = div / (div - 1)
+    return clipped
+
+
 def io_modules(model) -> list[nn.Module]:
     """Input neurons: the token embeddings and the vision merger's output (image tokens)."""
     return [model.model.language_model.embed_tokens, model.model.visual.merger]

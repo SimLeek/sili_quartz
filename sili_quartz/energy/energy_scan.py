@@ -160,6 +160,12 @@ class ScanSite:
     decay_div: float | None = None  # None = the energy's own decay_div
     cost_mult: float = 1.0
     wake: float = 1.0  # arousal: scales this site's dose like the dose itself (--wake-from-prediction)
+    # per-neuron setpoints: each neuron's own long-run activity over the site mean (n,), clipped to a floor
+    # and ceiling (actor_objective.apply_rates). Activity is read relative to it, so a neuron at its own
+    # rate sits at the setpoint and only its own deviations move its energy (heterogeneous rates allowed:
+    # a few busy neurons, most sparse); a fired or shut-off output is scaled back to the neuron's units.
+    # None = one setpoint per site.
+    rate: Tensor | None = None
 
 
 class ScanEnergy:
@@ -315,6 +321,10 @@ class ScanEnergy:
             self.fired[i] = torch.zeros((), device=h.device, dtype=torch.float32)
             self.intervened[i] = torch.zeros((), device=h.device, dtype=torch.float32)
         x = h.transpose(0, 1).reshape(t, b * n)
+        rate = None
+        if site.rate is not None:
+            rate = site.rate.to(device=x.device, dtype=x.dtype).repeat(b)  # (b * n,), rows are batch-major
+            x = x / rate
         if self.step_seed is None:
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32)
         else:
@@ -369,6 +379,8 @@ class ScanEnergy:
                 t, b * n // self.col, self.col).reshape(t, b * n)
         else:
             out = x * gate + const
+        if rate is not None:
+            out = out * rate  # back to the neuron's own units
         self.fired[i].add_((gate == 0).sum())
         # forced to fire (const 2) or shut off while active; a held shut-off has const 0, so the
         # gate and the activity tell it apart from the dead zone
