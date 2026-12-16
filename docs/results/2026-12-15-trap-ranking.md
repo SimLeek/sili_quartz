@@ -145,7 +145,7 @@ Means over tries, 1st / 2nd / 3rd+ try of a candidate. Surprise and effect_head 
 
 ### Read
 
-- **Every surprise-bearing form ranks perfectly on this screen, including your bet.** The cheap forms reach
+- **Every surprise-bearing form ranks perfectly on this screen, including the idle-effect + surprise bet.** The cheap forms reach
   the g ceiling with no false positives. The counterfactual tether does not (1.5–2.3).
 - **The reason is the probe, not the reward.** The death screen is static: an action that does nothing leaves
   the frame unchanged, so "surprised" and "effective" are the same thing here. Minecraft changes on its own
