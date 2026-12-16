@@ -252,7 +252,7 @@ class ScanEnergy:
         mc, mn, md = self.mult
         cost = site.cost * site.cost_mult * site.wake * mc
         drive = cost * site.mean * site.drive_mult * md
-        expl = min(0.001, site.cost * site.mean / 4) * mn
+        expl = min(0.001, site.cost * site.mean / 4) * mn * site.wake  # wake scales the whole dose, noise too
         div = site.decay_div if site.decay_div is not None else self.decay_div
         decay = drive / div if div else 0.0
         return [drive, cost, decay, expl]
@@ -321,6 +321,7 @@ class ScanEnergy:
             self.fired[i] = torch.zeros((), device=h.device, dtype=torch.float32)
             self.intervened[i] = torch.zeros((), device=h.device, dtype=torch.float32)
         x = h.transpose(0, 1).reshape(t, b * n)
+        self.seen_entries = getattr(self, "seen_entries", 0) + t * b * n
         rate = None
         if site.rate is not None:
             rate = site.rate.to(device=x.device, dtype=x.dtype).repeat(b)  # (b * n,), rows are batch-major
@@ -454,6 +455,15 @@ class ScanEnergy:
     def snapshot_states(self) -> list:
         """The current states on the CPU, for load_states."""
         return [None if st is None else st.detach().cpu().clone() for st in self.states]
+
+    def forced_share(self) -> float:
+        """Share of the entries seen since the last call that energy forced to fire or shut off. Syncs."""
+        total = sum(float(f) for f in self.intervened if f is not None)
+        for f in self.intervened:
+            if f is not None:
+                f.zero_()
+        seen, self.seen_entries = self.seen_entries, 0
+        return total / seen if seen else 0.0
 
     def intervened_count(self) -> float:
         """Entries forced to fire or shut off since the last call. Syncs."""

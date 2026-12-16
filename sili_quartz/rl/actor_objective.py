@@ -100,7 +100,7 @@ def apply_calibration(energy, cal: dict) -> None:
         site.cost_mult = float(c.get("cost_mult", 1.0))
 
 
-def apply_rates(energy, rates, floor: float, ceiling: float) -> dict:
+def apply_rates(energy, rates, floor: float, ceiling: float, quantiles: bool = False) -> dict:
     """Per-neuron setpoints (ScanSite.rate) from energy_calibrate.py --rates-out: each neuron's own mean
     activity over its site mean, clipped to [floor, ceiling] (a dead neuron is still woken up to the
     floor, a runaway one held to the ceiling). Every neuron at its own rate then sits on the setpoint:
@@ -109,11 +109,16 @@ def apply_rates(energy, rates, floor: float, ceiling: float) -> dict:
 
     No duty-cycle cap: the base model is dense (median neuron above 0.1x its site mean on 94-98% of
     tokens, 2026-12-16 calibration), so a cap on how often a neuron is on would exhaust every neuron.
-    rates: the file's {"rate": [...], ...} or a bare list. Call after apply_calibration, before set_dose.
-    Returns the share of each site's neurons clipped."""
-    assert 0.0 < floor < ceiling < float("inf"), \
-        f"rate floor and ceiling must satisfy 0 < floor < ceiling < inf (got {floor}, {ceiling}): a setpoint " \
-        "of 0 would let a neuron stay off, an infinite one let it stay on"
+    rates: the file's {"rate": [...], ...} or a bare list. quantiles=True: floor and ceiling are quantile
+    levels of each site's own rates (e.g. 0.001 and 0.999: no neuron of the healthy base model is clipped,
+    each site keeps its own range; a chosen level, not a derived one). Call after apply_calibration, before
+    set_dose. Returns the share of each site's neurons clipped."""
+    if quantiles:
+        assert 0.0 <= floor < ceiling <= 1.0, f"rate quantiles must satisfy 0 <= floor < ceiling <= 1 ({floor}, {ceiling})"
+    else:
+        assert 0.0 < floor < ceiling < float("inf"), \
+            f"rate floor and ceiling must satisfy 0 < floor < ceiling < inf (got {floor}, {ceiling}): a setpoint " \
+            "of 0 would let a neuron stay off, an infinite one let it stay on"
     rates = rates["rate"] if isinstance(rates, dict) else rates
     assert len(rates) == len(energy.sites) - (1 if getattr(energy, "out_index", None) is not None else 0), \
         f"{len(rates)} rate vectors, energy has {len(energy.sites)} sites"
@@ -121,8 +126,11 @@ def apply_rates(energy, rates, floor: float, ceiling: float) -> dict:
     for i, (site, r) in enumerate(zip(energy.sites, rates)):
         r = r.float()
         assert bool(torch.isfinite(r).all()), f"site {i}: non-finite rates"
-        clipped[i] = round(float(((r < floor) | (r > ceiling)).float().mean()), 5)
-        site.rate = r.clamp(floor, ceiling)
+        lo, hi = (float(torch.quantile(r, floor)), float(torch.quantile(r, ceiling))) if quantiles else (floor, ceiling)
+        assert 0.0 < lo < hi < float("inf"), \
+            f"site {i}: rate floor {lo} and ceiling {hi} must satisfy 0 < floor < ceiling < inf (0 = a neuron may stay off)"
+        clipped[i] = round(float(((r < lo) | (r > hi)).float().mean()), 5)
+        site.rate = r.clamp(lo, hi)
         div = site.decay_div if site.decay_div is not None else energy.decay_div
         site.drive_mult = div / (div - 1)
     return clipped

@@ -262,6 +262,9 @@ def main():
                     help="with --energy-rates: lowest own rate (over the site mean); a neuron below it is woken to it")
     ap.add_argument("--rate-ceiling", type=float, default=None,
                     help="with --energy-rates: highest own rate (over the site mean); a neuron above it is held to it")
+    ap.add_argument("--rate-quantiles", action="store_true",
+                    help="with --energy-rates: --rate-floor and --rate-ceiling are quantile levels of each site's own "
+                         "rates (e.g. 0.001 0.999), not rates")
     ap.add_argument("--frustration-wake", action="store_true",
                     help="with --energy and --twitch-gate frustration or --tonic: the frustration level (plus the "
                          "tonic level with --tonic) also raises every model site's dose (ScanSite.wake = 1 + level: "
@@ -390,7 +393,7 @@ def main():
         if a.energy_rates is not None:
             from sili_quartz.rl.actor_objective import apply_rates
 
-            clipped = apply_rates(energy, torch.load(a.energy_rates), a.rate_floor, a.rate_ceiling)
+            clipped = apply_rates(energy, torch.load(a.energy_rates), a.rate_floor, a.rate_ceiling, a.rate_quantiles)
             print(json.dumps({"energy_rates": str(a.energy_rates), "clipped_share": clipped}), flush=True)
         energy.set_dose(cost_scale=0.0, noise_scale=0.0)
         if a.intero_dose is not None:
@@ -675,6 +678,8 @@ def main():
             if a.intero:
                 row["intero_text"] = policy.intero_text
                 row["energy_intervened"] = energy.intervened_count()
+            elif energy is not None:
+                row["energy_forced"] = round(energy.forced_share(), 6)  # share of entries forced this decision
             if a.log:
                 with open(a.log, "a") as fh:
                     fh.write(json.dumps(row) + "\n")

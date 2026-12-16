@@ -470,3 +470,39 @@ def test_rate_bounds_must_be_positive_finite_and_ordered(floor, ceiling):
         apply_rates(en, [torch.tensor([1.0, float("nan"), 1.0])], 0.1, 10.0)
 
 
+
+
+def test_wake_scales_the_noise_with_the_rest_of_the_dose():
+    """wake scales a site's dose like the dose itself: cost, drive and decay, and the noise too (a slow
+    tonic wake with the noise left at the dose file's level forced entries by noise alone)."""
+    en = ScanEnergy([ScanSite(nn.Identity(), mean=1.0, cost=0.5)])
+    en.set_dose(cost_scale=10.0, noise_scale=10.0)
+    full = en._dose_values(en.sites[0])
+    en.sites[0].wake = 0.002
+    low = en._dose_values(en.sites[0])
+    for f, l_ in zip(full, low):
+        assert abs(l_ - 0.002 * f) < 1e-12 * max(1.0, abs(f))
+
+
+def test_forced_share_counts_forced_entries_over_entries_seen():
+    lin = nn.Identity()
+    en = ScanEnergy([ScanSite(lin, mean=1.0, cost=0.5)])
+    en.reactivity = en.precision = en.wake_gradient = 0.0
+    en.set_dose(noise_scale=0.0)
+    lin(torch.zeros(1, 200, 4))  # silent: energy rises until every neuron is forced to fire, again and again
+    share = en.forced_share()
+    assert 0.0 < share < 1.0 and en.forced_share() == 0.0  # reset by the call
+    en.remove()
+
+
+def test_rate_quantiles_clip_each_site_to_its_own_range():
+    from sili_quartz.rl.actor_objective import apply_rates
+
+    en = ScanEnergy([ScanSite(nn.Identity(), mean=1.0, cost=0.5), ScanSite(nn.Identity(), mean=1.0, cost=0.5)])
+    r0, r1 = torch.linspace(0.5, 1.5, 1001), torch.linspace(0.1, 9.0, 1001)
+    clipped = apply_rates(en, [r0, r1], 0.01, 0.99, quantiles=True)
+    for site, r in zip(en.sites, (r0, r1)):
+        assert torch.isclose(site.rate.min(), torch.quantile(r, 0.01)) and torch.isclose(site.rate.max(), torch.quantile(r, 0.99))
+    assert all(0.015 < c < 0.025 for c in clipped.values())
+    with pytest.raises(AssertionError):  # a site whose floor quantile is a dead neuron's 0
+        apply_rates(en, [torch.zeros(1001), r1], 0.001, 0.999, quantiles=True)

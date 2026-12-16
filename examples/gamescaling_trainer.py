@@ -220,6 +220,9 @@ def main() -> None:
                     help="with --energy-rates: lowest own rate (over the site mean); a neuron below it is woken to it")
     ap.add_argument("--rate-ceiling", type=float, default=None,
                     help="with --energy-rates: highest own rate (over the site mean); a neuron above it is held to it")
+    ap.add_argument("--rate-quantiles", action="store_true",
+                    help="with --energy-rates: --rate-floor and --rate-ceiling are quantile levels of each site's own "
+                         "rates (e.g. 0.001 0.999), not rates")
     ap.add_argument("--energy-io", action="store_true",
                     help="energy also on the input neurons (token embeddings, vision merger) and the output "
                          "neurons (action-choice probabilities); the actor must run with --energy-io too")
@@ -570,7 +573,7 @@ def main() -> None:
         assert a.energy_io, "--energy-calibration covers the input sites: use it with --energy-io"
         apply_calibration(energy, cal)
         if a.energy_rates is not None:
-            clipped = apply_rates(energy, torch.load(a.energy_rates), a.rate_floor, a.rate_ceiling)
+            clipped = apply_rates(energy, torch.load(a.energy_rates), a.rate_floor, a.rate_ceiling, a.rate_quantiles)
             print(json.dumps({"energy_rates": str(a.energy_rates), "clipped_share": clipped}), flush=True)
         print(json.dumps({"energy_calibration": str(a.energy_calibration),
                           "in_band_after": [s_["in_band_after"] for s_ in cal["sites"]]}), flush=True)
