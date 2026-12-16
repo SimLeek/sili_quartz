@@ -36,8 +36,9 @@ from behavior_stats import frame_class  # noqa: E402
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
 from sili_quartz.rl.actor_objective import (  # noqa: E402
-    DECAY_DIV, calibrate_site, io_modules, measure_io_means, measure_site_means, site_modules,
+    DECAY_DIV, E_EXHAUST, calibrate_site, io_modules, measure_io_means, measure_site_means, site_modules,
 )
+from sili_quartz.energy.energy_scan import KL_THRESHOLD  # noqa: E402
 from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
 
 
@@ -100,6 +101,8 @@ def main() -> None:
     site_mean = list(mlp_means) + list(attn_means) + list(io_means)
     sums: list[torch.Tensor | None] = [None] * len(mods)
     counts = [0] * len(mods)
+    act_sums: list[torch.Tensor | None] = [None] * len(mods)
+    act_cnts: list[torch.Tensor | None] = [None] * len(mods)
     captured: dict[int, torch.Tensor] = {}
 
     def hook(i):
@@ -116,13 +119,20 @@ def main() -> None:
             for i, h in captured.items():
                 sums[i] = h.sum(0) if sums[i] is None else sums[i] + h.sum(0)
                 counts[i] += h.shape[0]
+                on = h > KL_THRESHOLD * site_mean[i]  # active as energy's KL soft count calls it
+                a_sum = (h * on).sum(0)
+                a_cnt = on.sum(0).float()
+                act_sums[i] = a_sum if act_sums[i] is None else act_sums[i] + a_sum
+                act_cnts[i] = a_cnt if act_cnts[i] is None else act_cnts[i] + a_cnt
     for h in handles:
         h.remove()
 
-    sites, rates = [], []
+    sites, rates, mags = [], [], []
     for i, nm in enumerate(names):
         r = (sums[i] / counts[i]) / site_mean[i]  # each neuron's mean |activity| over the site mean
         rates.append(r.cpu())
+        # mean |activity| while active, over the site mean (0 for a neuron never active)
+        mags.append((act_sums[i] / act_cnts[i].clamp(min=1) / site_mean[i]).cpu())
         r10, r50, r90 = (float(torch.quantile(r, q)) for q in (0.1, 0.5, 0.9))
         m, div = calibrate_site(r10, r50, r90)
         sites.append({"name": nm, "r10": round(r10, 4), "r50": round(r50, 4), "r90": round(r90, 4),
@@ -134,10 +144,16 @@ def main() -> None:
            "means": {"mlp": mlp_means, "attn": attn_means, "io": io_means}, "sites": sites}
     a.out.write_text(json.dumps(out, indent=1))
     if a.rates_out is not None:
-        torch.save(rates, a.rates_out)
-        for nm, r in zip(names, rates):
+        torch.save({"rate": rates, "active_mag": mags}, a.rates_out)
+        for nm, r, m, s_ in zip(names, rates, mags, sites):
             q = [float(torch.quantile(r, v)) for v in (0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999)]
-            print(f"{nm:>7} rate quantiles .1/1/10/50/90/99/99.9%: " + " ".join(f"{v:.3g}" for v in q))
+            duty = (r / m.clamp(min=1e-9)).clamp(max=1)
+            dq = [float(torch.quantile(duty, v)) for v in (0.5, 0.9, 0.99, 0.999)]
+            div = s_["decay_div"]
+            c_ = (div - 1) / (div - E_EXHAUST)
+            print(f"{nm:>7} rate .1/1/10/50/90/99/99.9%: " + " ".join(f"{v:.3g}" for v in q)
+                  + "  duty 50/90/99/99.9%: " + " ".join(f"{v:.2f}" for v in dq)
+                  + f"  capped at duty {c_:.2f}: {float((duty > c_).float().mean()):.3%}")
     for s in sites:
         print(f"{s['name']:>7}: r {s['r10']:.2f}/{s['r50']:.2f}/{s['r90']:.2f}  drive x{s['drive_mult']:.3f}  "
               f"decay_div {s['decay_div']:.2f}  in band {s['in_band_before']:.0%} -> {s['in_band_after']:.0%}")
