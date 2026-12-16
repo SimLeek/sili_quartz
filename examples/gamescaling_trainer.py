@@ -24,8 +24,9 @@ on another GPU (the P40). Each step:
           [+ energy's setpoint error (--energy-reactivity), injected as a gradient]
    reward (--reward): mi (the arm's pointwise MI), energy (--energy-reward share |
           setpoint), episodic (novelty of layer --novelty-layer against a rolling
-          memory), rnd (random network distillation), or energy,episodic,rnd
-          combined; --critic adds a value head (scalar or vector);
+          memory), rnd (random network distillation), surprise / noop_dev (the query
+          slots' prediction error on the credited frame, after the real action / the idle
+          action), or a combination; --critic adds a value head (scalar or vector);
    log pi is over the actor's own restricted action vocabulary;
 4. every `--merge-every` steps: merge the adapters into the weights, write a
    sync packet (exact fp16 diffs) and the dose for the actor (dose.json).
@@ -305,9 +306,13 @@ def main() -> None:
                          "back into [0.8, 1.25] x their starting norms")
     ap.add_argument("--reward", default="mi",
                     help="PPO reward: mi | empower | energy | episodic | rnd, or a comma-separated combination of "
-                         "energy, episodic, rnd and progress (each standardized by its own running statistics, then "
-                         "summed). progress: learning progress of a self-predictor (SelfPredictor; "
-                         "bend_proofs/learning_progress). "
+                         "energy, episodic, rnd, progress, surprise and noop_dev (each standardized by its own running "
+                         "statistics, then summed). progress: learning progress of a self-predictor (SelfPredictor; "
+                         "bend_proofs/learning_progress). surprise (per-turn, query slots): 0.5 sum (T - P)^2 / v on "
+                         "the credited frame, P the slots' column prediction, v its running per-cell residual "
+                         "variance. noop_dev: the same with P from a second forward with the credited action "
+                         "replaced by the idle action, through the tethered layers only "
+                         "(docs/results/2026-12-15-trap-ranking.md). "
                          "mi: the pointwise MI of the arm; empower: state empowerment (needs --tether chunks); "
                          "or energy curiosity: the drive reduction D(frame k) - D(frame k+1), D = share of the "
                          "input-side neurons energy forced or shut off on the frame (needs a fixed dose > 0)")
@@ -412,9 +417,10 @@ def main() -> None:
     band = RowNormBand(linears) if a.renorm else None
     drive_base: dict[int, tuple[int, float]] = {}  # frame position -> (count, sum of drive reductions)
     drives_set = set(a.reward.split(","))
-    assert drives_set <= {"mi", "energy", "episodic", "rnd", "progress"}, f"unknown --reward {a.reward}"
-    assert len(drives_set) == 1 or drives_set <= {"energy", "episodic", "rnd", "progress"}, \
-        "combine only energy, episodic, rnd, progress"
+    assert drives_set <= {"mi", "energy", "episodic", "rnd", "progress", "surprise", "noop_dev"}, \
+        f"unknown --reward {a.reward}"
+    assert len(drives_set) == 1 or drives_set <= {"energy", "episodic", "rnd", "progress", "surprise", "noop_dev"}, \
+        "combine only energy, episodic, rnd, progress, surprise, noop_dev"
     mix = RewardMix()
     episodic = EpisodicNovelty() if "episodic" in drives_set else None
     rnd = RNDNovelty(d=model.config.text_config.hidden_size, seed=a.seed).to(a.device) if "rnd" in drives_set else None
@@ -814,6 +820,65 @@ def main() -> None:
             lc_meter = _PM(windows=(10, 100))
         trap_hist: list[float] = []  # --trap-signal: every tether error so far (the run median), the last 13 (window)
         wake = {"ema": None, "w": 1.0}  # --wake-from-prediction: the tether error's running mean, the factor
+        surp = {"v": None, "n": 0}  # --reward surprise|noop_dev: per (cell, dim) residual variance of the slots
+        if drives_set & {"surprise", "noop_dev"}:
+            assert query is not None and a.tether == "tokens", "--reward surprise|noop_dev: the query slots' tether"
+        idle_raw = ">0 0 0 ;   ;   ;   ;   ;   ;  " + ACTION_END  # the idle action as the actor samples it
+        # sampled stops at " <|" (the end tag's first token); the rest of the tag is owed to the next turn
+        idle_ids = tok.encode(idle_raw[:-len("action_end|>")], add_special_tokens=False)
+
+        def slot_column(hs_, ids_, turn_, grid_):
+            """The column at the slots opening a turn (its prediction of the turn's frame) and the frame's
+            target cells, as PerTokenTether.step_slots takes them for chunk 0; (None, None) without slots."""
+            img_ = image_runs(ids_, image_token, [turn_["state"]])[0]
+            sl_ = [r_ for r_ in query.slot_runs(ids_) if r_[1] <= img_[0]]
+            if not sl_:
+                return None, None
+            P_ = torch.stack([hs_[j + 1][0, sl_[-1][0]:sl_[-1][1]] for j in range(a.tether_chunk)]).mean(0).float()
+            T_ = pool_cells(hs_[0][0, img_[0]:img_[1]], *merged_grid(grid_), query.k).float()
+            return P_, T_
+
+        class _Stop(Exception):
+            pass
+
+        @torch.no_grad()
+        def idle_column(rows_, s_) -> torch.Tensor | None:
+            """noop_dev: the slots' prediction of rows_[-1]'s frame had rows_[0]'s action been idle. Forwards
+            rows_ from snapshot s_ with that action replaced, through the tethered layers only (a hook stops
+            the forward), with energy and the step meter off and the slot source restored."""
+            rows_cf = [{**rows_[0], "sampled": idle_ids, "raw": idle_raw, "thought": None}] + list(rows_[1:])
+            texts, grid_p, frames = [], s_["grid"], []
+            for r_ in rows_cf:
+                texts.append(base_text.replace(USER_TEXT, query.text(grid_p) + USER_TEXT, 1))
+                frames.append(frame_of(r_["n"]))
+                grid_p = grid_of_frame(frames[-1])
+            inp_, turns_, _ = stream_window(model, proc, s_, rows_cf, frames, texts, think_ids_, exact_tail=True)
+            layers_, caught = model.model.language_model.layers, {}
+
+            def keep(j):
+                def h(_m, _i, out):
+                    caught[j] = out[0] if isinstance(out, tuple) else out
+                    if j == a.tether_chunk - 1:
+                        raise _Stop
+                return h
+
+            hds = [layers_[j].register_forward_hook(keep(j)) for j in range(a.tether_chunk)]
+            was = (energy.enabled, meter.active, query.prev)
+            energy.enabled, meter.active, query.prev = False, False, s_["slot_src"]
+            try:
+                model(**inp_, logits_to_keep=1)
+            except _Stop:
+                pass
+            finally:
+                for h_ in hds:
+                    h_.remove()
+                energy.enabled, meter.active, query.prev = was
+            ids_ = inp_["input_ids"][0].tolist()
+            img_ = image_runs(ids_, image_token, [turns_[-1]["state"]])[0]
+            sl_ = [r_ for r_ in query.slot_runs(ids_) if r_[1] <= img_[0]]
+            if not sl_ or len(caught) < a.tether_chunk:
+                return None
+            return torch.stack([caught[j][0, sl_[-1][0]:sl_[-1][1]] for j in range(a.tether_chunk)]).mean(0).float()
         n_core = 2 * len(mlp_means)  # MLP and attention sites; the input sites come after them
         held_q: list = []  # turns t+1 .. t+K+1 forwarded by the last step (graphs held); refwd: turns forwarded twice
         refwd = 0
@@ -879,6 +944,7 @@ def main() -> None:
             hs_n = tuple(h.detach() for h in nf["hs"])
             hs_a = tuple(h.detach() for h in rw_a["hs"])
             hs_b = tuple(h.detach() for h in rw_b["hs"])
+            grid_b = rw_b["inp"]["image_grid_thw"][0].tolist()
             turn_a, turn_b = rw_a["turn"], rw_b["turn"]
             ids_a, ids_b = rw_a["ids_list"], rw_b["ids_list"]
             n_a, n_b = rw_a["n"], rw_b["n"]
@@ -893,6 +959,26 @@ def main() -> None:
                 reps = torch.stack([hs_a[a.novelty_layer][0, run_a[0]:run_a[1]].mean(0),
                                     hs_b[a.novelty_layer][0, run_b[0]:run_b[1]].mean(0)]).float()
                 per_drive["episodic"] = {0: episodic(reps, [n_a, n_b])[1]}
+            surp_s = None
+            if drives_set & {"surprise", "noop_dev"}:  # the slots' error on the credited frame t+K+1
+                with torch.no_grad():
+                    P_b, T_b = slot_column(hs_b, ids_b, turn_b, grid_b)
+                if P_b is not None:
+                    res_ = (T_b - P_b).pow(2)
+                    if surp["v"] is None or surp["v"].shape != res_.shape:
+                        surp["v"], surp["n"] = res_.clone(), 0
+                    v_ = surp["v"].clamp(min=1e-6)  # the variance before this turn
+                    if "surprise" in drives_set:
+                        per_drive["surprise"] = {0: float(0.5 * (res_ / v_).sum())}
+                    if "noop_dev" in drives_set:
+                        t_i = time.time()
+                        P_0 = idle_column(want[:K + 2], snap)
+                        surp_s = round(time.time() - t_i, 3)
+                        if P_0 is not None and P_0.shape == T_b.shape:
+                            per_drive["noop_dev"] = {0: float(0.5 * ((T_b - P_0).pow(2) / v_).sum())}
+                    surp["n"] += 1
+                    alpha_s = max(1.0 / surp["n"], 0.01)
+                    surp["v"] = (1 - alpha_s) * surp["v"] + alpha_s * res_
             sp_err = None
             if selfpred is not None:  # learning progress of the self-predictor, on the credited transition
                 sp_err = selfpred.step(hs_a, turn_a["state"], hs_b, turn_b["state"])
@@ -1032,6 +1118,7 @@ def main() -> None:
                    "credit_lag": K, "reward_turns": [n_a, n_b],
                    **({"wake": round(wake_used, 3)} if a.wake_from_prediction else {}),
                    **({"selfpred_err": round(sp_err, 5)} if sp_err is not None else {}),
+                   **({"idle_fwd_s": surp_s} if surp_s is not None else {}),
                    **({"drive_signal": drive_out} if drive_out is not None else {}),
                    "reforwarded": refwd,
                    "reward_mean": round(rewards[0], 4) if rewards else None,
