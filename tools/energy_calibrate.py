@@ -42,6 +42,36 @@ from sili_quartz.energy.energy_scan import KL_THRESHOLD  # noqa: E402
 from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
 
 
+def on_runs(on: torch.Tensor) -> torch.Tensor:
+    """Lengths of every run of consecutive active tokens, per neuron, of a (tokens, neurons) bool map."""
+    pad = torch.zeros(1, on.shape[1], dtype=torch.int8, device=on.device)
+    d = torch.diff(torch.cat([pad, on.to(torch.int8), pad]), dim=0)
+    st = (d.T == 1).nonzero()  # (neuron, t), ordered by neuron then t
+    en = (d.T == -1).nonzero()
+    return (en[:, 1] - st[:, 1]).cpu()
+
+
+def hill(x: torch.Tensor, frac: float) -> float:
+    """Hill estimate of the tail index alpha over the top frac of x (> 0): P(X > x) ~ x^-alpha."""
+    x = torch.sort(x[x > 0].double(), descending=True).values
+    k = max(2, int(len(x) * frac))
+    if len(x) <= k:
+        return float("nan")
+    return float(1.0 / torch.log(x[:k] / x[k]).mean())
+
+
+def shape_stats(x: torch.Tensor) -> dict:
+    """Is x lognormal (log x symmetric: skew ~ 0) or power-law tailed (Hill alpha)? x >= 0."""
+    pos = x[x > 0].double()
+    lx = pos.log()
+    sd = float(lx.std())
+    skew = float(((lx - lx.mean()) ** 3).mean() / lx.std() ** 3) if sd > 0 else float("nan")
+    return {"zero_share": round(float((x <= 0).double().mean()), 5), "log_mean": round(float(lx.mean()), 4),
+            "log_sd": round(sd, 4), "log_skew": round(skew, 4), "decades_1_99": round(float(
+                (torch.quantile(pos.float(), 0.99) / torch.quantile(pos.float(), 0.01)).log10()), 3),
+            "hill_top5": round(hill(x, 0.05), 3), "hill_top1": round(hill(x, 0.01), 3)}
+
+
 def in_band(r: torch.Tensor, m: float, div: float) -> float:
     """Share of neurons whose settled energy div (1 - r / m) lies inside the +-2 limits."""
     e = div * (1 - r / m)
@@ -102,6 +132,9 @@ def main() -> None:
     sums: list[torch.Tensor | None] = [None] * len(mods)
     counts = [0] * len(mods)
     act_sums: list[torch.Tensor | None] = [None] * len(mods)
+    sq_sums: list[torch.Tensor | None] = [None] * len(mods)
+    runs_: list[list[torch.Tensor]] = [[] for _ in mods]
+    sites_flat = [m is io_modules(model)[1] for m in mods]  # the merger's rows are image tokens of several frames
     act_cnts: list[torch.Tensor | None] = [None] * len(mods)
     captured: dict[int, torch.Tensor] = {}
 
@@ -124,15 +157,29 @@ def main() -> None:
                 a_cnt = on.sum(0).float()
                 act_sums[i] = a_sum if act_sums[i] is None else act_sums[i] + a_sum
                 act_cnts[i] = a_cnt if act_cnts[i] is None else act_cnts[i] + a_cnt
+                sq = (h * h).sum(0)
+                sq_sums[i] = sq if sq_sums[i] is None else sq_sums[i] + sq
+                if not (sites_flat[i]):  # activation periods: lengths of consecutive active tokens
+                    runs_[i].append(on_runs(on))
     for h in handles:
         h.remove()
 
-    sites, rates, mags = [], [], []
+    sites, rates, mags, dists = [], [], [], []
     for i, nm in enumerate(names):
         r = (sums[i] / counts[i]) / site_mean[i]  # each neuron's mean |activity| over the site mean
         rates.append(r.cpu())
         # mean |activity| while active, over the site mean (0 for a neuron never active)
         mags.append((act_sums[i] / act_cnts[i].clamp(min=1) / site_mean[i]).cpu())
+        mean_ = sums[i] / counts[i]
+        cv = ((sq_sums[i] / counts[i] - mean_ ** 2).clamp(min=0).sqrt() / mean_.clamp(min=1e-12)).cpu()
+        dist = {"rate": shape_stats(r.cpu()), "duty": shape_stats((act_cnts[i] / counts[i]).cpu()),
+                "cv_over_tokens_median": round(float(cv.median()), 4)}  # exponential activity: cv 1
+        if runs_[i]:
+            L = torch.cat(runs_[i]).double()
+            dist["on_runs"] = {"n": int(L.numel()), "mean": round(float(L.mean()), 3),
+                               "q50_90_99_999": [float(torch.quantile(L.float(), q)) for q in (0.5, 0.9, 0.99, 0.999)],
+                               "hill_top5": round(hill(L, 0.05), 3), "hill_top1": round(hill(L, 0.01), 3)}
+        dists.append({"name": names[i], **dist})
         r10, r50, r90 = (float(torch.quantile(r, q)) for q in (0.1, 0.5, 0.9))
         m, div = calibrate_site(r10, r50, r90)
         sites.append({"name": nm, "r10": round(r10, 4), "r50": round(r50, 4), "r90": round(r90, 4),
@@ -140,7 +187,7 @@ def main() -> None:
                       "cost_mult": a.io_cost_mult if nm in ("embed", "merger") else 1.0,
                       "in_band_before": round(in_band(r, 1.0, DECAY_DIV), 4),
                       "in_band_after": round(in_band(r, m, div), 4)})
-    out = {"ref": str(a.ref), "windows": len(starts), "model": a.model,
+    out = {"ref": str(a.ref), "windows": len(starts), "model": a.model, "distributions": dists,
            "means": {"mlp": mlp_means, "attn": attn_means, "io": io_means}, "sites": sites}
     a.out.write_text(json.dumps(out, indent=1))
     if a.rates_out is not None:
@@ -154,6 +201,8 @@ def main() -> None:
             print(f"{nm:>7} rate .1/1/10/50/90/99/99.9%: " + " ".join(f"{v:.3g}" for v in q)
                   + "  duty 50/90/99/99.9%: " + " ".join(f"{v:.2f}" for v in dq)
                   + f"  capped at duty {c_:.2f}: {float((duty > c_).float().mean()):.3%}")
+    for d_ in dists:
+        print(json.dumps(d_))
     for s in sites:
         print(f"{s['name']:>7}: r {s['r10']:.2f}/{s['r50']:.2f}/{s['r90']:.2f}  drive x{s['drive_mult']:.3f}  "
               f"decay_div {s['decay_div']:.2f}  in band {s['in_band_before']:.0%} -> {s['in_band_after']:.0%}")
