@@ -12,6 +12,23 @@ Runs go through `tools/run_queue.py` (`~/runs/queue.json` on the training machin
 Runs are 2 h each by default (the defaults below); several can be queued and any
 new arm can be slotted in after the run in progress.
 
+## Wrapping up Minecraft (user, 2026-12-16)
+
+1. **Energy setup study** (running, ends ~23:30 AZ 12-17; decision ~00:30 AZ 12-18).
+   Arms: ENR (reference), ENP1 (+ per-neuron setpoints), ENP2 (+ actor tonic 0.02),
+   ENP3 (+ frustration channel), ENP1L3 (ENP1 with learner dose 3); 3 seeds each.
+   Graded with run_scorecard vs Root_g, health, trap metrics, forced share, LoRA audit.
+   Background: [energy dose study](docs/results/2026-12-16-energy-dose-study.md).
+2. **Reruns on the winning energy setup** (~32 h, through 12-19): the energy-based trap
+   arms (B, C and T0/A seeds lost to the stale-adapter bug) and the mixed methods (CMB2_n3,
+   C1_notwitch, PG2_pred_critic, FX4_twitch). Not the other energy runs.
+3. **Then:**
+   - Minecraft work moves into `history/`.
+   - Most RL code stays: for most pieces it was never shown that they are *not* needed.
+   - Move to MiniWorld or similar setups: many more puzzles and traps, far fewer menus.
+   - Run small zero / random / infinitesimal-init Qwen-like models side by side, so many
+     experiments run at once and answers come faster and cleaner.
+
 ## Run plan (queued 2026-12-08, snapshot 4067900; ~4-5 days on Bee)
 
 Order, each live run 2 h through `train_session3.sh`, one after another, all after the new-defaults
