@@ -506,3 +506,31 @@ def test_rate_quantiles_clip_each_site_to_its_own_range():
     assert all(0.015 < c < 0.025 for c in clipped.values())
     with pytest.raises(AssertionError):  # a site whose floor quantile is a dead neuron's 0
         apply_rates(en, [torch.zeros(1001), r1], 0.001, 0.999, quantiles=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_per_neuron_rates_run_under_cuda_graph_capture():
+    """The actor captures its decode step in a CUDA graph: the per-neuron rates must not be copied from the
+    host inside the capture (ENP3_smoke died on it). The first eager call moves them to the device."""
+    from sili_quartz.rl.actor_objective import apply_rates
+
+    lin = nn.Identity()
+    en = ScanEnergy([ScanSite(lin, mean=1.0, cost=0.5)])
+    en.reactivity = en.precision = en.wake_gradient = 0.0
+    apply_rates(en, [torch.tensor([0.5, 1.0, 2.0, 4.0])], 0.1, 10.0)
+    en.set_dose(noise_scale=0.0)
+    h = torch.rand(1, 1, 4, device="cuda")
+    out_eager = lin(h)  # eager warm-up (as the actor's prefill)
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        lin(h)
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = lin(h)
+    g.replay()
+    torch.cuda.synchronize()
+    assert out.shape == out_eager.shape and torch.isfinite(out).all()
+    en.remove()

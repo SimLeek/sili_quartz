@@ -37,7 +37,7 @@ from behavior_stats import frame_class  # noqa: E402
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
 from sili_quartz.rl.actor_objective import (  # noqa: E402
-    apply_calibration, image_runs, io_modules, make_energy, site_modules, turn_positions,
+    apply_calibration, apply_rates, image_runs, io_modules, make_energy, site_modules, turn_positions,
 )
 from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
 
@@ -53,6 +53,11 @@ def main() -> None:
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--energy-rates", type=Path, default=None,
+                    help="per-neuron setpoints (energy_calibrate.py --rates-out), floor/ceiling as per-site "
+                         "quantiles --rate-floor-q / --rate-ceiling-q")
+    ap.add_argument("--rate-floor-q", type=float, default=0.001)
+    ap.add_argument("--rate-ceiling-q", type=float, default=0.999)
     a = ap.parse_args()
 
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
@@ -100,6 +105,8 @@ def main() -> None:
     pre_h = [m.register_forward_hook(grab(raw, i)) for i, m in enumerate(mods)]
     energy = make_energy(model, cal["means"]["mlp"], cal["means"]["attn"], io_means=cal["means"]["io"])
     apply_calibration(energy, cal)
+    if a.energy_rates is not None:
+        apply_rates(energy, torch.load(a.energy_rates), a.rate_floor_q, a.rate_ceiling_q, quantiles=True)
     post_h = [m.register_forward_hook(grab(post, i)) for i, m in enumerate(mods)]
     merger = len(mods) - 1
 
@@ -133,7 +140,7 @@ def main() -> None:
                 hs0 = out.hidden_states[0][0, lo:hi].float()
                 target.append(float((hs0 - clean[w_i]).norm() / clean[w_i].norm()))
         n = len(inputs)
-        row = {"dose": d, "windows": n, "target_rel_change": round(sum(target) / n, 5),
+        row = {"dose": d, "rates": a.energy_rates is not None, "windows": n, "target_rel_change": round(sum(target) / n, 5),
                "changed": {nm: round(c / n, 5) for nm, c in zip(names, changed)}}
         L = len(mlp)
         summ = {"embed": row["changed"]["embed"], "merger": row["changed"]["merger"],

@@ -324,7 +324,9 @@ class ScanEnergy:
         self.seen_entries = getattr(self, "seen_entries", 0) + t * b * n
         rate = None
         if site.rate is not None:
-            rate = site.rate.to(device=x.device, dtype=x.dtype).repeat(b)  # (b * n,), rows are batch-major
+            if site.rate.device != x.device:  # once, on the first (eager) call: no host copy under CUDA graph capture
+                site.rate = site.rate.to(x.device)
+            rate = site.rate.to(dtype=x.dtype).repeat(b)  # (b * n,), rows are batch-major
             x = x / rate
         if self.step_seed is None:
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32)
