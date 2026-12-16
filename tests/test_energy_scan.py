@@ -457,3 +457,15 @@ def test_rate_normalisation_is_scanning_activity_over_its_own_rate():
     out_ref = lin(h / r) * r
     en.remove()
     torch.testing.assert_close(out_rate, out_ref)
+
+
+@pytest.mark.parametrize("floor,ceiling", [(0.0, 10.0), (0.1, float("inf")), (1.0, 0.5), (-1.0, 2.0)])
+def test_rate_bounds_must_be_positive_finite_and_ordered(floor, ceiling):
+    from sili_quartz.rl.actor_objective import apply_rates
+
+    en = ScanEnergy([ScanSite(nn.Identity(), mean=1.0, cost=0.5)])
+    with pytest.raises(AssertionError):
+        apply_rates(en, [torch.ones(3)], floor, ceiling)
+    with pytest.raises(AssertionError):
+        apply_rates(en, [torch.tensor([1.0, float("nan"), 1.0])], 0.1, 10.0)
+

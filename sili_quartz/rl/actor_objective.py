@@ -106,9 +106,13 @@ def apply_rates(energy, rates: list[Tensor], floor: float, ceiling: float) -> di
     after apply_calibration, before set_dose. Returns the share of each site's neurons clipped."""
     assert len(rates) == len(energy.sites) - (1 if getattr(energy, "out_index", None) is not None else 0), \
         f"{len(rates)} rate vectors, energy has {len(energy.sites)} sites"
+    assert 0.0 < floor < ceiling < float("inf"), \
+        f"rate floor and ceiling must satisfy 0 < floor < ceiling < inf (got {floor}, {ceiling}): a setpoint " \
+        "of 0 would let a neuron stay off, an infinite one let it stay on"
     clipped = {}
     for i, (site, r) in enumerate(zip(energy.sites, rates)):
         r = r.float()
+        assert bool(torch.isfinite(r).all()), f"site {i}: non-finite rates"
         clipped[i] = float(((r < floor) | (r > ceiling)).float().mean())
         site.rate = r.clamp(floor, ceiling)
         div = site.decay_div if site.decay_div is not None else energy.decay_div
