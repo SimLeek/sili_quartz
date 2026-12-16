@@ -36,7 +36,7 @@ from behavior_stats import frame_class  # noqa: E402
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
 from sili_quartz.rl.actor_objective import (  # noqa: E402
-    DECAY_DIV, E_EXHAUST, calibrate_site, io_modules, measure_io_means, measure_site_means, site_modules,
+    DECAY_DIV, calibrate_site, io_modules, measure_io_means, measure_site_means, site_modules,
 )
 from sili_quartz.energy.energy_scan import KL_THRESHOLD  # noqa: E402
 from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
@@ -192,15 +192,12 @@ def main() -> None:
     a.out.write_text(json.dumps(out, indent=1))
     if a.rates_out is not None:
         torch.save({"rate": rates, "active_mag": mags}, a.rates_out)
-        for nm, r, m, s_ in zip(names, rates, mags, sites):
+        for nm, r, m in zip(names, rates, mags):
             q = [float(torch.quantile(r, v)) for v in (0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999)]
             duty = (r / m.clamp(min=1e-9)).clamp(max=1)
             dq = [float(torch.quantile(duty, v)) for v in (0.5, 0.9, 0.99, 0.999)]
-            div = s_["decay_div"]
-            c_ = (div - 1) / (div - E_EXHAUST)
             print(f"{nm:>7} rate .1/1/10/50/90/99/99.9%: " + " ".join(f"{v:.3g}" for v in q)
-                  + "  duty 50/90/99/99.9%: " + " ".join(f"{v:.2f}" for v in dq)
-                  + f"  capped at duty {c_:.2f}: {float((duty > c_).float().mean()):.3%}")
+                  + "  duty 50/90/99/99.9%: " + " ".join(f"{v:.2f}" for v in dq))
     for d_ in dists:
         print(json.dumps(d_))
     for s in sites:

@@ -259,3 +259,35 @@ def test_actor_stop_joins_the_io_thread_and_writes_the_last_blocks(tmp_path):
     app.stop()
     assert not thread.is_alive() and app._thread is None
     assert not app.returner.pending and len(list((tmp_path / "back").glob("*.pt"))) == app.returned
+
+
+def test_actor_ignores_a_previous_runs_packet_under_the_same_name(tmp_path):
+    """A run reusing a name finds the old run's live packet (high seq) in the sync dir. The actor starts
+    before the learner; it must not take that packet, or it ignores every new packet with a lower seq
+    (2026-12-16: 12 runs played without learned weights)."""
+    import os
+    import time
+
+    torch.manual_seed(0)
+    old = Tiny()
+    old_lora = ContinualLoRA({"a": old.a, "b": old.b}, rank=4)
+    old_pub = LoraPublisher(old_lora, {"norm": old.norm}, tmp_path)
+    old_pub.seq = 499
+    old_pub.publish()  # seq 500, the previous run's last packet
+    past = time.time() - 3600
+    os.utime(tmp_path / "live.pt", (past, past))
+
+    actor = Tiny()
+    learner = copy.deepcopy(actor)
+    app = LoraApplier(actor, tmp_path, background=False, generator=torch.Generator().manual_seed(1))
+    app.poll()
+    assert app.live is None and app.stale_skipped == 1
+    lora = ContinualLoRA({"a": learner.a, "b": learner.b}, rank=4)
+    pub = LoraPublisher(lora, {"norm": learner.norm}, tmp_path)  # the new learner, started after the actor
+    train_step(lora, learner)
+    pub.publish()  # seq 1
+    app.poll()
+    app.drain()
+    assert app.live["seq"] == 1
+    for name in ("a", "b"):
+        assert torch.allclose(getattr(actor, name).weight, effective(learner, lora, name), atol=1e-5)

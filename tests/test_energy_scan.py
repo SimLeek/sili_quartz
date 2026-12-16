@@ -470,16 +470,3 @@ def test_rate_bounds_must_be_positive_finite_and_ordered(floor, ceiling):
         apply_rates(en, [torch.tensor([1.0, float("nan"), 1.0])], 0.1, 10.0)
 
 
-
-def test_active_magnitude_cap_keeps_exhaustion_for_an_always_on_neuron():
-    """A neuron on at every token at its active magnitude has its own rate = that magnitude: as its own
-    setpoint it would never exhaust. Capped at magnitude x (div - 1) / (div + 2), it is shut off; a
-    sparse neuron (on a quarter of tokens, rate well under the cap) keeps its own rate."""
-    r = torch.tensor([3.0, 1.0])  # always on at 3; on 1/4 of the time at 4 (mean 1)
-    mags = torch.tensor([3.0, 4.0])
-    h = torch.tensor([3.0, 1.0]).expand(1, 400, 2).clone()  # each behaving at its mean rate
-    _, uncapped = _rate_run({"rate": [r]}, h)
-    _, capped = _rate_run({"rate": [r], "active_mag": [mags]}, h)
-    assert uncapped[0] == 0  # without the cap, staying on is free
-    assert capped[0] > 0.5  # with it, the always-on neuron is shut off
-    assert capped[1] == 0  # the sparse one is left alone

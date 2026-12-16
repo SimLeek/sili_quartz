@@ -142,6 +142,11 @@ class LoraApplier:
         self.job = None  # the matrix being merged: (key, param, delta parts, target, next row)
         self.applied_matrices = self.sweeps = self.packets = 0
         self.applied_seq: dict[str, int] = {}
+        # a packet written before this applier started belongs to an earlier run under the same name (its seq
+        # can be far above the new learner's, which then never wins): ignore it (2026-12-16, 12 runs lost)
+        # (2 s of slack: file times come from the kernel's coarse clock and can trail time.time() by a tick)
+        self.t_start = time.time() - 2.0
+        self.stale_skipped = 0
         self._last_mtime = 0.0
         self._last_packet_t = 0.0
         self.packet_s = 0.0
@@ -177,6 +182,9 @@ class LoraApplier:
 
     def _poll(self) -> None:
         for p in sorted(self.dir.glob("final_*.pt")):
+            if p.stat().st_mtime < self.t_start:
+                self.stale_skipped += 1
+                continue
             e = int(p.stem.split("_")[1])
             with self.lock:
                 lowest = self._lowest_epoch()
@@ -190,7 +198,11 @@ class LoraApplier:
         live = self.dir / "live.pt"
         if live.exists():
             m = live.stat().st_mtime
-            if m != self._last_mtime:
+            if m < self.t_start:
+                if m != self._last_mtime:
+                    self.stale_skipped += 1
+                    self._last_mtime = m
+            elif m != self._last_mtime:
                 pkt = torch.load(live, map_location="cpu", weights_only=False)
                 with self.lock:
                     if self.live is None or pkt["seq"] > self.live["seq"]:

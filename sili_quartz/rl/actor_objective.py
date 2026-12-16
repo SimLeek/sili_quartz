@@ -100,45 +100,32 @@ def apply_calibration(energy, cal: dict) -> None:
         site.cost_mult = float(c.get("cost_mult", 1.0))
 
 
-E_EXHAUST = -(2 + math.exp(-1)) / (1 - math.exp(-1))  # apply_rates: an always-on neuron's energy settles here
-
-
 def apply_rates(energy, rates, floor: float, ceiling: float) -> dict:
     """Per-neuron setpoints (ScanSite.rate) from energy_calibrate.py --rates-out: each neuron's own mean
     activity over its site mean, clipped to [floor, ceiling] (a dead neuron is still woken up to the
     floor, a runaway one held to the ceiling). Every neuron at its own rate then sits on the setpoint:
-    drive_mult = div / (div - 1) (calibrate_site with r50 = 1); decay_div keeps the site's band.
+    drive_mult = div / (div - 1) (calibrate_site with r50 = 1); decay_div keeps the site's band, so a
+    neuron is still exhausted when it runs above its own rate by (div + 2) / (div - 1).
 
-    Exhaustion is kept: with mean activity rho x its setpoint a neuron settles at e* = div - rho (div - 1),
-    and from the setpoint (e = 1) reaches the shut-off limit (-2) within one integration time (1 / decay
-    tokens) iff e* <= E_EXHAUST = -(2 + 1/e) / (1 - 1/e) (= -3.75; e* = -2 exactly is only approached).
-    A neuron on at every token at its active magnitude m has mean m, so it is shut off within one
-    integration time whenever its setpoint is at most m (div - 1) / (div - E_EXHAUST). With the file's
-    per-neuron active magnitudes, each setpoint is capped there before the floor and ceiling: no
-    neuron's own rate can make staying on free. rates: the file's
-    {"rate": [...], "active_mag": [...]} (or a bare list of rates: no cap). Call after apply_calibration,
-    before set_dose. Returns, per site, the shares of neurons capped and clipped."""
+    No duty-cycle cap: the base model is dense (median neuron above 0.1x its site mean on 94-98% of
+    tokens, 2026-12-16 calibration), so a cap on how often a neuron is on would exhaust every neuron.
+    rates: the file's {"rate": [...], ...} or a bare list. Call after apply_calibration, before set_dose.
+    Returns the share of each site's neurons clipped."""
     assert 0.0 < floor < ceiling < float("inf"), \
         f"rate floor and ceiling must satisfy 0 < floor < ceiling < inf (got {floor}, {ceiling}): a setpoint " \
         "of 0 would let a neuron stay off, an infinite one let it stay on"
-    mags = rates.get("active_mag") if isinstance(rates, dict) else None
     rates = rates["rate"] if isinstance(rates, dict) else rates
     assert len(rates) == len(energy.sites) - (1 if getattr(energy, "out_index", None) is not None else 0), \
         f"{len(rates)} rate vectors, energy has {len(energy.sites)} sites"
-    out = {}
+    clipped = {}
     for i, (site, r) in enumerate(zip(energy.sites, rates)):
         r = r.float()
         assert bool(torch.isfinite(r).all()), f"site {i}: non-finite rates"
-        div = site.decay_div if site.decay_div is not None else energy.decay_div
-        capped = 0.0
-        if mags is not None:
-            cap = mags[i].float() * (div - 1) / (div - E_EXHAUST)
-            capped = float((r > cap).float().mean())
-            r = torch.minimum(r, cap)
-        out[i] = {"capped": round(capped, 5), "clipped": round(float(((r < floor) | (r > ceiling)).float().mean()), 5)}
+        clipped[i] = round(float(((r < floor) | (r > ceiling)).float().mean()), 5)
         site.rate = r.clamp(floor, ceiling)
+        div = site.decay_div if site.decay_div is not None else energy.decay_div
         site.drive_mult = div / (div - 1)
-    return out
+    return clipped
 
 
 def io_modules(model) -> list[nn.Module]:
