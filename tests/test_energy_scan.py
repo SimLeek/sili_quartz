@@ -534,3 +534,39 @@ def test_per_neuron_rates_run_under_cuda_graph_capture():
     torch.cuda.synchronize()
     assert out.shape == out_eager.shape and torch.isfinite(out).all()
     en.remove()
+
+
+def _rows_run(x, rate, rows_independent):
+    mod = nn.Identity()
+    site = ScanSite(mod, mean=0.5, density=0.3, rate=rate)
+    en = ScanEnergy([site])
+    en.rows_independent = rows_independent
+    en.wake_gradient = 0.0  # its signs are drawn per (b * n): a batch and a lone row draw differently
+    en.set_dose(cost_scale=3.0, noise_scale=0.0)
+    x = x.clone().requires_grad_(True)
+    out = mod(x)
+    (out * torch.linspace(-1, 1, out.shape[-1])).sum().backward()
+    return out.detach(), x.grad
+
+
+def test_independent_rows_get_the_gradient_each_model_gets_alone():
+    g = torch.Generator().manual_seed(3)
+    B, T, n = 4, 5, 16
+    x = torch.randn(B, T, n, generator=g)
+    rate = torch.exp(torch.randn(B, n, generator=g) * 0.7)
+    out_b, grad_b = _rows_run(x, rate.reshape(-1), rows_independent=True)
+    for j in range(B):
+        out_1, grad_1 = _rows_run(x[j:j + 1], rate[j], rows_independent=False)
+        torch.testing.assert_close(out_b[j:j + 1], out_1)
+        torch.testing.assert_close(grad_b[j:j + 1], grad_1)
+
+
+def test_per_row_rates_must_match_the_batch():
+    site = ScanSite(nn.Identity(), mean=0.5, rate=torch.ones(3 * 8))
+    en = ScanEnergy([site])
+    with pytest.raises(AssertionError):
+        site.module(torch.randn(2, 4, 8))
+
+
+def test_forced_share_before_any_call_is_zero():
+    assert ScanEnergy([ScanSite(nn.Identity(), mean=0.5)]).forced_share() == 0.0

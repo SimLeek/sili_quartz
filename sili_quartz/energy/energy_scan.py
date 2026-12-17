@@ -31,7 +31,8 @@ import torch
 from torch import Tensor, nn
 
 from sili_quartz.energy.energy import (PRECISION_DEFAULT, REACTIVITY_DEFAULT, REACTIVITY_MAX, REACTIVITY_WARN,
-                                      WAKE_GRADIENT, check_reactivity, population_kl, soft_active, unit_kl)
+                                      WAKE_GRADIENT, check_reactivity, kl_bernoulli, population_kl, soft_active,
+                                      unit_kl)
 
 try:
     import triton
@@ -102,9 +103,30 @@ if triton is not None:
         tl.store(e_ptr + offs, e, mask=mask)
 
 
+_TRITON_OK: dict[int, bool] = {}
+
+
+def _triton_runs(device: torch.device) -> bool:
+    """Whether the kernel launches on this GPU (a Triton build may ship no image for an old arch, e.g.
+    sm_61 on some machines); tried once per device, the reference loop is used where it does not."""
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    if idx not in _TRITON_OK:
+        try:
+            z = torch.zeros(1, 1, device=device)
+            _energy_scan_kernel[(1,)](z, z, torch.zeros(1, device=device), torch.empty_like(z), torch.empty_like(z),
+                                      torch.zeros(4, device=device), z, 1, 1, 1.0, BLOCK=256, STORE_C=False)
+            torch.cuda.synchronize(device)
+            _TRITON_OK[idx] = True
+        except RuntimeError as err:
+            import warnings
+            warnings.warn(f"energy_scan: Triton kernel does not run on {device} ({err}); using the torch loop")
+            _TRITON_OK[idx] = False
+    return _TRITON_OK[idx]
+
+
 def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0, want_c: bool = False):
-    """Same contract as energy_scan_reference; Triton on CUDA, the loop elsewhere."""
-    if triton is None or not h.is_cuda:
+    """Same contract as energy_scan_reference; Triton on CUDA where it runs, the loop elsewhere."""
+    if triton is None or not h.is_cuda or not _triton_runs(h.device):
         return energy_scan_reference(h, e, noise, dose, scale, want_c)
     h = h.contiguous()
     T, M = h.shape
@@ -164,7 +186,8 @@ class ScanSite:
     # and ceiling (actor_objective.apply_rates). Activity is read relative to it, so a neuron at its own
     # rate sits at the setpoint and only its own deviations move its energy (heterogeneous rates allowed:
     # a few busy neurons, most sparse); a fired or shut-off output is scaled back to the neuron's units.
-    # None = one setpoint per site.
+    # None = one setpoint per site. (b * n,) instead: one vector per batch row, batch-major (an ensemble of
+    # independent models in the batch, ScanEnergy.rows_independent).
     rate: Tensor | None = None
 
 
@@ -189,6 +212,12 @@ class ScanEnergy:
         is not a multiple of col are left per-neuron."""
         self.sites, self.decay_div, self.batch, self.col = sites, decay_div, batch, col
         self.enabled = True
+        # rows_independent: each batch row is a separate model (an ensemble of seeds run as one batch). The
+        # unit KL takes each row's rates over the call's tokens instead of over tokens x rows, and the
+        # setpoint error and both KLs are summed over rows instead of averaged, so every row gets the
+        # gradient it would get alone. False: rows are samples of one model (the default).
+        self.rows_independent = False
+        self.seen_entries = 0  # entries seen since the last forced_share()
         # setpoint error (as energy.EnergyDynamics): with reactivity > 0 and grad enabled, each call adds
         # reactivity / 2 * sum over units of (c - cost * |x| - setpoint)^2, averaged over the call's
         # tokens (reactivity is per token: one setting at any window length), c = the energy before the
@@ -321,12 +350,15 @@ class ScanEnergy:
             self.fired[i] = torch.zeros((), device=h.device, dtype=torch.float32)
             self.intervened[i] = torch.zeros((), device=h.device, dtype=torch.float32)
         x = h.transpose(0, 1).reshape(t, b * n)
-        self.seen_entries = getattr(self, "seen_entries", 0) + t * b * n
+        self.seen_entries += t * b * n
         rate = None
         if site.rate is not None:
             if site.rate.device != x.device:  # once, on the first (eager) call: no host copy under CUDA graph capture
                 site.rate = site.rate.to(x.device)
-            rate = site.rate.to(dtype=x.dtype).repeat(b)  # (b * n,), rows are batch-major
+            rate = site.rate.to(dtype=x.dtype)
+            if rate.numel() != b * n:
+                assert rate.numel() == n, f"site {i}: rate has {rate.numel()} entries, expected {n} or {b * n}"
+                rate = rate.repeat(b)  # (b * n,), rows are batch-major
             x = x / rate
         if self.step_seed is None:
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32)
@@ -356,7 +388,8 @@ class ScanEnergy:
                 # energy's setpoint error reactivity/2 * (c - cost*|x| - setpoint)^2: its gradient wrt x,
                 # added in the backward (no graph kept); the value is kept for logging only
                 dev = c - cost * (x.detach().float() / site.scale).abs() - self.setpoint
-                r_tok = self.reactivity / (t * b)  # per token: the sum over tokens becomes a mean
+                # per token: the sum over tokens becomes a mean (per row when rows are separate models)
+                r_tok = self.reactivity / (t if self.rows_independent else t * b)
                 self.aux_terms.append((r_tok / 2 * dev.pow(2).sum()).detach())
                 sp_g = r_tok * dev * (-cost * torch.sign(x.detach().float()) / site.scale)
             if want_wake:
@@ -416,10 +449,17 @@ class ScanEnergy:
                 self.densities[i] = min(max(float(act.detach().mean()), lo), hi)
             d = self.densities[i]
             kl = act.sum() * 0
-            if self.precision > 0:
-                kl = kl + self.precision * population_kl(act, d)
-            if u_prec > 0:
-                kl = kl + u_prec * unit_kl(act, d)
+            if self.rows_independent:  # per model, summed over models
+                if self.precision > 0:
+                    kl = kl + self.precision * b * population_kl(act, d)  # mean over t * b rows, times b
+                if u_prec > 0:
+                    rates = act.reshape(t, b, n).mean(0)  # (b, n): each model's units over its tokens
+                    kl = kl + u_prec * kl_bernoulli(rates, d).mean(-1).sum()
+            else:
+                if self.precision > 0:
+                    kl = kl + self.precision * population_kl(act, d)
+                if u_prec > 0:
+                    kl = kl + u_prec * unit_kl(act, d)
             (g,) = torch.autograd.grad(kl, xs)
         self.kl_terms.append(kl.detach())
         return g
