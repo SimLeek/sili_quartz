@@ -43,7 +43,8 @@ distance from Root_g. Game rates are per hour of play.
 | ENP1L3_n2 | 4/12 | 0.65 | from min 30 | 45 | 26 | 4.0 | 222 | 0.0 | 3.5 |
 | ENP1L3_n3 | 2/12 | 3.52 | from min 20 | 110 | 16 | 5.5 | 174 | 1.1 | 54.5 |
 
-Play minutes under ~100 mean the game was paused or on a menu for the rest of the run (see pauses/h).
+Play minutes under ~100 mean the game was paused or on a menu for the rest of the run (see pauses/h and
+the note on ENP3 below: pausing also held the traps off).
 
 ### Traps (`~/runs/trap_report.py`)
 
@@ -101,6 +102,12 @@ All 15 runs: the first LoRA arrived at decision 1, and the no-learning share was
   Learner dose 3 (ENP1L3) keeps it at ~0.8 and is no healthier.
 - **Traps:** the actor-energy arms ENP2 and ENP3 escape the most (41% and 39%). The seed spread is wide
   (ENP2: 7/11, 8/12, 1/16), so 3 seeds don't separate the arms. Most escapes are Esc.
-- **ENP3 pauses:** it spends a third of its time paused (60–80 play minutes; 95 pauses/h in seed 3).
+- **ENP3 pauses, and pausing held the traps off.** It was paused for a third of the run (60–80 play minutes;
+  190 pauses in seed 3, against 13 in ENR seed 3). Esc ends a trap, and outside chat Esc opens the pause menu.
+  At d53b38a the trap clock only ran in-world, so pausing delayed the next trap: ENP3 got 9–12 traps, ENR
+  11–19. Pauses come while frustrated (median 0.04 at a pause vs 0.00 over the run in seed 3; 0.135 vs 0.006
+  in ENP1L3 seed 3). The median gap between pauses is 4 s (Esc toggling), but the mean pause lasted ~19 s,
+  so whether this is learned avoidance or Esc spam is open. Fixed in c23f06a: paused time now counts toward
+  the next trap.
 - **Actor forced share stays ≤0.05%** with actor energy on. Its effect has to come through the rare forced
   neurons or the drive, not through mass forcing.
