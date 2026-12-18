@@ -63,6 +63,35 @@ def rate_stats(r: torch.Tensor) -> dict:
     return out
 
 
+def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | None, variant: str, seed0: int,
+                dev: torch.device) -> ScanEnergy | None:
+    """ScanEnergy on model.hidden, one batch row per model, setpoints of `kind` (module docstring)."""
+    if kind == "none":
+        return None
+    M, H = model.m, model.hidden_size
+    cal = json.loads(cal_path.read_text())
+    assert cal["variant"] == variant, f"{cal_path} is the {cal['variant']} reference"
+    site = ScanSite(model.hidden, mean=cal["site_mean"], density=cal["density"])
+    energy = ScanEnergy([site])
+    energy.rows_independent = True
+    site.drive_mult = energy.decay_div / (energy.decay_div - 1)
+    g = torch.Generator().manual_seed(10_000 + seed0)
+    r = None
+    if kind == "natural":
+        pool = torch.tensor(cal["rates"])
+        lo, hi = float(torch.quantile(pool, 0.001)), float(torch.quantile(pool, 0.999))
+        assert 0 < lo < hi < math.inf, f"natural rate floor {lo}, ceiling {hi}: a 0 floor lets a neuron stay off"
+        r = pool[torch.randint(0, pool.numel(), (M * H,), generator=g)].clamp(lo, hi)
+    elif kind == "lognormal":
+        r = torch.exp(sigma * torch.randn(M * H, generator=g) - sigma * sigma / 2).clamp(
+            math.exp(-Z999 * sigma - sigma * sigma / 2), math.exp(Z999 * sigma - sigma * sigma / 2))
+    else:
+        assert kind == "site", kind
+    site.rate = None if r is None else r.to(dev)
+    energy.set_dose(cost_scale=dose, noise_scale=dose)
+    return energy
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--init", choices=["zero", "seizure", "random"], required=True)
@@ -88,28 +117,7 @@ def main() -> None:
     model.init(a.init, seeds)
     model.to(dev)
 
-    energy = None
-    if a.energy != "none":
-        cal = json.loads(a.cal.read_text())
-        assert cal["variant"] == a.variant, f"{a.cal} is the {cal['variant']} reference"
-        site = ScanSite(model.hidden, mean=cal["site_mean"], density=cal["density"])
-        energy = ScanEnergy([site])
-        energy.rows_independent = True
-        site.drive_mult = energy.decay_div / (energy.decay_div - 1)
-        g = torch.Generator().manual_seed(10_000 + a.seed0)
-        if a.energy == "natural":
-            pool = torch.tensor(cal["rates"])
-            lo, hi = float(torch.quantile(pool, 0.001)), float(torch.quantile(pool, 0.999))
-            assert 0 < lo < hi < math.inf, f"natural rate floor {lo}, ceiling {hi}: a 0 floor lets a neuron stay off"
-            r = pool[torch.randint(0, pool.numel(), (M * H,), generator=g)].clamp(lo, hi)
-        elif a.energy == "lognormal":
-            s = a.sigma
-            r = torch.exp(s * torch.randn(M * H, generator=g) - s * s / 2).clamp(
-                math.exp(-Z999 * s - s * s / 2), math.exp(Z999 * s - s * s / 2))
-        else:
-            r = None
-        site.rate = None if r is None else r.to(dev)
-        energy.set_dose(cost_scale=a.dose, noise_scale=a.dose)
+    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev)
 
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     fh = open(a.out, "w")
