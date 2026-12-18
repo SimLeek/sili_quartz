@@ -41,10 +41,13 @@ def bits(M: int, T: int, g: torch.Generator, dev) -> torch.Tensor:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--init", choices=["zero", "seizure", "random"], required=True)
-    ap.add_argument("--energy", choices=["none", "site", "natural", "lognormal"], required=True)
+    ap.add_argument("--energy", choices=["none", "site", "natural", "lognormal", "self"], required=True)
     ap.add_argument("--dose", type=float, default=1.0)
     ap.add_argument("--sigma", type=float, default=1.0)
     ap.add_argument("--reactivity", type=float, help="setpoint error gradient (default ScanEnergy's; 0 = off)")
+    ap.add_argument("--rate-tau", type=float, default=1e4, help="self: steps the setpoint's running average spans")
+    ap.add_argument("--self-floor", type=float, default=0.1, help="self: lowest setpoint, x the site mean")
+    ap.add_argument("--self-ceiling", type=float, default=10.0, help="self: highest setpoint, x the site mean")
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
     ap.add_argument("--hidden", type=int, default=64)
@@ -63,7 +66,8 @@ def main() -> None:
     model = EnsembleBasicRNN(M, 2, H, 2).to(dev)
     model.init(a.init, seeds)
     model.to(dev)
-    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity)
+    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity, a.rate_tau,
+                         (a.self_floor, a.self_ceiling))
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     g = torch.Generator().manual_seed(77_000 + a.seed0)
     X_te = bits(M, a.T, torch.Generator().manual_seed(88_000 + a.seed0), dev)
@@ -102,10 +106,12 @@ def main() -> None:
         st = None
         if energy is not None:
             energy.enabled = energy_on
+            energy.adapt_rates = False
             st = [None if s is None else s.clone() for s in energy.states]
         res = run_seq(X, train=False, keep_h=keep_h)
         if energy is not None:
             energy.enabled = True
+            energy.adapt_rates = True
             for s, s0 in zip(energy.states, st):
                 if s is not None and s0 is not None:
                     s.copy_(s0)
@@ -136,7 +142,12 @@ def main() -> None:
     rates = (mean_abs / model_mean.clamp_min(1e-12)).cpu()
     duty = (hs > 0.1 * model_mean[None]).float().mean(0).cpu()
     kp = [len(p) for p in passed]
-    fh.write(json.dumps({
+    extra = {}
+    if energy is not None and energy.sites[0].rate_tau is not None:  # where self-set setpoints settled
+        sp = energy.sites[0].rate.view(M, H).cpu()
+        extra = {"setpoint_stats": [rate_stats(sp[j]) for j in range(M)],
+                 "setpoints": [[round(float(v), 4) for v in sp[j]] for j in range(M)]}
+    fh.write(json.dumps({**extra,
         "kind": "end", "seconds": round(time.time() - t0, 1), "k_passed": kp, "passed_epochs": passed,
         "k_now": k.tolist(), "acc_on": [round(float(v), 4) for v in acc_on], "acc_off": [round(float(v), 4) for v in acc_off],
         "forced_train": round(forced, 6), "model_mean_abs_h": [round(float(v), 5) for v in model_mean[:, 0]],

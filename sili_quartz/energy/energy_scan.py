@@ -191,6 +191,16 @@ class ScanSite:
     # None = one setpoint per site. (b * n,) instead: one vector per batch row, batch-major (an ensemble of
     # independent models in the batch, ScanEnergy.rows_independent).
     rate: Tensor | None = None
+    # self-set per-neuron setpoints (no reference network): with rate_tau set, each neuron's setpoint follows
+    # its own output activity (after energy, so forced firing counts; over the site mean) as a running
+    # average with a time constant of rate_tau tokens, clipped to [rate_floor, rate_ceiling]. It starts at
+    # the site setpoint (rate 1) and replaces `rate`. rate_tau should be far longer than the dose's
+    # integration time, so energy still resists fast swings while each neuron settles at its own rate.
+    # Updates only while ScanEnergy.adapt_rates is True, never on a checkpoint recompute. Not CUDA-graph
+    # safe (a new tensor per call).
+    rate_tau: float | None = None
+    rate_floor: float = 0.1
+    rate_ceiling: float = 10.0
 
 
 class ScanEnergy:
@@ -219,6 +229,7 @@ class ScanEnergy:
         # setpoint error and both KLs are summed over rows instead of averaged, so every row gets the
         # gradient it would get alone. False: rows are samples of one model (the default).
         self.rows_independent = False
+        self.adapt_rates = True  # self-set setpoints (ScanSite.rate_tau) follow activity while True
         self.seen_entries = 0  # entries seen since the last forced_share()
         # setpoint error (as energy.EnergyDynamics): with reactivity > 0 and grad enabled, each call adds
         # reactivity / 2 * sum over units of (c - cost * |x| - setpoint)^2, averaged over the call's
@@ -354,6 +365,12 @@ class ScanEnergy:
         x = h.transpose(0, 1).reshape(t, b * n)
         self.seen_entries += t * b * n
         rate = None
+        if site.rate_tau is not None:
+            assert 0.0 < site.rate_floor <= 1.0 <= site.rate_ceiling < float("inf"), \
+                f"site {i}: self-set rate bounds must hold the start (1): {site.rate_floor}, {site.rate_ceiling}"
+            k = b * n if self.rows_independent else n
+            if site.rate is None or site.rate.numel() != k:
+                site.rate = torch.ones(k, device=h.device, dtype=torch.float32)  # start at the site setpoint
         if site.rate is not None:
             if site.rate.device != x.device:  # once, on the first (eager) call: no host copy under CUDA graph capture
                 site.rate = site.rate.to(x.device)
@@ -362,6 +379,7 @@ class ScanEnergy:
                 assert rate.numel() == n, f"site {i}: rate has {rate.numel()} entries, expected {n} or {b * n}"
                 rate = rate.repeat(b)  # (b * n,), rows are batch-major
             x = x / rate
+        recompute = False
         if self.step_seed is None:
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32)
         else:
@@ -369,6 +387,7 @@ class ScanEnergy:
                 self.snapshots[i] = self.states[i].clone()
             else:
                 self.states[i].copy_(self.snapshots[i])
+                recompute = True
             gen = torch.Generator(device=h.device).manual_seed(self.step_seed * 1000 + i)
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32, generator=gen)
         tracing = self.trace_sites is not None and i in self.trace_sites and b == 1 and not one_step
@@ -419,6 +438,14 @@ class ScanEnergy:
             out = x * gate + const
         if rate is not None:
             out = out * rate  # back to the neuron's own units
+        if site.rate_tau is not None and self.adapt_rates and not recompute:
+            # running average of each neuron's output activity over the site mean, t tokens at once; a new
+            # tensor (the old one is saved for this call's backward)
+            act = (out.detach().float() / site.scale).abs().mean(0) / site.mean
+            if site.rate.numel() == n and b > 1:
+                act = act.view(b, n).mean(0)
+            alpha = 1.0 - (1.0 - 1.0 / site.rate_tau) ** t
+            site.rate = (site.rate * (1.0 - alpha) + alpha * act).clamp(site.rate_floor, site.rate_ceiling)
         self.fired[i].add_((gate == 0).sum())
         # forced to fire (const 2) or shut off while active; a held shut-off has const 0, so the
         # gate and the activity tell it apart from the dead zone

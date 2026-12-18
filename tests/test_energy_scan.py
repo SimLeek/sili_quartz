@@ -570,3 +570,56 @@ def test_per_row_rates_must_match_the_batch():
 
 def test_forced_share_before_any_call_is_zero():
     assert ScanEnergy([ScanSite(nn.Identity(), mean=0.5)]).forced_share() == 0.0
+
+
+def _self_run(levels, steps, tau=50.0, floor=0.1, ceiling=10.0, rows_independent=False, b=1):
+    """Steady activity at `levels` x the site mean, one token per call (an RNN), with self-set setpoints."""
+    site = ScanSite(nn.Identity(), mean=1.0, rate_tau=tau, rate_floor=floor, rate_ceiling=ceiling)
+    en = ScanEnergy([site])
+    en.rows_independent = rows_independent
+    h = torch.tensor(levels).expand(b, 1, len(levels)).clone()
+    outs = [site.module(h) for _ in range(steps)]
+    return site, en, torch.cat(outs, 1)
+
+
+def test_self_set_setpoints_start_at_the_site_setpoint_and_settle_at_each_neurons_rate():
+    """Neurons steady at 3x, 1x and 0.3x the site mean: the setpoints start at 1 and settle near each
+    neuron's own rate, so energy then leaves all three alone (as per-neuron setpoints copied from a
+    reference do, test_per_neuron_rates_leave_each_neuron_at_its_own_rate_alone)."""
+    site, _, out = _self_run([3.0, 1.0, 0.3], steps=1500)
+    assert site.rate.shape == (3,)
+    torch.testing.assert_close(site.rate, torch.tensor([3.0, 1.0, 0.3]), rtol=0.1, atol=0.0)
+    h = torch.tensor([3.0, 1.0, 0.3])
+    assert torch.all(out[0, -200:] == h)  # settled: no neuron forced or shut off
+
+
+def test_self_set_setpoints_hold_their_bounds_for_dead_and_runaway_neurons():
+    site, _, out = _self_run([0.0, 1.0, 100.0], steps=1500)
+    assert site.rate[0] >= 0.1 and site.rate[2] <= 10.0
+    assert out[0, -300:, 0].abs().max() > 0  # a dead neuron is still forced to fire at the floor
+    assert out[0, -300:, 2].min() < 100.0  # a runaway one is still shut off at the ceiling
+
+
+def test_self_set_setpoints_are_per_row_for_independent_models_and_frozen_when_not_adapting():
+    site, en, _ = _self_run([2.0, 0.5], steps=10, rows_independent=True, b=3)
+    assert site.rate.shape == (6,)
+    before = site.rate.clone()
+    en.adapt_rates = False
+    site.module(torch.full((3, 4, 2), 2.0))
+    torch.testing.assert_close(site.rate, before)
+
+
+def test_self_set_setpoints_train_without_autograd_errors():
+    site = ScanSite(nn.Linear(4, 6), mean=0.5, rate_tau=20.0)
+    en = ScanEnergy([site])
+    x = torch.randn(2, 5, 4)
+    for _ in range(3):
+        site.module(x).pow(2).sum().backward()
+    assert site.rate.shape == (6,) and bool(torch.isfinite(site.rate).all())
+
+
+def test_self_set_bounds_must_hold_the_start():
+    site = ScanSite(nn.Identity(), mean=1.0, rate_tau=10.0, rate_floor=1.5)
+    ScanEnergy([site])
+    with pytest.raises(AssertionError):
+        site.module(torch.ones(1, 2, 3))

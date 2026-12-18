@@ -18,7 +18,9 @@ set_dose(dose, dose). Its site mean and KL density (the share of steps a neuron 
 mean, clamped to DENSITY_RANGE) are the healthy reference's (random init, no energy; --cal-out writes one
 file per variant), not measured on the first call (a zero-init net would set its density to the floor). Setpoints: "site" one per site; "natural" each model's per-neuron rates drawn from the reference's
 pooled rates (each neuron's mean |h| over its model's mean), clipped at the pool's 0.001 / 0.999 quantiles;
-"lognormal" exp(sigma z - sigma^2 / 2) (mean 1), clipped at z = +-3.09. Every energy arm sets drive_mult =
+"lognormal" exp(sigma z - sigma^2 / 2) (mean 1), clipped at z = +-3.09; "self" no reference rates:
+each neuron's setpoint starts at the site's and follows its own activity, a running average over
+--rate-tau steps clipped to [--self-floor, --self-ceiling] (ScanSite.rate_tau; frozen while testing). Every energy arm sets drive_mult =
 div / (div - 1), so a neuron at its own rate sits on the setpoint (actor_objective.apply_rates).
 --reactivity 0 turns off only the setpoint error gradient (the no-setpoint ablation).
 
@@ -65,7 +67,8 @@ def rate_stats(r: torch.Tensor) -> dict:
 
 
 def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | None, variant: str, seed0: int,
-                dev: torch.device, reactivity: float | None = None) -> ScanEnergy | None:
+                dev: torch.device, reactivity: float | None = None, rate_tau: float = 1e4,
+                self_bounds: tuple[float, float] = (0.1, 10.0)) -> ScanEnergy | None:
     """ScanEnergy on model.hidden, one batch row per model, setpoints of `kind` (module docstring)."""
     if kind == "none":
         return None
@@ -86,6 +89,9 @@ def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | No
     elif kind == "lognormal":
         r = torch.exp(sigma * torch.randn(M * H, generator=g) - sigma * sigma / 2).clamp(
             math.exp(-Z999 * sigma - sigma * sigma / 2), math.exp(Z999 * sigma - sigma * sigma / 2))
+    elif kind == "self":
+        site.rate_tau = rate_tau
+        site.rate_floor, site.rate_ceiling = self_bounds
     else:
         assert kind == "site", kind
     site.rate = None if r is None else r.to(dev)
@@ -98,10 +104,13 @@ def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | No
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--init", choices=["zero", "seizure", "random"], required=True)
-    ap.add_argument("--energy", choices=["none", "site", "natural", "lognormal"], required=True)
+    ap.add_argument("--energy", choices=["none", "site", "natural", "lognormal", "self"], required=True)
     ap.add_argument("--dose", type=float, default=1.0)
     ap.add_argument("--sigma", type=float, default=1.0, help="lognormal: sd of ln(rate)")
     ap.add_argument("--reactivity", type=float, help="setpoint error gradient (default ScanEnergy's; 0 = off)")
+    ap.add_argument("--rate-tau", type=float, default=1e4, help="self: steps the setpoint's running average spans")
+    ap.add_argument("--self-floor", type=float, default=0.1, help="self: lowest setpoint, x the site mean")
+    ap.add_argument("--self-ceiling", type=float, default=10.0, help="self: highest setpoint, x the site mean")
     ap.add_argument("--variant", choices=["same", "next"], required=True)
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
@@ -121,7 +130,8 @@ def main() -> None:
     model.init(a.init, seeds)
     model.to(dev)
 
-    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity)
+    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity,
+                         a.rate_tau, (a.self_floor, a.self_ceiling))
 
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     fh = open(a.out, "w")
@@ -173,10 +183,12 @@ def main() -> None:
         st = None
         if energy is not None:
             energy.enabled = energy_on
+            energy.adapt_rates = False  # testing leaves self-set setpoints as they were
             st = [None if s is None else s.clone() for s in energy.states]
         res = run_seq(X, task, train=False, keep_h=keep_h)
         if energy is not None:
             energy.enabled = True
+            energy.adapt_rates = True
             for s, s0 in zip(energy.states, st):
                 if s is not None and s0 is not None:
                     s.copy_(s0)  # testing leaves the training state as it was
@@ -221,6 +233,10 @@ def main() -> None:
                "rate_stats": [rate_stats(rates[j]) for j in range(M)],
                "rates": [[round(float(v), 4) for v in rates[j]] for j in range(M)],
                "duty": [[round(float(v), 3) for v in duty[j]] for j in range(M)]}
+        if energy is not None and energy.sites[0].rate_tau is not None:  # where self-set setpoints settled
+            sp = energy.sites[0].rate.view(M, H).cpu()
+            row["setpoint_stats"] = [rate_stats(sp[j]) for j in range(M)]
+            row["setpoints"] = [[round(float(v), 4) for v in sp[j]] for j in range(M)]
         fh.write(json.dumps(row) + "\n")
         fh.flush()
         print(f"{task}: acc_on {acc_on.mean():.3f} acc_off {acc_off.mean():.3f} crit {sum(c is not None for c in crit)}/{M} "
