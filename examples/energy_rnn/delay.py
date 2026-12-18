@@ -10,7 +10,8 @@ timers (k = 1 first, then 2, 3, ...) rather than receive gradient through time. 
 after --advance consecutive epochs over 0.9 on a held-out sequence, k += 1 (up to --k-max). Chance is 0.5.
 
 Energy as train.py (make_energy); its site mean, KL density and natural rates come from this task's
-reference (random init, no energy, --cal-out), measured on its final test.
+reference (random init, no energy, --cal-out), measured on its final test; without --cal, the tanh prior
+(train.py).
 
 Logged per epoch: each model's k and test accuracy; at the end: each model's largest k passed and the
 epoch it passed each k, forced share, the rate shape (train.rate_stats), accuracy with energy off at the
@@ -48,6 +49,7 @@ def main() -> None:
     ap.add_argument("--rate-tau", type=float, default=1e4, help="self: steps the setpoint's running average spans")
     ap.add_argument("--self-floor", type=float, default=0.1, help="self: lowest setpoint, x the site mean")
     ap.add_argument("--self-ceiling", type=float, default=10.0, help="self: highest setpoint, x the site mean")
+    ap.add_argument("--mean-mult", type=float, default=1.0, help="x the site mean (sensitivity sweeps)")
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
     ap.add_argument("--hidden", type=int, default=64)
@@ -67,7 +69,7 @@ def main() -> None:
     model.init(a.init, seeds)
     model.to(dev)
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity, a.rate_tau,
-                         (a.self_floor, a.self_ceiling))
+                         (a.self_floor, a.self_ceiling), a.mean_mult)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     g = torch.Generator().manual_seed(77_000 + a.seed0)
     X_te = bits(M, a.T, torch.Generator().manual_seed(88_000 + a.seed0), dev)

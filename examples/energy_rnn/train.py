@@ -22,7 +22,10 @@ pooled rates (each neuron's mean |h| over its model's mean), clipped at the pool
 each neuron's setpoint starts at the site's and follows its own activity, a running average over
 --rate-tau steps clipped to [--self-floor, --self-ceiling] (ScanSite.rate_tau; frozen while testing). Every energy arm sets drive_mult =
 div / (div - 1), so a neuron at its own rate sits on the setpoint (actor_objective.apply_rates).
---reactivity 0 turns off only the setpoint error gradient (the no-setpoint ablation).
+--reactivity 0 turns off only the setpoint error gradient (the no-setpoint ablation). Without --cal (site,
+self, lognormal): no reference at all, the site mean is tanh's prior E|tanh z| for z ~ N(0, 1) (0.60) and
+the KL density DENSITY_RANGE's ceiling (0.8, where every reference measurement was clamped anyway);
+--mean-mult scales the site mean (sensitivity).
 
 Per epoch: each model's test accuracy (sine: share of steps within 0.1; rare: recall of the 1s; else
 accuracy). Per task end: accuracy with energy on and off on a second held-out sequence, the criterion
@@ -66,16 +69,28 @@ def rate_stats(r: torch.Tensor) -> dict:
     return out
 
 
+def tanh_prior_mean() -> float:
+    """E|tanh(z)|, z ~ N(0, 1): a tanh layer's mean activity at the operating point Xavier/LeCun inits aim
+    for (unit-variance pre-activations). Needs no reference network."""
+    z = torch.linspace(-12, 12, 200_001, dtype=torch.float64)
+    w = torch.exp(-z * z / 2) / math.sqrt(2 * math.pi)
+    return float((torch.tanh(z).abs() * w).sum() * (z[1] - z[0]))
+
+
 def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | None, variant: str, seed0: int,
                 dev: torch.device, reactivity: float | None = None, rate_tau: float = 1e4,
-                self_bounds: tuple[float, float] = (0.1, 10.0)) -> ScanEnergy | None:
+                self_bounds: tuple[float, float] = (0.1, 10.0), mean_mult: float = 1.0) -> ScanEnergy | None:
     """ScanEnergy on model.hidden, one batch row per model, setpoints of `kind` (module docstring)."""
     if kind == "none":
         return None
     M, H = model.m, model.hidden_size
-    cal = json.loads(cal_path.read_text())
-    assert cal["variant"] == variant, f"{cal_path} is the {cal['variant']} reference"
-    site = ScanSite(model.hidden, mean=cal["site_mean"], density=cal["density"])
+    if cal_path is None:  # no reference: the tanh prior, the KL density at DENSITY_RANGE's ceiling
+        assert kind in ("site", "self", "lognormal"), f"{kind} setpoints need the reference's rates (--cal)"
+        cal = {"site_mean": tanh_prior_mean(), "density": DENSITY_RANGE[1]}
+    else:
+        cal = json.loads(cal_path.read_text())
+        assert cal["variant"] == variant, f"{cal_path} is the {cal['variant']} reference"
+    site = ScanSite(model.hidden, mean=cal["site_mean"] * mean_mult, density=cal["density"])
     energy = ScanEnergy([site])
     energy.rows_independent = True
     site.drive_mult = energy.decay_div / (energy.decay_div - 1)
@@ -111,6 +126,7 @@ def main() -> None:
     ap.add_argument("--rate-tau", type=float, default=1e4, help="self: steps the setpoint's running average spans")
     ap.add_argument("--self-floor", type=float, default=0.1, help="self: lowest setpoint, x the site mean")
     ap.add_argument("--self-ceiling", type=float, default=10.0, help="self: highest setpoint, x the site mean")
+    ap.add_argument("--mean-mult", type=float, default=1.0, help="x the site mean (sensitivity sweeps)")
     ap.add_argument("--variant", choices=["same", "next"], required=True)
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
@@ -131,7 +147,7 @@ def main() -> None:
     model.to(dev)
 
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity,
-                         a.rate_tau, (a.self_floor, a.self_ceiling))
+                         a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult)
 
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     fh = open(a.out, "w")
