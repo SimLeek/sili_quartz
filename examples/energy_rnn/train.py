@@ -23,9 +23,9 @@ each neuron's setpoint starts at the site's and follows its own activity, a runn
 --rate-tau steps clipped to [--self-floor, --self-ceiling] (ScanSite.rate_tau; frozen while testing). Every energy arm sets drive_mult =
 div / (div - 1), so a neuron at its own rate sits on the setpoint (actor_objective.apply_rates).
 --reactivity 0 turns off only the setpoint error gradient (the no-setpoint ablation). Without --cal (site,
-self, lognormal): no reference at all, the site mean is tanh's prior E|tanh z| for z ~ N(0, 1) (0.60) and
-the KL density DENSITY_RANGE's ceiling (0.8, where every reference measurement was clamped anyway);
---mean-mult scales the site mean (sensitivity).
+self, lognormal): no reference at all, the site mean is the activation's prior E|act(z)|, z ~ N(0, 1)
+(prior_mean; --act, tanh 0.556) and the KL density DENSITY_RANGE's ceiling (0.8, where every reference
+measurement was clamped anyway); --mean-mult scales the site mean (sensitivity).
 
 Per epoch: each model's test accuracy (sine: share of steps within 0.1; rare: recall of the 1s; else
 accuracy). Per task end: accuracy with energy on and off on a second held-out sequence, the criterion
@@ -49,7 +49,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ensemble_rnn import OUTPUT_SIZES, TASKS, EnsembleBasicRNN, task_batch  # noqa: E402
+from ensemble_rnn import ACTS, OUTPUT_SIZES, TASKS, EnsembleBasicRNN, task_batch  # noqa: E402
 
 from sili_quartz.energy.energy_scan import DENSITY_RANGE, ScanEnergy, ScanSite  # noqa: E402
 
@@ -69,24 +69,26 @@ def rate_stats(r: torch.Tensor) -> dict:
     return out
 
 
-def tanh_prior_mean() -> float:
-    """E|tanh(z)|, z ~ N(0, 1): a tanh layer's mean activity at the operating point Xavier/LeCun inits aim
-    for (unit-variance pre-activations). Needs no reference network."""
+def prior_mean(act: str = "tanh") -> float:
+    """E|act(z)|, z ~ N(0, 1): a layer's mean activity at the operating point Xavier/LeCun/Kaiming inits aim
+    for (unit-variance pre-activations). Needs no reference network (tanh 0.556, relu 0.399, leaky_relu
+    0.403, softplus 0.806)."""
     z = torch.linspace(-12, 12, 200_001, dtype=torch.float64)
     w = torch.exp(-z * z / 2) / math.sqrt(2 * math.pi)
-    return float((torch.tanh(z).abs() * w).sum() * (z[1] - z[0]))
+    return float((ACTS[act](z).abs() * w).sum() * (z[1] - z[0]))
 
 
 def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | None, variant: str, seed0: int,
                 dev: torch.device, reactivity: float | None = None, rate_tau: float = 1e4,
-                self_bounds: tuple[float, float] = (0.1, 10.0), mean_mult: float = 1.0) -> ScanEnergy | None:
+                self_bounds: tuple[float, float] = (0.1, 10.0), mean_mult: float = 1.0,
+                act: str = "tanh") -> ScanEnergy | None:
     """ScanEnergy on model.hidden, one batch row per model, setpoints of `kind` (module docstring)."""
     if kind == "none":
         return None
     M, H = model.m, model.hidden_size
-    if cal_path is None:  # no reference: the tanh prior, the KL density at DENSITY_RANGE's ceiling
+    if cal_path is None:  # no reference: the activation's prior, the KL density at DENSITY_RANGE's ceiling
         assert kind in ("site", "self", "lognormal"), f"{kind} setpoints need the reference's rates (--cal)"
-        cal = {"site_mean": tanh_prior_mean(), "density": DENSITY_RANGE[1]}
+        cal = {"site_mean": prior_mean(act), "density": DENSITY_RANGE[1]}
     else:
         cal = json.loads(cal_path.read_text())
         assert cal["variant"] == variant, f"{cal_path} is the {cal['variant']} reference"
@@ -127,6 +129,7 @@ def main() -> None:
     ap.add_argument("--self-floor", type=float, default=0.1, help="self: lowest setpoint, x the site mean")
     ap.add_argument("--self-ceiling", type=float, default=10.0, help="self: highest setpoint, x the site mean")
     ap.add_argument("--mean-mult", type=float, default=1.0, help="x the site mean (sensitivity sweeps)")
+    ap.add_argument("--act", choices=list(ACTS), default="tanh", help="the hidden nonlinearity")
     ap.add_argument("--variant", choices=["same", "next"], required=True)
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
@@ -142,12 +145,12 @@ def main() -> None:
     dev = torch.device(a.device)
     M, H = a.seeds, a.hidden
     seeds = [a.seed0 + j for j in range(M)]
-    model = EnsembleBasicRNN(M, 2, H, max(OUTPUT_SIZES.values())).to(dev)
+    model = EnsembleBasicRNN(M, 2, H, max(OUTPUT_SIZES.values()), a.act).to(dev)
     model.init(a.init, seeds)
     model.to(dev)
 
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity,
-                         a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult)
+                         a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult, a.act)
 
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     fh = open(a.out, "w")
