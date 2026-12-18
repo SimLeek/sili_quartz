@@ -224,6 +224,9 @@ A loop stretch is a run of consecutive decisions whose action repeats one of the
 - **Long loops happen only with actor energy off and per-neuron setpoints (ENP1, ENP1L3):** 24–55% of the time in loops over 10 s, with stretches of up to 5–11 minutes. ENR, ENP2 and ENP3 have no stretch over 1 minute (ENP2 seed 2: 0.7 min).
 - **ENP2 seed 2's low distinct ratio (0.19) is not looping:** it reuses a few actions, but not back to back.
 
+- **Frustration falls inside long loops.** Its mean is 0.009–0.041 in loops over 1 minute against 0.08–0.21 outside; twitches drop to 0–0.001 per decision, against 0.004–0.013 outside (ENP1 seeds 2 and 3, ENP1L3 seeds 1 and 3). Frustration is extinction: the reward falls below the critic's expectation. A steady loop is expected, so by design it never frustrates.
+- **Conclusion (user, 2026-12-18): actor energy stays on.** Loops of 5–11 minutes are a seizure, the state energy exists to break (EnergyWrapper's seizure init).
+
 ## Observations (no verdict)
 
 - **No arm is healthy.** Root_g has 6/6 healthy windows. The best seed here (ENR seed 1) has 10/12; the
