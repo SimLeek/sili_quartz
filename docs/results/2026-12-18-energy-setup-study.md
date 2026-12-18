@@ -128,6 +128,76 @@ are pre-empowerment runs: none trains on the empowerment reward.
 - **Alarms:** ENP1 loops and turns near-certain (6–9 of 12 windows), ENR seed 2 mashes (7), and ENP1L3
   seed 3 has all three. ENP2 seed 1 and ENR seeds 1 and 3 have no alarm window.
 
+## All metrics per run
+
+Whole-run values from `tools/run_scorecard.py` windows, `tools/probes/action_effect.py` (lag 2) and trainer.jsonl.
+
+- **pr:** participation ratio of layer 13's hidden states over a training batch's tokens, (Σλ)² / Σλ² of their covariance. It counts how many directions the layer effectively uses; a collapse lowers it, and the health dual holds it above 0.8× its early value.
+- **Copy error:** the error of predicting the last frame again, i.e. how much the screen the run saw changes. It is 0.83–0.96 in every run, so differences in tether error are not from runs choosing stiller screens.
+
+**Actions** (medians over 10-minute windows; mouse in px; in/out = inside / outside traps)
+
+| run | distinct actions / decisions | keys used | k80 | key entropy (bits) | no-op share | log-prob / token | mouse out / in trap | distinct keys per decision out / in | share of decisions in traps |
+|---|---|---|---|---|---|---|---|---|---|
+| Root_g | 0.81 | 19 | 6 | 2.97 | 0.064 | -0.468 | 18 / – | 0.68 / – | 0.000 |
+| ENR | 0.81 | 18 | 5 | 2.81 | 0.104 | -0.472 | 18 / 11 | 0.34 / 0.30 | 0.215 |
+| ENR_n2 | 0.99 | 20 | 5 | 2.95 | 0.013 | -0.624 | 248 / 278 | 0.36 / 0.31 | 0.276 |
+| ENR_n3 | 0.90 | 14 | 5 | 2.81 | 0.054 | -0.533 | 58 / 34 | 0.33 / 0.29 | 0.187 |
+| ENP1 | 0.32 | 21 | 6 | 2.79 | 0.026 | -0.189 | 3 / 3 | 0.44 / 0.75 | 0.160 |
+| ENP1_n2 | 0.13 | 11 | 5 | 2.80 | 0.000 | -0.108 | 6 / 6 | 0.20 / 0.16 | 0.321 |
+| ENP1_n3 | 0.05 | 12 | 6 | 2.92 | 0.001 | -0.037 | 2 / 2 | 0.12 / 0.09 | 0.102 |
+| ENP2 | 0.72 | 13 | 3 | 1.97 | 0.006 | -0.385 | 89 / 5 | 0.18 / 0.38 | 0.118 |
+| ENP2_n2 | 0.19 | 15 | 6 | 3.28 | 0.235 | -0.292 | 1 / 0 | 0.25 / 0.19 | 0.102 |
+| ENP2_n3 | 0.65 | 13 | 5 | 2.96 | 0.023 | -0.492 | 7 / 6 | 0.20 / 0.10 | 0.291 |
+| ENP3 | 0.97 | 21 | 6 | 3.08 | 0.004 | -0.669 | 92 / 86 | 0.22 / 0.46 | 0.115 |
+| ENP3_n2 | 0.42 | 19 | 4 | 2.46 | 0.024 | -0.522 | 3 / 3 | 0.56 / 0.45 | 0.174 |
+| ENP3_n3 | 0.92 | 18 | 6 | 2.82 | 0.032 | -0.572 | 52 / 21 | 0.66 / 0.31 | 0.108 |
+| ENP1L3 | 0.05 | 16 | 7 | 3.33 | 0.000 | -0.036 | 179 / 224 | 0.10 / 0.24 | 0.112 |
+| ENP1L3_n2 | 0.46 | 21 | 6 | 3.29 | 0.027 | -0.229 | 42 / 30 | 0.07 / 0.17 | 0.135 |
+| ENP1L3_n3 | 0.31 | 14 | 2 | 1.82 | 0.001 | -0.144 | 125 / 364 | 0.18 / 0.10 | 0.125 |
+
+**Screen and prediction** (screen change in units of D at lag 2; tether and copy errors are medians over trained steps)
+
+| run | idle / mouse / keys share | change after idle / mouse / keys | effect (act − idle) | tether error | copy error (how much the screen changes) | tether / copy | pr |
+|---|---|---|---|---|---|---|---|
+| Root_g | 0.10 / 0.25 / 0.56 | 0.13 / 0.21 / 0.24 | 0.054 | – | – | – | – |
+| ENR | 0.17 / 0.33 / 0.31 | 0.07 / 0.33 / 0.35 | 0.151 | 1.90 | 0.88 | 2.15 | 48.8 |
+| ENR_n2 | 0.04 / 0.60 / 0.32 | 0.07 / 0.35 / 0.43 | 0.320 | 1.79 | 0.94 | 1.89 | 48.5 |
+| ENR_n3 | 0.11 / 0.49 / 0.29 | 0.07 / 0.40 / 0.41 | 0.308 | 2.16 | 0.85 | 2.54 | 49.1 |
+| ENP1 | 0.29 / 0.02 / 0.42 | 0.02 / 0.29 / 0.31 | 0.278 | 3.43 | 0.87 | 3.94 | 52.0 |
+| ENP1_n2 | 0.09 / 0.15 / 0.14 | 0.04 / 0.07 / 0.16 | 0.076 | 3.44 | 0.91 | 3.80 | 51.0 |
+| ENP1_n3 | 0.65 / 0.12 / 0.10 | 0.01 / 0.20 / 0.82 | 0.324 | 3.61 | 0.83 | 4.37 | 54.7 |
+| ENP2 | 0.10 / 0.65 / 0.18 | 0.08 / 0.08 / 0.34 | 0.180 | 3.51 | 0.94 | 3.72 | 52.2 |
+| ENP2_n2 | 0.54 / 0.04 / 0.23 | 0.02 / 0.17 / 0.24 | 0.046 | 3.26 | 0.84 | 3.90 | 51.1 |
+| ENP2_n3 | 0.14 / 0.20 / 0.15 | 0.02 / 0.15 / 0.27 | 0.093 | 3.62 | 0.92 | 3.95 | 54.2 |
+| ENP3 | 0.03 / 0.66 / 0.21 | 0.04 / 0.14 / 0.31 | 0.070 | 2.14 | 0.96 | 2.23 | 55.9 |
+| ENP3_n2 | 0.24 / 0.04 / 0.49 | 0.06 / 0.20 / 0.05 | 0.016 | 4.18 | 0.89 | 4.70 | 49.8 |
+| ENP3_n3 | 0.07 / 0.24 / 0.58 | 0.04 / 0.23 / 0.19 | 0.312 | 2.03 | 0.88 | 2.32 | 54.4 |
+| ENP1L3 | 0.03 / 0.81 / 0.10 | 0.04 / 0.03 / 0.28 | 0.171 | 6.03 | 0.84 | 7.19 | 34.1 |
+| ENP1L3_n2 | 0.19 / 0.51 / 0.08 | 0.02 / 0.12 / 0.29 | 0.026 | 8.26 | 0.96 | 8.62 | 29.3 |
+| ENP1L3_n3 | 0.07 / 0.76 / 0.13 | 0.05 / 0.12 / 0.56 | 0.267 | 3.04 | 0.95 | 3.21 | 20.5 |
+
+**Game** (per hour of play)
+
+| run | play min | pauses/h | mined | picked up | metres | deaths | block types |
+|---|---|---|---|---|---|---|---|
+| Root_g | 26 | – | 154 | 20.4 | 659 | 2.3 | 7 |
+| ENR | 108 | 1.5 | 54 | 5.5 | 754 | 8.9 | 7 |
+| ENR_n2 | 105 | 6.5 | 74 | 16.6 | 773 | 4.6 | 8 |
+| ENR_n3 | 115 | 6.5 | 63 | 7.3 | 747 | 1.0 | 6 |
+| ENP1 | 95 | 19.5 | 5 | 0.0 | 279 | 3.8 | 5 |
+| ENP1_n2 | 108 | 6.0 | 11 | 0.6 | 130 | 0.6 | 5 |
+| ENP1_n3 | 105 | 2.0 | 11 | 1.7 | 184 | 1.1 | 5 |
+| ENP2 | 115 | 8.5 | 15 | 2.6 | 467 | 1.6 | 5 |
+| ENP2_n2 | 98 | 23.5 | 12 | 4.3 | 338 | 1.2 | 6 |
+| ENP2_n3 | 101 | 6.7 | 14 | 1.2 | 220 | 1.8 | 6 |
+| ENP3 | 66 | 13.0 | 35 | 4.6 | 346 | 1.8 | 5 |
+| ENP3_n2 | 80 | 12.5 | 3 | 0.0 | 121 | 0.7 | 3 |
+| ENP3_n3 | 60 | 95.0 | 44 | 5.0 | 472 | 1.0 | 4 |
+| ENP1L3 | 115 | 4.0 | 7 | 2.1 | 129 | 1.0 | 7 |
+| ENP1L3_n2 | 44 | 3.5 | 26 | 4.0 | 222 | 0.0 | 5 |
+| ENP1L3_n3 | 110 | 54.5 | 16 | 5.5 | 174 | 1.1 | 4 |
+
 ## Observations (no verdict)
 
 - **No arm is healthy.** Root_g has 6/6 healthy windows. The best seed here (ENR seed 1) has 10/12; the
