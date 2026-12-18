@@ -90,6 +90,44 @@ All 15 runs: the first LoRA arrived at decision 1, and the no-learning share was
 - Input coherence.
 - Per-window game rates beyond the scorecard's trends.
 
+## Health card (`tools/health_card.py`, user 2026-12-18)
+
+Graded on what the agent and its network do, not on closeness to Root_g. Collapse alarms use fixed
+thresholds: loops when distinct actions / decisions < 0.3, certainty when mean log-prob > −0.1, mashing when
+the median mouse move > 200. Effect is the screen change after acting minus after idling, in units of D, at
+lag 2 (`tools/probes/action_effect.py`). "–" means no window had ≥5 idle and ≥5 acting decisions, i.e. too
+little idling to score, not zero. Input coherence (repertoire probe, GPU) runs after the ENL batch. These
+are pre-empowerment runs: none trains on the empowerment reward.
+
+| run | parsed | input coh. | pred/copy (1st→last third) | effect (1st→last) | pr (1st→last) | learner forced (1st→last) | actor forced | LoRA lag | no weights | traps | escaped | escape s | alarm windows (loops/certain/mash) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Root_g | 1.000 | – | –→– | 0.09→0.10 | 56.97→57.00 | –→– | – | – | – | 0 | – | – | 0/6 (0/0/0) |
+| ENR | 1.000 | – | 3.123→2.760 | 0.23→0.09 | 54.27→39.48 | 0.96→0.96 | 0.0000 | 3 | 0.002 | 19 | 0.47 | 21.5 | 0/12 (0/0/0) |
+| ENR_n2 | 1.000 | – | 5.013→1.672 | 0.24→0.62 | 53.29→39.10 | 0.96→0.96 | 0.0000 | 3 | 0.002 | 19 | 0.37 | 79.7 | 7/12 (0/0/7) |
+| ENR_n3 | 1.000 | – | 6.508→1.700 | 0.23→0.44 | 50.22→43.31 | 0.96→0.96 | 0.0000 | 3 | 0.002 | 11 | 0.00 | – | 0/12 (0/0/0) |
+| ENP1 | 1.000 | – | 7.122→3.721 | 0.22→0.07 | 52.73→56.38 | 0.79→0.61 | 0.0000 | 4 | 0.002 | 11 | 0.27 | 97.0 | 6/12 (6/2/0) |
+| ENP1_n2 | 1.000 | – | 7.421→2.927 | 0.08→– | 50.14→52.23 | 0.78→0.60 | 0.0000 | 5 | 0.001 | 20 | 0.10 | 59.4 | 9/12 (9/5/0) |
+| ENP1_n3 | 1.000 | – | 1.801→12.160 | 0.44→0.00 | 50.85→63.98 | 0.79→0.57 | 0.0000 | 4 | 0.002 | 11 | 0.55 | 2.7 | 9/12 (8/7/1) |
+| ENP2 | 1.000 | – | 5.320→5.645 | 0.22→– | 47.85→55.02 | 0.81→0.59 | 0.0002 | 4 | 0.002 | 11 | 0.64 | 53.3 | 0/12 (0/0/0) |
+| ENP2_n2 | 1.000 | – | 2.702→7.461 | 0.28→-0.00 | 50.57→52.81 | 0.80→0.62 | 0.0002 | 4 | 0.002 | 12 | 0.67 | 39.2 | 7/12 (7/1/0) |
+| ENP2_n3 | 1.000 | – | 1.953→5.350 | 0.10→0.02 | 51.43→55.49 | 0.80→0.69 | 0.0002 | 4 | 0.002 | 16 | 0.06 | 55.7 | 2/11 (2/0/0) |
+| ENP3 | 1.000 | – | 1.862→4.199 | 0.13→0.01 | 52.86→58.64 | 0.78→0.62 | 0.0005 | 4 | 0.002 | 9 | 0.22 | 6.6 | 3/12 (0/0/3) |
+| ENP3_n2 | 1.000 | – | 5.931→4.812 | 0.05→0.01 | 48.19→57.87 | 0.82→0.66 | 0.0004 | 4 | 0.002 | 12 | 0.25 | 57.2 | 2/12 (2/0/0) |
+| ENP3_n3 | 1.000 | – | 4.345→3.259 | 0.37→– | 51.57→56.37 | 0.80→0.59 | 0.0004 | 4 | 0.002 | 12 | 0.67 | 35.1 | 1/12 (0/0/1) |
+| ENP1L3 | 1.000 | – | 3.912→14.508 | 0.17→– | 36.19→27.20 | 0.86→0.82 | 0.0000 | 4 | 0.002 | 8 | 0.25 | 69.0 | 8/12 (7/7/4) |
+| ENP1L3_n2 | 1.000 | – | 5.327→8.285 | 0.30→-0.00 | 28.52→28.28 | 0.86→0.87 | 0.0000 | 5 | 0.002 | 8 | 0.00 | – | 4/12 (4/3/0) |
+| ENP1L3_n3 | 1.000 | – | 4.007→3.469 | 0.41→– | 25.46→17.26 | 0.88→0.84 | 0.0000 | 5 | 0.002 | 11 | 0.46 | 36.1 | 9/12 (6/6/6) |
+
+[exited with code 0]
+
+- **Parsing:** every action parses (the grammar mask), so the parse share does not separate runs.
+- **Prediction:** the tether is worse than copy in every run. It improves over the run in ENR (3–6.5 →
+  1.7–2.8). It worsens in most per-neuron runs (ENP1 seed 3: 1.8 → 12.2, ENP1L3: 3.9 → 14.5).
+- **Participation ratio:** Root_g holds at 57. ENR falls to 39–43; ENP1/2/3 rise slightly, to 52–64;
+  ENP1L3 (learner dose 3) is lowest, at 17–36.
+- **Alarms:** ENP1 loops and turns near-certain (6–9 of 12 windows), ENR seed 2 mashes (7), and ENP1L3
+  seed 3 has all three. ENP2 seed 1 and ENR seeds 1 and 3 have no alarm window.
+
 ## Observations (no verdict)
 
 - **No arm is healthy.** Root_g has 6/6 healthy windows. The best seed here (ENR seed 1) has 10/12; the
