@@ -198,6 +198,32 @@ Whole-run values from `tools/run_scorecard.py` windows, `tools/probes/action_eff
 | ENP1L3_n2 | 44 | 3.5 | 26 | 4.0 | 222 | 0.0 | 5 |
 | ENP1L3_n3 | 110 | 54.5 | 16 | 5.5 | 174 | 1.1 | 4 |
 
+## Loop length (user 2026-12-18: a few repeats in seconds is not an hour of looping)
+
+A loop stretch is a run of consecutive decisions whose action repeats one of the previous 4 (period ≤ 4). Shares are of the run's wall time spent in stretches longer than each threshold (`~/results_data/energy_study/loops.py`). The action is `mouse dx dy scroll ; key steps`.
+
+| run | in loops >10 s | >1 min | >5 min | longest (min) | loop stretches >1 min | top looped action |
+|---|---|---|---|---|---|---|
+| Root_g | 0.00 | 0.00 | 0.00 | 0.1 | 0 | `–` |
+| ENR | 0.00 | 0.00 | 0.00 | 0.2 | 0 | `–` |
+| ENR_n2 | 0.00 | 0.00 | 0.00 | 0.1 | 0 | `–` |
+| ENR_n3 | 0.00 | 0.00 | 0.00 | 0.1 | 0 | `–` |
+| ENP1 | 0.08 | 0.01 | 0.00 | 1.6 | 1 | `3 0 3 ; Alt ; Alt ; Alt ; Alt ; Alt ; Al` |
+| ENP1_n2 | 0.45 | 0.31 | 0.00 | 4.2 | 16 | `-2 3 2 ;  ;  ;  ;  ;  ; ` |
+| ENP1_n3 | 0.50 | 0.29 | 0.00 | 4.8 | 15 | `1 1 1 ;  ;  ;  ;  ;  ; ` |
+| ENP2 | 0.00 | 0.00 | 0.00 | 0.1 | 0 | `–` |
+| ENP2_n2 | 0.04 | 0.00 | 0.00 | 0.7 | 0 | `–` |
+| ENP2_n3 | 0.00 | 0.00 | 0.00 | 0.1 | 0 | `–` |
+| ENP3 | 0.00 | 0.00 | 0.00 | 0.0 | 0 | `–` |
+| ENP3_n2 | 0.00 | 0.00 | 0.00 | 0.1 | 0 | `–` |
+| ENP3_n3 | 0.00 | 0.00 | 0.00 | 0.1 | 0 | `–` |
+| ENP1L3 | 0.55 | 0.39 | 0.05 | 5.6 | 21 | `2 284 0 ;  ;  ;  ;  ;  ; ` |
+| ENP1L3_n2 | 0.24 | 0.03 | 0.00 | 2.1 | 2 | `-1 168 0 ;  ;  ;  ;  ;  ; ` |
+| ENP1L3_n3 | 0.41 | 0.28 | 0.09 | 10.9 | 14 | `197 187 1 ;  ;  ;  ;  ;  ; ` |
+
+- **Long loops happen only with actor energy off and per-neuron setpoints (ENP1, ENP1L3):** 24–55% of the time in loops over 10 s, with stretches of up to 5–11 minutes. ENR, ENP2 and ENP3 have no stretch over 1 minute (ENP2 seed 2: 0.7 min).
+- **ENP2 seed 2's low distinct ratio (0.19) is not looping:** it reuses a few actions, but not back to back.
+
 ## Observations (no verdict)
 
 - **No arm is healthy.** Root_g has 6/6 healthy windows. The best seed here (ENR seed 1) has 10/12; the
