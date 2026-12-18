@@ -112,12 +112,13 @@ def _triton_runs(device: torch.device) -> bool:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     if idx not in _TRITON_OK:
         try:
-            z = torch.zeros(1, 1, device=device)
-            _energy_scan_kernel[(1,)](z, z, torch.zeros(1, device=device), torch.empty_like(z), torch.empty_like(z),
-                                      torch.zeros(4, device=device), z, 1, 1, 1.0, BLOCK=256, STORE_C=False)
-            torch.cuda.synchronize(device)
+            with torch.cuda.device(idx):  # Triton launches on the current device
+                z = torch.zeros(1, 1, device=device)
+                _energy_scan_kernel[(1,)](z, z, torch.zeros(1, device=device), torch.empty_like(z), torch.empty_like(z),
+                                          torch.zeros(4, device=device), z, 1, 1, 1.0, BLOCK=256, STORE_C=False)
+                torch.cuda.synchronize(device)
             _TRITON_OK[idx] = True
-        except RuntimeError as err:
+        except (RuntimeError, ValueError) as err:
             import warnings
             warnings.warn(f"energy_scan: Triton kernel does not run on {device} ({err}); using the torch loop")
             _TRITON_OK[idx] = False
@@ -134,8 +135,9 @@ def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float 
     const = torch.empty_like(h)
     c = torch.empty((T, M), device=h.device, dtype=torch.float32) if want_c else gate
     block = 256
-    _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, c, T, M, float(scale),
-                                                 BLOCK=block, STORE_C=want_c)
+    with torch.cuda.device(h.device):  # Triton launches on the current device
+        _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, c, T, M, float(scale),
+                                                     BLOCK=block, STORE_C=want_c)
     return (gate, const, c) if want_c else (gate, const)
 
 
