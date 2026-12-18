@@ -20,6 +20,64 @@ Reading order:
 Update this file whenever a result moves a piece: link the result doc and add
 a row to the tree.
 
+## Status 2026-12-18: valid vs invalidated
+
+Collected after the energy setup study
+([2026-12-18-energy-setup-study.md](../results/2026-12-18-energy-setup-study.md)). It supersedes older rows
+below where they disagree.
+
+**Required / kept**
+- Grammar-constrained decoding, with the same mask in the trainer (unchanged).
+- The trainer replays energy from the actor's saved state (unchanged).
+- Action-aware prediction (AQ query slots).
+- Credit lag 1. It broke the menu dark room (FX3).
+- Change-weighted tether (floor 0.1 + change); setpoint energy reward + critic; non-zero reactivity
+  (user, 2026-12-11).
+- **Actor energy on, at least a tonic floor (user, 2026-12-18).** With actor energy off and per-neuron
+  setpoints, runs looped for 24–55% of play, in stretches of up to 5–11 minutes. With it on, no loop
+  lasted over about 1 minute, even at 0.02% forcing. This replaces the old "keep off: energy at play
+  time", which was about energy on an unadapted model at doses 1–33.
+- **Per-neuron setpoints** (from the base model's rates, floor and ceiling at the 0.1% / 99.9%
+  quantiles). They cut the learner's forcing from 96% to about 60% and hold the participation ratio
+  (52–56 vs ENR's 39–43). They need actor energy beside them.
+- Prediction-form empowerment as the effect estimator: it ranks trap actions above chance, g 1.4–2.1
+  ([trap ranking](../results/2026-12-15-trap-ranking.md)). It has not been trained on as a reward yet.
+
+**Disfavoured / keep off**
+- **One setpoint per site (ENR).** The learner trains on 96% forced entries, the site mean silences
+  above-mean neurons, and the participation ratio falls over the run (user's read, 2026-12-18).
+- **Learner dose 3 with per-neuron setpoints (ENP1L3):** the participation ratio collapses to 17–36, it
+  loops the longest (up to 11 min), and prediction is worst (up to 8.6× copy).
+- Actor dose 10 when frustrated (ENP3): replaced by dose 1 in ENL33F (pending).
+- Frustration as the only exploration drive. It is extinction, so it falls inside steady loops
+  (0.01–0.04 vs 0.08–0.21 outside) and the twitches stop. It suits traps, not seizures.
+- Episodic novelty divided by its own running mean: it rose during loops (0.45 → 0.52, 0.43 → 0.61). It
+  needs a slow or fixed scale, or Never Give Up's long-term term, to see a loop.
+- Scoring runs by closeness to Root_g (human-like play), and Minecraft game rates as health (a creeper or
+  a hole decides them). Use `tools/health_card.py` and loop length in minutes instead.
+- The older rows stand: output-side tether chunks, energy on output neurons, MI / predictability rewards,
+  rewards containing the policy's own entropy, direct entropy guards, KL to the frozen policy.
+- History-based (kNN) empowerment, parked: at or below chance for every state reading.
+
+**Invalidated runs (bugs, not results)**
+- Before 2026-12-11: actors played on 15–25 s stale video (robonet latency fix).
+- Robonet control loss (fixed in robot_network#9): FX4_twitch, PG2_pred_critic, C1_notwitch,
+  L_CMB2_ctx_n2, TRAP_B, TRAP_A_n2, TRAP_C_n2, TRAP_B_n2, TRAP_T0_n3, TRAP_C_n3, TRAP_B_n3, TRAP_OUT,
+  PG1_n3r2, TRAP_OUT_F, TRAP_OUT_T, and results built on them (PROBE_empower, PROBE_neighbors, the action
+  effect on those runs).
+- Stale LoRA from a reused run name (fixed in d267569): the dose-33 B and C runs that mashed played
+  without learned weights for 79–100% of the session.
+- Trap counts before c23f06a: pausing held the trap clock, so arms that paused got fewer traps.
+
+**Open / pending**
+- Overnight: learner dose 0.33 / 0.1, low tonic actor energy, frustration at dose 1, and frustration +
+  lc boredom drive (ENL33, ENL10, ENL33T, ENL33F, ENL33FL).
+- Empowerment (prediction form) as a reward; surprise as an addition; T0 likely dropped and noop+surprise
+  possibly best (user, 2026-12-15; needs testing).
+- Catastrophic forgetting of trap escapes: Hadamard-LoRA consolidation, later.
+- Lognormal vs natural per-neuron setpoints (the RNN study can't tell them apart at 64 units; ai0 rate-shape
+  runs pending).
+
 ## Core requirements (user, 2026-11-27)
 
 Two things the learning itself must provide. Everything else (health
