@@ -289,8 +289,8 @@ def main():
                     help="test without the game: this death-screen screenshot stands in for robonet "
                          "(sili_quartz/streaming/sim_screen.py); the run stops at respawn (logged: respawn)")
     ap.add_argument("--inject-key", default=None,
-                    help="trap test (docs/results/2026-12-13-frustration-twitch.md): after --inject-every seconds of "
-                         "play (HUD drawn, no chat of the agent's own open), send it through the executor as an "
+                    help="trap test (docs/results/2026-12-13-frustration-twitch.md): after --inject-every seconds "
+                         "(paused and menu time included; no chat of the agent's own open), at the next HUD frame send it through the executor as an "
                          "environment event (never one of the model's tokens), e.g. T opens chat; the trap ends at "
                          "the agent's own Esc or Enter (logged: trap_end). The agent's own press of the key in play "
                          "is logged (own_open) and pauses the clock until its Esc/Enter or --trap-timeout")
@@ -576,9 +576,11 @@ def main():
                         n_own += 1
                         own_open = (n_own, time.time())
                         own_start = n_own
-                    elif in_world(frame):
+                    else:
+                        # Paused or menu time counts too: pausing held the traps off (ENP3: 190 pauses, 9-12
+                        # traps vs ENR's 11-19, 2026-12-18). A trap due while paused fires on the return.
                         play_s += dt_i
-                        if play_s >= a.inject_every:
+                        if in_world(frame) and play_s >= a.inject_every:
                             n_traps += 1
                             trap = {"id": n_traps, "t0": time.time(), "n0": n + 1, "decisions": 0}
                             inj = a.inject_key
