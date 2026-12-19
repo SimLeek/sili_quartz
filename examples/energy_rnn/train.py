@@ -27,7 +27,9 @@ self, lognormal): no reference at all, the site mean is the activation mean E|ac
 (activation_mean; --act, tanh 0.556) and the KL density DENSITY_RANGE's ceiling (0.8, where every reference
 measurement was clamped anyway); --mean-mult scales the site mean (sensitivity, dose included).
 --level-ctl / --level-start: the layer level (ScanSite.level, setpoints only, dose unchanged), fixed or moved
-by task loss (level_control.py), from e.g. 1e-4. Task "latch": a bistable latch (set / reset pulses, target
+by task loss (level_control.py), from e.g. 1e-4. --dose-ctl / --dose-start: the dose per model
+(ScanSite.dose_mult x --dose), fixed or moved by task loss (jitter, progress) above --dose-floor.
+--precision 0 turns off both KLs (the latch-cost diagnostic). Task "latch": a bistable latch (set / reset pulses, target
 = the state), for tiny --hidden (1-4).
 
 Per epoch: each model's test accuracy (sine: share of steps within 0.1; rare: recall of the 1s; else
@@ -85,7 +87,7 @@ def activation_mean(act: str = "tanh") -> float:
 def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | None, variant: str, seed0: int,
                 dev: torch.device, reactivity: float | None = None, rate_tau: float = 1e4,
                 self_bounds: tuple[float, float] = (0.1, 10.0), mean_mult: float = 1.0,
-                act: str = "tanh") -> ScanEnergy | None:
+                act: str = "tanh", precision: float | None = None) -> ScanEnergy | None:
     """ScanEnergy on model.hidden, one batch row per model, setpoints of `kind` (module docstring)."""
     if kind == "none":
         return None
@@ -119,6 +121,8 @@ def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | No
     energy.set_dose(cost_scale=dose, noise_scale=dose)
     if reactivity is not None:  # 0: no setpoint error gradient (fire / shut-off, KLs and wake kept)
         energy.reactivity = reactivity
+    if precision is not None:  # 0: both KLs off (fire / shut-off, setpoint error and wake kept)
+        energy.precision, energy.unit_precision = precision, None
     return energy
 
 
@@ -129,14 +133,57 @@ def add_level_args(ap) -> None:
     ap.add_argument("--level-window", type=int, default=50, help="steps per controller window")
     ap.add_argument("--level-sigma", type=float, default=0.5, help="jitter: log-level perturbation")
     ap.add_argument("--level-lr", type=float, default=0.2, help="controller step on log level")
+    ap.add_argument("--dose-ctl", choices=["fixed", "jitter", "progress"], default="fixed",
+                    help="the per-model dose multiplier's controller on task loss (level_control.py)")
+    ap.add_argument("--dose-start", type=float, default=1.0, help="dose multiplier at the start (x --dose)")
+    ap.add_argument("--dose-floor", type=float, default=0.01, help="lowest dose multiplier (x --dose)")
+    ap.add_argument("--dose-window", type=int, default=100, help="steps per controller window")
+    ap.add_argument("--dose-sigma", type=float, default=0.2, help="jitter: log-dose perturbation")
+    ap.add_argument("--dose-lr", type=float, default=0.2, help="controller step on log dose")
+    ap.add_argument("--precision", type=float, help="both KLs' weight (default ScanEnergy's; 0 = off)")
 
 
-def make_level(a, energy, M: int, dev) -> LevelController | None:
-    """None: no energy, or the level fixed at 1 (the earlier arms)."""
-    if energy is None or (a.level_ctl == "fixed" and a.level_start == 1.0):
+class _Ctls:
+    """The level's and the dose's controllers stepped together."""
+
+    def __init__(self, ctls):
+        self.ctls = ctls
+
+    def step(self, loss_m):
+        for c in self.ctls:
+            c.step(loss_m)
+
+    def center(self):
+        for c in self.ctls:
+            c.center()
+
+    def resume(self):
+        for c in self.ctls:
+            c.resume()
+
+    def stats(self) -> dict:
+        out = {}
+        for c in self.ctls:
+            out.update(c.stats())
+        return out
+
+    def quantiles(self) -> dict:
+        return {k: v for k, v in self.stats().items() if k.endswith("_q10_med_q90")}
+
+
+def make_level(a, energy, M: int, dev) -> _Ctls | None:
+    """None: no energy, or level and dose multiplier both fixed at 1 (the earlier arms)."""
+    if energy is None:
         return None
-    return LevelController(energy.sites[0], M, a.level_ctl, a.level_start, a.level_window, a.level_sigma,
-                           a.level_lr, seed=a.seed0, device=dev)
+    ctls = []
+    if not (a.level_ctl == "fixed" and a.level_start == 1.0):
+        ctls.append(LevelController(energy.sites[0], M, a.level_ctl, a.level_start, a.level_window,
+                                    a.level_sigma, a.level_lr, seed=a.seed0, device=dev))
+    if not (a.dose_ctl == "fixed" and a.dose_start == 1.0):
+        ctls.append(LevelController(energy.sites[0], M, a.dose_ctl, a.dose_start, a.dose_window, a.dose_sigma,
+                                    a.dose_lr, seed=a.seed0 + 7, device=dev, attr="dose_mult",
+                                    floor=a.dose_floor))
+    return _Ctls(ctls) if ctls else None
 
 
 def main() -> None:
@@ -172,7 +219,7 @@ def main() -> None:
     model.to(dev)
 
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity,
-                         a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult, a.act)
+                         a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision)
 
     ctl = make_level(a, energy, M, dev)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
@@ -266,7 +313,7 @@ def main() -> None:
                     crit[j] = ep
             erow = {"kind": "epoch", "task": task, "epoch": ep, "acc": [round(float(v), 4) for v in acc]}
             if ctl is not None:
-                erow["level_log10_q10_med_q90"] = ctl.stats()["level_log10_q10_med_q90"]
+                erow.update(ctl.quantiles())
             fh.write(json.dumps(erow) + "\n")
         acc_on, preds, hs = evaluate(X_fin, task, keep_h=True)
         forced_te = energy.forced_share() if energy is not None else 0.0

@@ -660,3 +660,71 @@ def test_level_per_row_with_self_set_setpoints_settles_relative_to_the_level():
     for _ in range(1500):
         site.module(h)
     torch.testing.assert_close(site.rate, torch.ones(4), rtol=0.1, atol=0.0)
+
+
+def _col_dose(M, seed=1, device="cpu"):
+    g = torch.Generator().manual_seed(seed)
+    m = torch.rand(M, generator=g) * 2
+    return torch.tensor([0.4, 0.3, 0.01, 0.001])[:, None] * m[None, :], m
+
+
+def test_reference_dose_per_column_matches_scalar_dose_column_by_column():
+    h, e, noise, _ = _inputs(M=6)
+    dose, _ = _col_dose(6)
+    g, c = energy_scan_reference(h, e.clone(), noise, dose)
+    for j in range(6):
+        gj, cj = energy_scan_reference(h[:, j:j + 1], e[j:j + 1].clone(), noise[:, j:j + 1], dose[:, j])
+        torch.testing.assert_close(g[:, j:j + 1], gj)
+        torch.testing.assert_close(c[:, j:j + 1], cj)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_triton_dose_per_column_matches_reference():
+    h, e, noise, _ = _inputs(T=33, M=3000, device="cuda")
+    dose, _ = _col_dose(3000, device="cuda")
+    dose = dose.cuda()
+    e1, e2 = e.clone(), e.clone()
+    g1, k1, c1 = energy_scan(h, e1, noise, dose, want_c=True)
+    g2, k2, c2 = energy_scan_reference(h, e2, noise, dose, want_c=True)
+    torch.testing.assert_close(g1, g2)
+    torch.testing.assert_close(k1, k2)
+    torch.testing.assert_close(c1, c2)
+    torch.testing.assert_close(e1, e2)
+
+
+def _dose_run(h, dose_mult=None, set_dose=1.0, reactivity=None, steps=100):
+    site = ScanSite(nn.Identity(), mean=1.0, dose_mult=dose_mult)
+    en = ScanEnergy([site])
+    en.rows_independent = True
+    en.set_dose(set_dose, set_dose)
+    if reactivity is not None:
+        en.reactivity = reactivity
+    torch.manual_seed(0)
+    x = h.clone().requires_grad_(True)
+    outs = [site.module(x) for _ in range(steps)]
+    out = torch.cat(outs, 1)
+    out.sum().backward()
+    return out.detach(), x.grad
+
+
+def test_dose_mult_equals_set_dose_and_per_row_equals_shared():
+    """dose_mult m (one value, or m for every row) is set_dose(m, m): same outputs, same setpoint gradient."""
+    h = torch.tensor([[[0.2, 1.0, 4.0]], [[0.5, 0.0, 0.9]]])  # (b=2, 1, 3)
+    o_set, g_set = _dose_run(h, set_dose=0.3)
+    o_one, g_one = _dose_run(h, dose_mult=torch.tensor(0.3))
+    o_row, g_row = _dose_run(h, dose_mult=torch.tensor([0.3, 0.3]))
+    torch.testing.assert_close(o_one, o_set)
+    torch.testing.assert_close(g_one, g_set)
+    torch.testing.assert_close(o_row, o_set)
+    torch.testing.assert_close(g_row, g_set)
+
+
+def test_dose_mult_per_row_changes_only_its_row():
+    """Row 0 at dose 0.3, row 1 at 1: row 1 is what dose 1 gives it, row 0 differs (rows are separate models)."""
+    h = torch.tensor([[[0.2, 1.0, 4.0]], [[0.5, 0.0, 0.9]]])
+    o_mix, _ = _dose_run(h, dose_mult=torch.tensor([0.3, 1.0]))
+    o_1, _ = _dose_run(h)
+    o_03, _ = _dose_run(h, set_dose=0.3)
+    torch.testing.assert_close(o_mix[1], o_1[1])
+    torch.testing.assert_close(o_mix[0], o_03[0])
+    assert not torch.equal(o_03[0], o_1[0])

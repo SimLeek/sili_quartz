@@ -71,7 +71,7 @@ def main() -> None:
     model.init(a.init, seeds)
     model.to(dev)
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity, a.rate_tau,
-                         (a.self_floor, a.self_ceiling), a.mean_mult, a.act)
+                         (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision)
     ctl = make_level(a, energy, M, dev)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     g = torch.Generator().manual_seed(77_000 + a.seed0)
@@ -145,7 +145,7 @@ def main() -> None:
         consec = torch.where(adv, torch.zeros_like(consec), consec)
         erow = {"kind": "epoch", "epoch": ep, "k": k.tolist(), "acc": [round(float(v), 4) for v in acc]}
         if ctl is not None and ep % 10 == 0:
-            erow["level_log10_q10_med_q90"] = ctl.stats()["level_log10_q10_med_q90"]
+            erow.update(ctl.quantiles())
         fh.write(json.dumps(erow) + "\n")
         if ep % 100 == 0:
             kp = torch.tensor([len(p) for p in passed]).float()

@@ -54,10 +54,14 @@ DENSITY_RANGE = (0.02, 0.8)  # a measured KL density is clamped here (<= 0.8 p, 
 
 def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0,
                           want_c: bool = False):
-    """h, noise: (T, M); e: (M,) state, updated in place; dose: [drive, cost, decay, exploration].
+    """h, noise: (T, M); e: (M,) state, updated in place; dose: [drive, cost, decay, exploration], (4,)
+    or (4, M) (a dose per column, e.g. per model: ScanSite.dose_mult).
     Returns gate (T, M) in h's dtype and const (T, M) in h's dtype; with want_c also
     c (T, M) float32 = e * (1 - decay) + drive + noise, the energy before the token's activity cost."""
-    drive, cost, decay, expl = (float(v) for v in dose)
+    if dose.dim() == 2:
+        drive, cost, decay, expl = (v.float() for v in dose)
+    else:
+        drive, cost, decay, expl = (float(v) for v in dose)
     gates, consts, cs = [], [], []
     for t in range(h.shape[0]):
         x = h[t].float() / scale
@@ -78,14 +82,16 @@ def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, sca
 
 if triton is not None:
     @triton.jit
-    def _energy_scan_kernel(h_ptr, noise_ptr, e_ptr, gate_ptr, const_ptr, dose_ptr, c_ptr, T, M, scale,
+    def _energy_scan_kernel(h_ptr, noise_ptr, e_ptr, gate_ptr, const_ptr, dose_ptr, c_ptr, T, M, scale, DR, DS,
                             BLOCK: tl.constexpr, STORE_C: tl.constexpr):
+        # dose[k] at dose_ptr + k * DR + column * DS: (4,) is DR 1, DS 0; (4, M) is DR M, DS 1
         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < M
-        drive = tl.load(dose_ptr + 0)
-        cost = tl.load(dose_ptr + 1)
-        decay = tl.load(dose_ptr + 2)
-        expl = tl.load(dose_ptr + 3)
+        dcol = tl.where(mask, offs, 0) * DS
+        drive = tl.load(dose_ptr + 0 * DR + dcol)
+        cost = tl.load(dose_ptr + 1 * DR + dcol)
+        decay = tl.load(dose_ptr + 2 * DR + dcol)
+        expl = tl.load(dose_ptr + 3 * DR + dcol)
         e = tl.load(e_ptr + offs, mask=mask, other=0.0)
         for t in range(T):
             x = tl.load(h_ptr + t * M + offs, mask=mask, other=0.0).to(tl.float32) / scale
@@ -119,7 +125,8 @@ def _triton_runs(device: torch.device) -> bool:
             with torch.cuda.device(idx):  # Triton launches on the current device
                 z = torch.zeros(1, 1, device=device)
                 _energy_scan_kernel[(1,)](z, z, torch.zeros(1, device=device), torch.empty_like(z), torch.empty_like(z),
-                                          torch.zeros(4, device=device), z, 1, 1, 1.0, BLOCK=256, STORE_C=False)
+                                          torch.zeros(4, device=device), z, 1, 1, 1.0, 1, 0, BLOCK=256,
+                                          STORE_C=False)
                 torch.cuda.synchronize(device)
             _TRITON_OK[idx] = True
         except (RuntimeError, ValueError) as err:
@@ -135,13 +142,16 @@ def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float 
         return energy_scan_reference(h, e, noise, dose, scale, want_c)
     h = h.contiguous()
     T, M = h.shape
+    dose = dose.contiguous()
+    assert dose.shape in ((4,), (4, M)), f"dose {tuple(dose.shape)}: expected (4,) or (4, {M})"
+    dr, ds = (M, 1) if dose.dim() == 2 else (1, 0)
     gate = torch.empty_like(h)
     const = torch.empty_like(h)
     c = torch.empty((T, M), device=h.device, dtype=torch.float32) if want_c else gate
     block = 256
     with torch.cuda.device(h.device):  # Triton launches on the current device
         _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, c, T, M, float(scale),
-                                                     BLOCK=block, STORE_C=want_c)
+                                                     dr, ds, BLOCK=block, STORE_C=want_c)
     return (gate, const, c) if want_c else (gate, const)
 
 
@@ -209,6 +219,9 @@ class ScanSite:
     # independent models), e.g. set by an outer controller on task loss. Scales the activity the setpoints
     # ask for (and a forced output), not the dose: drive stays cost x mean. None = 1. Must stay > 0.
     level: Tensor | None = None
+    # dose multiplier per model (batch row), () or (b,): scales drive, cost, decay and exploration together
+    # on top of ScanEnergy.set_dose, as set_dose(m, m) would for that row alone. None = 1. Must stay >= 0.
+    dose_mult: Tensor | None = None
 
 
 class ScanEnergy:
@@ -394,6 +407,12 @@ class ScanEnergy:
             rate = lvl if rate is None else rate * lvl
         if rate is not None:
             x = x / rate
+        dose = self.doses[i]
+        if site.dose_mult is not None:
+            dm = site.dose_mult.to(device=x.device, dtype=torch.float32).reshape(-1)
+            assert dm.numel() in (1, b), f"site {i}: dose_mult has {dm.numel()} entries, expected 1 or {b}"
+            dm = dm.repeat_interleave(n) if dm.numel() == b else dm.expand(b * n)
+            dose = dose[:, None] * dm[None, :]  # (4, b * n)
         recompute = False
         if self.step_seed is None:
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32)
@@ -417,8 +436,8 @@ class ScanEnergy:
         want_c = want_aux or want_wake or (tracing and self.trace_mode == "setpoint")
         c = None
         if want_c:
-            gate, const, c = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale, want_c=True)
-            cost = self.doses[i][1]
+            gate, const, c = energy_scan(x.detach(), self.states[i], noise, dose, site.scale, want_c=True)
+            cost = dose[1]
             sp_g = wake_g = x.new_zeros(0, dtype=torch.float32)
             if want_aux:
                 # energy's setpoint error reactivity/2 * (c - cost*|x| - setpoint)^2: its gradient wrt x,
@@ -438,7 +457,7 @@ class ScanEnergy:
             if sp_g.numel() or wake_g.numel():
                 x = _AddGrad.apply(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), self, i)
         else:
-            gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
+            gate, const = energy_scan(x.detach(), self.states[i], noise, dose, site.scale)
         if want_kl:
             kl_g = self._kl_grad(i, x.detach(), gate, const, t, b, n)
             x = _AddGrad.apply(x, x.new_zeros(0, dtype=torch.float32), x.new_zeros(0, dtype=torch.float32), kl_g,
@@ -472,7 +491,7 @@ class ScanEnergy:
         if tracing:
             if self.trace_mode == "setpoint":
                 # energy after the token's activity cost, before the fire / shut-off reset
-                e_after = c - self.doses[i][1] * (x.detach().float() / site.scale).abs()
+                e_after = c - dose[1] * (x.detach().float() / site.scale).abs()
                 self.trace[i] = (e_after - self.setpoint).abs().mean(-1)
                 self.trace_signed[i] = (e_after - self.setpoint).mean(-1)
             else:

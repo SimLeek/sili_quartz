@@ -13,8 +13,17 @@ Two controllers, both on each model's own training loss, averaged over windows o
   expectation raises the level, below lowers it (the RNN's analog of track A's frustration, with the
   loss's running average as the critic). Has no direction of its own; zero drift while L ~ E.
 
+- progress (dose only): theta += lr * (1 - 2 clamp(p / p_ref, 0, 1)), p = (E_slow - E_fast) / E_slow the
+  loss's relative fall (E_fast over expect_windows / 4 windows, E_slow over expect_windows): up while the
+  loss is stuck or rising, down while it falls by p_ref or more. A solved task also reads as stuck, so it
+  raises the dose there (the boredom form); jitter instead lowers a dose that only costs loss.
+
 E: an exponential average of window losses over `expect_windows` windows. Neither controller reads
 energy's own forcing or reward (energy is never tied to its own performance).
+
+The same controller moves the per-model dose (ScanSite.dose_mult, attr="dose_mult") with a floor:
+dose 0 is energy off, so the loss is not flat there the way it is near level 0; the floor keeps enough
+dose to revive a dead or seizing start (dose_5c58f20: 0.01 revived both).
 """
 
 from __future__ import annotations
@@ -27,11 +36,16 @@ from torch import Tensor
 
 class LevelController:
     def __init__(self, site, m: int, mode: str, start: float, window: int = 50, sigma: float = 0.5,
-                 lr: float = 0.2, expect_windows: float = 20.0, seed: int = 0, device="cpu"):
-        assert mode in ("fixed", "jitter", "frustration"), mode
-        assert start > 0, "the level is read in log space: start near 0 (e.g. 1e-4), not at 0"
+                 lr: float = 0.2, expect_windows: float = 20.0, seed: int = 0, device="cpu",
+                 attr: str = "level", floor: float | None = None, p_ref: float = 0.02):
+        assert mode in ("fixed", "jitter", "frustration", "progress"), mode
+        assert start > 0, "the value is read in log space: start near 0 (e.g. 1e-4), not at 0"
         self.site, self.mode, self.window, self.sigma, self.lr = site, mode, window, sigma, lr
+        self.attr, self.p_ref = attr, p_ref
+        self.log_floor = None if floor is None else math.log(floor)
         self.alpha = 1.0 / expect_windows
+        self.alpha_fast = min(1.0, 4.0 / expect_windows)
+        self.E_fast: Tensor | None = None
         self.theta = torch.full((m,), math.log(start), device=device)
         self.g = torch.Generator(device="cpu").manual_seed(55_000 + seed)
         self.sign = torch.ones(m, device=device)
@@ -47,11 +61,17 @@ class LevelController:
     def _draw(self) -> None:
         self.sign = (torch.randint(0, 2, self.sign.shape, generator=self.g) * 2 - 1).float().to(self.theta.device)
 
+    def _clamp(self) -> None:
+        if self.log_floor is not None:
+            self.theta.clamp_(min=self.log_floor)
+
     def _apply(self) -> None:
         th = self.theta
         if self.mode == "jitter":
             th = th + (1 if self.phase == 0 else -1) * self.sign * self.sigma
-        self.site.level = th.exp()
+            if self.log_floor is not None:
+                th = th.clamp(min=self.log_floor)
+        setattr(self.site, self.attr, th.exp())
 
     @torch.no_grad()
     def step(self, loss_m: Tensor) -> None:
@@ -67,8 +87,13 @@ class LevelController:
         self.n = 0
         if self.E is None:
             self.E = L.clone()
+            self.E_fast = L.clone()
         scale = self.E.clamp_min(1e-8)
-        if self.mode == "frustration":
+        if self.mode == "progress":
+            self.E_fast = self.E_fast + self.alpha_fast * (L - self.E_fast)
+            p = (self.E - self.E_fast) / scale
+            self.theta += self.lr * (1 - 2 * (p / self.p_ref).clamp(0, 1))
+        elif self.mode == "frustration":
             self.theta += self.lr * torch.tanh((L - self.E) / scale)
         elif self.phase == 0:
             self.l_plus = L
@@ -79,11 +104,12 @@ class LevelController:
             self.phase = 0
             self._draw()
         self.E = self.E + self.alpha * (L - self.E)
+        self._clamp()
         self._apply()
 
     def center(self) -> None:
         """Testing: the level at theta, without the jitter (resume() puts the training level back)."""
-        self.site.level = self.theta.exp()
+        setattr(self.site, self.attr, self.theta.exp())
 
     def resume(self) -> None:
         self._apply()
@@ -91,5 +117,5 @@ class LevelController:
     def stats(self) -> dict:
         lv = self.theta.exp().cpu()
         q = torch.quantile(lv.log10(), torch.tensor([0.1, 0.5, 0.9]))
-        return {"level_log10_q10_med_q90": [round(float(v), 3) for v in q],
-                "level": [round(float(v), 6) for v in lv]}
+        return {f"{self.attr}_log10_q10_med_q90": [round(float(v), 3) for v in q],
+                self.attr: [round(float(v), 6) for v in lv]}
