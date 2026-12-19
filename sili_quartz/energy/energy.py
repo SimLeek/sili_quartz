@@ -34,7 +34,7 @@ Activations: put energy after an activation that passes gradient for negative in
 tanh, leaky ReLU, softplus; SiLU in the model's `mlp.act_fn` sites). Plain ReLU, and anything else flat
 at zero below zero, is NOT supported: behind it a dead unit gets no gradient from the setpoint or the
 wake gradient (capacity, section 4), so forcing never teaches it to fire. The ensemble RNN
-(examples/energy_rnn, --act) confirms it: zero-init ReLU stayed fully dead with energy on.
+(EnergyWrapper example/ensemble, --act) confirms it: zero-init ReLU stayed fully dead with energy on.
 
 Documents (docs/results/ unless noted):
 - capacity: 2026-12-08-capacity.md;
