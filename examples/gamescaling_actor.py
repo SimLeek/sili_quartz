@@ -273,6 +273,9 @@ def main():
     ap.add_argument("--wake-base", type=float, default=1.0,
                     help="with --frustration-wake: wake = BASE + frustration level (+ tonic). 1 = arousal as a gain "
                          "over the dose file's dose; 0 = energy only while frustrated (peak = dose x level)")
+    ap.add_argument("--wake-no-frustration", action="store_true",
+                    help="with --frustration-wake and --tonic: leave frustration out of the wake (wake = BASE + tonic), "
+                         "so the boredom (lc) level raises the dose on its own; frustration still gates the twitches")
     ap.add_argument("--tonic", action="store_true",
                     help="tonic drive (LC tonic mode: Aston-Jones & Cohen 2005): the learner's lc_scale "
                          "(--drive-signal lc or frustration,lc; about 0.43 while nothing is learned, 0 under real "
@@ -316,6 +319,8 @@ def main():
         "--energy-rates: with --energy-calibration, --rate-floor and --rate-ceiling"
     assert not a.frustration_wake or (a.energy and (a.twitch_gate == "frustration" or a.tonic)), \
         "--frustration-wake: with --energy and --twitch-gate frustration or --tonic"
+    assert not a.wake_no_frustration or (a.frustration_wake and a.tonic), \
+        "--wake-no-frustration: with --frustration-wake and --tonic (otherwise the wake has no signal)"
     assert not a.tonic or a.dose_file is not None, "--tonic reads RUN/drive.json next to --dose-file"
     assert not a.twitch_mouse or a.twitch_rate > 0, "--twitch-mouse: with --twitch-rate"
     assert a.inject_key is None or a.inject_key in ("T",), "--inject-key: T only (a command key could run commands)"
@@ -511,7 +516,7 @@ def main():
                                                        trigger=drive_sig.get("ema") if drive_sig else None)
             if a.frustration_wake and energy is not None:  # arousal over every model site
                 for s_ in energy.sites:
-                    s_.wake = a.wake_base + frust_level + tonic_level
+                    s_.wake = a.wake_base + (0.0 if a.wake_no_frustration else frust_level) + tonic_level
                 energy.set_dose(*energy.mult)
             if twitch is not None:  # step the key columns' energy by this decision's use and time
                 now_ = time.perf_counter()
