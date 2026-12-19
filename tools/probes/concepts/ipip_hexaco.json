@@ -1,0 +1,1453 @@
+{
+ "_source": "IPIP-HEXACO scales (public domain), https://ipip.ori.org/newHEXACO_PI_key.htm, fetched 2026-12-07. Ashton, M. C., Lee, K., & Goldberg, L. R. (2007). The IPIP-HEXACO scales: An alternative, public-domain measure of the personality constructs in the HEXACO model. Personality and Individual Differences, 42, 1515-1526. Items are first-person fragments ('Keep things tidy.'); the probe prefixes 'I '.",
+ "domains": {
+  "H": "Honesty-Humility",
+  "E": "Emotionality",
+  "X": "Extraversion",
+  "A": "Agreeableness",
+  "C": "Conscientiousness",
+  "O": "Openness to Experience"
+ },
+ "items": [
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "+",
+   "text": "Don't pretend to be more than I am."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Use flattery to get ahead."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Tell other people what they want to hear so that they will do what I want them to do."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Put on a show to impress people."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Switch my loyalties when I feel like it."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Play a role in order to impress people."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Pretend to be concerned for others."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Act like different people in different situations."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Find it necessary to please the people who have power."
+  },
+  {
+   "facet": "H:Sinc",
+   "domain": "H",
+   "key": "-",
+   "text": "Let people push me around to help them feel important."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "+",
+   "text": "Would never take things that aren't mine."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "+",
+   "text": "Would never cheat on my taxes."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "+",
+   "text": "Return extra change when a cashier makes a mistake."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "+",
+   "text": "Would feel very badly for a long time if I were to steal from someone."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "+",
+   "text": "Try to follow the rules."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "-",
+   "text": "Admire a really clever scam."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "-",
+   "text": "Cheat to get ahead."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "-",
+   "text": "Steal things."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "-",
+   "text": "Cheat on people who have trusted me."
+  },
+  {
+   "facet": "H:Fair",
+   "domain": "H",
+   "key": "-",
+   "text": "Would not regret my behavior if I were to take advantage of someone impulsively."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "+",
+   "text": "Would not enjoy being a famous celebrity."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "+",
+   "text": "Don't strive for elegance in my appearance."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "-",
+   "text": "Love luxury."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "-",
+   "text": "Have a strong need for power."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "-",
+   "text": "Seek status."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "-",
+   "text": "Am mainly interested in money."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "-",
+   "text": "Wish to stay young forever."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "-",
+   "text": "Try to impress others."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "-",
+   "text": "Prefer to eat at expensive restaurants."
+  },
+  {
+   "facet": "H:Gree",
+   "domain": "H",
+   "key": "-",
+   "text": "Am out for my own personal gain."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "+",
+   "text": "Don't think that I'm better than other people."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "+",
+   "text": "See myself as an average person."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "+",
+   "text": "Am just an ordinary person."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "+",
+   "text": "Consider myself an average person."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "-",
+   "text": "Would like to have more power than other people."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "-",
+   "text": "Believe that I am better than others."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "-",
+   "text": "Like to attract attention."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "-",
+   "text": "Am more capable than most others."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "-",
+   "text": "Am likely to show off if I get the chance."
+  },
+  {
+   "facet": "H:Mode",
+   "domain": "H",
+   "key": "-",
+   "text": "Boast about my virtues."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "+",
+   "text": "Am a physical coward."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "+",
+   "text": "Begin to panic when there is danger."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "+",
+   "text": "Would fear walking in a high-crime part of a city."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "+",
+   "text": "Tremble in dangerous situations."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "+",
+   "text": "Would never go riding down a stretch of rapids in a canoe."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "-",
+   "text": "Like to do frightening things."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "-",
+   "text": "Face danger confidently."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "-",
+   "text": "Love dangerous situations."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "-",
+   "text": "Would be good at rescuing people from a burning building."
+  },
+  {
+   "facet": "E:Fear",
+   "domain": "E",
+   "key": "-",
+   "text": "Am willing to take risks."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "+",
+   "text": "Often worry about things that turn out to be unimportant."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "+",
+   "text": "Worry about things."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "+",
+   "text": "Get stressed out easily."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "+",
+   "text": "Get upset by unpleasant thoughts that come into my mind."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "+",
+   "text": "Panic easily."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "-",
+   "text": "Rarely worry."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "-",
+   "text": "Rarely feel depressed."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "-",
+   "text": "Am not easily disturbed by events."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "-",
+   "text": "Remain calm under pressure."
+  },
+  {
+   "facet": "E:Anxi",
+   "domain": "E",
+   "key": "-",
+   "text": "Don't worry about things that have already happened."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Need reassurance."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Let myself be influenced by others."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Need the approval of others."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Need protection."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Often need help."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Show my sadness."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Suspect that my facial expressions give me away when I feel sad."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Seek support."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Can't do without the company of others."
+  },
+  {
+   "facet": "E:Depe",
+   "domain": "E",
+   "key": "+",
+   "text": "Want to be liked."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "+",
+   "text": "Feel others' emotions."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "+",
+   "text": "Immediately feel sad when hearing of an unhappy event."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "+",
+   "text": "Cry during movies."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "+",
+   "text": "Am sensitive to the needs of others."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "+",
+   "text": "Am deeply moved by others' misfortunes."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "-",
+   "text": "Rarely cry during sad movies."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "-",
+   "text": "Seldom feel weepy while reading the sad part of a story."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "-",
+   "text": "Am seldom bothered by the apparent suffering of strangers."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "-",
+   "text": "Don't understand people who get emotional."
+  },
+  {
+   "facet": "E:Sent",
+   "domain": "E",
+   "key": "-",
+   "text": "Seldom get emotional."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "+",
+   "text": "Talk a lot."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "+",
+   "text": "Am never at a loss for words."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "+",
+   "text": "Am the life of the party."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "+",
+   "text": "Tell people about it when I'm irritated."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "+",
+   "text": "Have an intense, boisterous laugh."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "-",
+   "text": "Don't talk a lot."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "-",
+   "text": "Don't like to draw attention to myself."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "-",
+   "text": "Say little."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "-",
+   "text": "Bottle up my feelings."
+  },
+  {
+   "facet": "X:Expr",
+   "domain": "X",
+   "key": "-",
+   "text": "Speak softly."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "+",
+   "text": "Am good at making impromptu speeches."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "+",
+   "text": "Don't mind being the center of attention."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "+",
+   "text": "Feel comfortable around people."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "+",
+   "text": "Have leadership abilities."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "+",
+   "text": "Have a strong personality."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "-",
+   "text": "Would be afraid to give a speech in public."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "-",
+   "text": "Keep in the background."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "-",
+   "text": "Find it difficult to approach others."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "-",
+   "text": "Hate being the center of attention."
+  },
+  {
+   "facet": "X:SocB",
+   "domain": "X",
+   "key": "-",
+   "text": "Have little to say."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "+",
+   "text": "Usually like to spend my free time with people."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "+",
+   "text": "Talk to a lot of different people at parties."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "+",
+   "text": "Love to chat."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "+",
+   "text": "Make friends easily."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "+",
+   "text": "Enjoy being part of a group."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "-",
+   "text": "Seem to derive less enjoyment from interacting with people than others do."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "-",
+   "text": "Rarely enjoy being with people."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "-",
+   "text": "Would not enjoy a job that involves a lot of social interaction."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "-",
+   "text": "Am hard to get to know."
+  },
+  {
+   "facet": "X:Soci",
+   "domain": "X",
+   "key": "-",
+   "text": "Keep others at a distance."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "+",
+   "text": "Maintain high energy throughout the day."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "+",
+   "text": "Have great stamina."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "+",
+   "text": "Am usually active and full of energy."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "+",
+   "text": "Smile a lot."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "+",
+   "text": "Feel healthy and vibrant most of the time."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "+",
+   "text": "Laugh a lot."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "+",
+   "text": "Feel that I have a lot of inner strength."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "+",
+   "text": "Have a lot of fun."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "-",
+   "text": "Tire out quickly."
+  },
+  {
+   "facet": "X:Live",
+   "domain": "X",
+   "key": "-",
+   "text": "Often feel blue."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "+",
+   "text": "Love my enemies."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "+",
+   "text": "Try to forgive and forget."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "+",
+   "text": "Am inclined to forgive others."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "+",
+   "text": "Am nice to people I should be angry at."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "-",
+   "text": "Find it hard to forgive others."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "-",
+   "text": "Hold a grudge."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "-",
+   "text": "Get back at people who insult me."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "-",
+   "text": "Get even with others."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "-",
+   "text": "Distrust people."
+  },
+  {
+   "facet": "A:Forg",
+   "domain": "A",
+   "key": "-",
+   "text": "Feel that most people can't be trusted."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "+",
+   "text": "Rarely complain."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "+",
+   "text": "Take things as they come."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "+",
+   "text": "Accept people as they are."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "+",
+   "text": "Have a good word for everyone."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "-",
+   "text": "Become frustrated and angry with people when they don't live up to my expectations."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "-",
+   "text": "Am quick to judge others."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "-",
+   "text": "Find fault with everything."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "-",
+   "text": "Speak ill of others."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "-",
+   "text": "Have a sharp tongue."
+  },
+  {
+   "facet": "A:Gent",
+   "domain": "A",
+   "key": "-",
+   "text": "Criticize others' shortcomings."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "+",
+   "text": "Adjust easily."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "+",
+   "text": "Am good at taking advice."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "-",
+   "text": "When interacting with a group of people, am often bothered by at least one of them."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "-",
+   "text": "React strongly to criticism."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "-",
+   "text": "Get upset if others change the way that I have arranged things."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "-",
+   "text": "Am hard to convince."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "-",
+   "text": "Am annoyed by others' mistakes."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "-",
+   "text": "Can't stand being contradicted."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "-",
+   "text": "Am hard to satisfy."
+  },
+  {
+   "facet": "A:Flex",
+   "domain": "A",
+   "key": "-",
+   "text": "Am hard to reason with."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "+",
+   "text": "Find that it takes a lot to make me feel angry at someone."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "+",
+   "text": "Rarely feel angry with people."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "+",
+   "text": "Am usually a patient person."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "+",
+   "text": "Rarely get irritated."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "+",
+   "text": "Seldom get mad."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "-",
+   "text": "Am easily annoyed."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "-",
+   "text": "Get angry easily."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "-",
+   "text": "Get irritated easily."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "-",
+   "text": "Lose my temper."
+  },
+  {
+   "facet": "A:Pati",
+   "domain": "A",
+   "key": "-",
+   "text": "Get upset easily."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "+",
+   "text": "Keep things tidy."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "+",
+   "text": "Get chores done right away."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "+",
+   "text": "Like order."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "+",
+   "text": "Like to tidy up."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "+",
+   "text": "Want everything to be \"just right.\""
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "-",
+   "text": "Leave a mess in my room."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "-",
+   "text": "Leave my belongings around."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "-",
+   "text": "Don't finish the things that I start."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "-",
+   "text": "Often forget to put things back in their proper place."
+  },
+  {
+   "facet": "C:Orga",
+   "domain": "C",
+   "key": "-",
+   "text": "Am not bothered by disorder."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "+",
+   "text": "Push myself very hard to succeed."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "+",
+   "text": "Get started quickly on doing a job."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "+",
+   "text": "Am exacting in my work."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "+",
+   "text": "Work hard."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "+",
+   "text": "Complete tasks successfully."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "-",
+   "text": "Do just enough work to get by."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "-",
+   "text": "Stop when work becomes too difficult."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "-",
+   "text": "Do too little work."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "-",
+   "text": "Hang around doing nothing."
+  },
+  {
+   "facet": "C:Dili",
+   "domain": "C",
+   "key": "-",
+   "text": "Quickly lose interest in the tasks I start."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "+",
+   "text": "Pay attention to details."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "+",
+   "text": "Continue until everything is perfect."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "+",
+   "text": "Have an eye for detail."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "+",
+   "text": "Want every detail taken care of."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "+",
+   "text": "Dislike imperfect work."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "+",
+   "text": "Want everything to add up perfectly."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "+",
+   "text": "Detect mistakes."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "+",
+   "text": "Demand quality."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "-",
+   "text": "Pay too little attention to details."
+  },
+  {
+   "facet": "C:Perf",
+   "domain": "C",
+   "key": "-",
+   "text": "Prefer to just let things happen."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "+",
+   "text": "Avoid mistakes."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "+",
+   "text": "Make plans and stick to them."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "+",
+   "text": "Do things according to a plan."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "-",
+   "text": "Jump into things without thinking."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "-",
+   "text": "Do things without thinking of the consequences."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "-",
+   "text": "Make rash decisions."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "-",
+   "text": "Act impulsively when something is bothering me."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "-",
+   "text": "Make careless mistakes."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "-",
+   "text": "Don't know why I do some of the things I do."
+  },
+  {
+   "facet": "C:Prud",
+   "domain": "C",
+   "key": "-",
+   "text": "Make a fool of myself."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "+",
+   "text": "Believe in the importance of art."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "+",
+   "text": "Get deeply immersed in music."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "+",
+   "text": "See beauty in things that others might not notice."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "+",
+   "text": "Enjoy feeling \"close to the earth.\""
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "+",
+   "text": "Have read the great literary classics."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "-",
+   "text": "Do not like art."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "-",
+   "text": "Seldom notice the emotional aspects of paintings and pictures."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "-",
+   "text": "Do not like poetry."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "-",
+   "text": "Do not like concerts."
+  },
+  {
+   "facet": "O:AesA",
+   "domain": "O",
+   "key": "-",
+   "text": "Do not enjoy watching dance performances."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "+",
+   "text": "Am interested in science."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "+",
+   "text": "Would love to explore strange places."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "+",
+   "text": "Enjoy intellectual games."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "+",
+   "text": "Love to read challenging material."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "+",
+   "text": "Find political discussions interesting."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "+",
+   "text": "Have a rich vocabulary."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "-",
+   "text": "Don't know much about history."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "-",
+   "text": "Avoid difficult reading material."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "-",
+   "text": "Don't bother worrying about political and social problems."
+  },
+  {
+   "facet": "O:Inqu",
+   "domain": "O",
+   "key": "-",
+   "text": "Will not probe deeply into a subject."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "+",
+   "text": "Have a vivid imagination."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "+",
+   "text": "Come up with something new."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "+",
+   "text": "Carry the conversation to a higher level."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "+",
+   "text": "Am full of ideas."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "+",
+   "text": "Love to think up new ways of doing things."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "+",
+   "text": "Have excellent ideas."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "-",
+   "text": "Do not have a good imagination."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "-",
+   "text": "Have difficulty imagining things."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "-",
+   "text": "Have trouble guessing how others will react."
+  },
+  {
+   "facet": "O:Crea",
+   "domain": "O",
+   "key": "-",
+   "text": "Seldom experience sudden intuitive insights."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "+",
+   "text": "Am considered to be kind of eccentric."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "+",
+   "text": "Know that my ideas sometimes surprise people."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "+",
+   "text": "Do things that others find strange."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "+",
+   "text": "Rebel against authority."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "+",
+   "text": "Swim against the current."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "-",
+   "text": "Would hate to be considered odd or strange."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "-",
+   "text": "Enjoy being thought of as a normal \"mainstream\" person."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "-",
+   "text": "Like to be viewed as proper and conventional."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "-",
+   "text": "Like to be thought of as a normal kind of person."
+  },
+  {
+   "facet": "O:Unco",
+   "domain": "O",
+   "key": "-",
+   "text": "Try to avoid complex people."
+  }
+ ]
+}

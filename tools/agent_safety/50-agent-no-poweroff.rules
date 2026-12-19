@@ -1,0 +1,12 @@
+// This prevents an agent from powering off the computer, rebooting, suspending, or hibernating it.
+// That actually happened when a curiosity RL agent opened up the logout dialog and powered off the machine on 2026-11-29.
+// A user may still power off by opening a terminal and typing 'sudo poweroff' (polkit is not consulted for root).
+//
+// Install (replace AGENT_USER with the account the agent plays as):
+//   sed 's/AGENT_USER/<user>/' tools/agent_safety/50-agent-no-poweroff.rules | sudo tee /etc/polkit-1/rules.d/50-agent-no-poweroff.rules
+polkit.addRule(function(action, subject) {
+    if (subject.user == "AGENT_USER" &&
+        /^org\.freedesktop\.login1\.(power-off|reboot|halt|suspend|hibernate|hybrid-sleep|suspend-then-hibernate)/.test(action.id)) {
+        return polkit.Result.NO;
+    }
+});
