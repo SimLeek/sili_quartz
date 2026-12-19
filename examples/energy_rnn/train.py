@@ -29,7 +29,8 @@ measurement was clamped anyway); --mean-mult scales the site mean (sensitivity, 
 --level-ctl / --level-start: the layer level (ScanSite.level, setpoints only, dose unchanged), fixed or moved
 by task loss (level_control.py), from e.g. 1e-4. --dose-ctl / --dose-start: the dose per model
 (ScanSite.dose_mult x --dose), fixed or moved by task loss (jitter, progress) above --dose-floor.
---precision 0 turns off both KLs (the latch-cost diagnostic). Task "latch": a bistable latch (set / reset pulses, target
+--precision 0 turns off both KLs (the latch-cost diagnostic). --tune: energy's knobs per model by the task loss
+(self_tune.py). Task "latch": a bistable latch (set / reset pulses, target
 = the state), for tiny --hidden (1-4).
 
 Per epoch: each model's test accuracy (sine: share of steps within 0.1; rare: recall of the 1s; else
@@ -56,6 +57,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ensemble_rnn import ACTS, OUTPUT_SIZES, TASKS, EnsembleBasicRNN, latch_target, task_batch  # noqa: E402
 from level_control import LevelController  # noqa: E402
+from self_tune import ActorCritic, MetaKL  # noqa: E402
 
 from sili_quartz.energy.energy_scan import DENSITY_RANGE, ScanEnergy, ScanSite  # noqa: E402
 
@@ -141,17 +143,37 @@ def add_level_args(ap) -> None:
     ap.add_argument("--dose-sigma", type=float, default=0.2, help="jitter: log-dose perturbation")
     ap.add_argument("--dose-lr", type=float, default=0.2, help="controller step on log dose")
     ap.add_argument("--precision", type=float, help="both KLs' weight (default ScanEnergy's; 0 = off)")
+    ap.add_argument("--tune", choices=["none", "meta_kl", "meta_kl_trace", "ac_dose", "ac_mean", "ac_dose_mean",
+                                       "ac_kl"], default="none",
+                    help="self_tune.py: the KL weight by its hypergradient (one step, or with a decaying trace), or "
+                         "an actor-critic on dose, activation mean, both, or the KL weight; each per model")
+    ap.add_argument("--meta-trace", type=float, default=0.99, help="meta_kl_trace: the trace's decay per step")
+    ap.add_argument("--meta-lr", type=float, default=1e-3, help="meta_kl: Adam step on log KL weight per step")
+    ap.add_argument("--ac-window", type=int, default=100, help="actor-critic: steps per action")
 
 
 class _Ctls:
-    """The level's and the dose's controllers stepped together."""
+    """The level's and the dose's controllers (and --tune's) stepped together."""
 
     def __init__(self, ctls):
         self.ctls = ctls
+        self.meta = next((c for c in ctls if isinstance(c, MetaKL)), None)
+
+    def backward(self, loss) -> None:
+        """loss.backward(), or the hypergradient's split backward (MetaKL)."""
+        if self.meta is None:
+            loss.backward()
+        else:
+            self.meta.backward(loss)
+
+    def after_opt(self) -> None:
+        if self.meta is not None:
+            self.meta.after_step()
 
     def step(self, loss_m):
         for c in self.ctls:
-            c.step(loss_m)
+            if not isinstance(c, MetaKL):
+                c.step(loss_m)
 
     def center(self):
         for c in self.ctls:
@@ -171,11 +193,19 @@ class _Ctls:
         return {k: v for k, v in self.stats().items() if k.endswith("_q10_med_q90")}
 
 
-def make_level(a, energy, M: int, dev) -> _Ctls | None:
-    """None: no energy, or level and dose multiplier both fixed at 1 (the earlier arms)."""
+def make_level(a, energy, M: int, dev, model=None, opt=None) -> _Ctls | None:
+    """None: no energy, or level and dose multiplier both fixed at 1 and no --tune (the earlier arms)."""
     if energy is None:
         return None
     ctls = []
+    if a.tune.startswith("meta_kl"):
+        ctls.append(MetaKL(energy, model, opt, M, trace=a.meta_trace if a.tune == "meta_kl_trace" else 0.0,
+                           meta_lr=a.meta_lr, device=dev))
+    elif a.tune.startswith("ac_"):
+        bounds = {"dose": (1.0, 0.01 / a.dose, 10.0 / a.dose), "mean": (1.0, 0.1, 10.0), "kl": (1.0, 1e-3, 1e2)}
+        names = {"ac_dose": ["dose"], "ac_mean": ["mean"], "ac_dose_mean": ["dose", "mean"], "ac_kl": ["kl"]}[a.tune]
+        ctls.append(ActorCritic(energy, M, {k: bounds[k] for k in names}, window=a.ac_window, seed=a.seed0,
+                                device=dev))
     if not (a.level_ctl == "fixed" and a.level_start == 1.0):
         ctls.append(LevelController(energy.sites[0], M, a.level_ctl, a.level_start, a.level_window,
                                     a.level_sigma, a.level_lr, seed=a.seed0, device=dev))
@@ -221,8 +251,8 @@ def main() -> None:
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity,
                          a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision)
 
-    ctl = make_level(a, energy, M, dev)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    ctl = make_level(a, energy, M, dev, model, opt)
     fh = open(a.out, "w")
     fh.write(json.dumps({"kind": "config", **{k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}}) + "\n")
     cal_out = {"site_abs": [], "rates": [], "duty": []}
@@ -248,9 +278,13 @@ def main() -> None:
                     loss_m = F.cross_entropy(out, tgt.argmax(-1), reduction="none")
             if train:
                 opt.zero_grad(set_to_none=True)
-                loss_m.sum().backward()  # each model's own loss
+                if ctl is not None:
+                    ctl.backward(loss_m.sum())  # each model's own loss
+                else:
+                    loss_m.sum().backward()
                 opt.step()
                 if ctl is not None:
+                    ctl.after_opt()
                     ctl.step(loss_m)
             with torch.no_grad():
                 if task == "sine":

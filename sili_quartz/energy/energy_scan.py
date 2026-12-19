@@ -173,6 +173,11 @@ class _AddGrad(torch.autograd.Function):
         owner = ctx.owner
         if not owner.inject:
             return g, None, None, None, None, None
+        parts = owner.inject_parts
+        if parts is not None:  # only some of energy's gradients (e.g. the KL's alone, for a hypergradient)
+            sp = sp if "sp" in parts else sp[:0]
+            wake = wake if "wake" in parts else wake[:0]
+            kl = kl if "kl" in parts else kl[:0]
         extra = wake.to(g.dtype) if wake.numel() else torch.zeros_like(g)
         if kl.numel():
             extra = extra + kl.to(g.dtype)
@@ -222,6 +227,11 @@ class ScanSite:
     # dose multiplier per model (batch row), () or (b,): scales drive, cost, decay and exploration together
     # on top of ScanEnergy.set_dose, as set_dose(m, m) would for that row alone. None = 1. Must stay >= 0.
     dose_mult: Tensor | None = None
+    # activation mean multiplier per model (batch row), () or (b,): that row's site mean is mean x mean_mult,
+    # so it scales the drive and decay (the activity energy balances at), the KL's soft activity threshold and
+    # the self-set setpoints' normalisation. Exploration noise stays as is (capped at 0.001 at any usual
+    # dose). None = 1. Must stay > 0.
+    mean_mult: Tensor | None = None
 
 
 class ScanEnergy:
@@ -275,6 +285,11 @@ class ScanEnergy:
         # moved by the setpoint alone (as intended: energy-driven exploration), at Adam's full step size
         self.share_stats: dict[int, list[Tensor]] = {}
         self.inject = True  # False: the backward adds no energy gradients (a second backward, _AddGrad)
+        # a subset of {"sp", "wake", "kl"}: the backward adds only those of energy's gradients; None = all
+        self.inject_parts: set[str] | None = None
+        # KL weight per model (batch row, rows_independent), (b,): multiplies both KLs' gradient for that row
+        # on top of precision (each row's KL terms touch only its own entries). None = 1. Must stay >= 0.
+        self.precision_mult: Tensor | None = None
         # both KLs (energy.py's population_kl and unit_kl, shared with the sim), on a soft count: a kept
         # entry counts soft_active(|x| / (scale * mean)), a fired or held shut-off entry counts 1 with no
         # gradient (its output is a constant). Rows = tokens x batch rows, units = the site's neurons.
@@ -413,6 +428,13 @@ class ScanEnergy:
             assert dm.numel() in (1, b), f"site {i}: dose_mult has {dm.numel()} entries, expected 1 or {b}"
             dm = dm.repeat_interleave(n) if dm.numel() == b else dm.expand(b * n)
             dose = dose[:, None] * dm[None, :]  # (4, b * n)
+        mm = None
+        if site.mean_mult is not None:
+            mm = site.mean_mult.to(device=x.device, dtype=torch.float32).reshape(-1)
+            assert mm.numel() in (1, b), f"site {i}: mean_mult has {mm.numel()} entries, expected 1 or {b}"
+            mm = mm.repeat_interleave(n) if mm.numel() == b else mm.expand(b * n)
+            on = torch.tensor([1.0, 0.0, 1.0, 0.0], device=x.device)[:, None]  # drive and decay only
+            dose = (dose if dose.dim() == 2 else dose[:, None]) * (1 + on * (mm[None, :] - 1))
         recompute = False
         if self.step_seed is None:
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32)
@@ -459,7 +481,7 @@ class ScanEnergy:
         else:
             gate, const = energy_scan(x.detach(), self.states[i], noise, dose, site.scale)
         if want_kl:
-            kl_g = self._kl_grad(i, x.detach(), gate, const, t, b, n)
+            kl_g = self._kl_grad(i, x.detach(), gate, const, t, b, n, mm)
             x = _AddGrad.apply(x, x.new_zeros(0, dtype=torch.float32), x.new_zeros(0, dtype=torch.float32), kl_g,
                                self, i)
         if not self.effects:
@@ -479,6 +501,8 @@ class ScanEnergy:
             if lvl is not None:
                 act = act / lvl.float()  # the setpoints are relative to the level
             act = act.mean(0) / site.mean
+            if mm is not None:
+                act = act / mm
             if site.rate.numel() == n and b > 1:
                 act = act.view(b, n).mean(0)
             alpha = 1.0 - (1.0 - 1.0 / site.rate_tau) ** t
@@ -499,7 +523,8 @@ class ScanEnergy:
         out = out.reshape(t, b, n).transpose(0, 1)
         return out[:, 0] if one_step else out
 
-    def _kl_grad(self, i: int, x: Tensor, gate: Tensor, const: Tensor, t: int, b: int, n: int) -> Tensor:
+    def _kl_grad(self, i: int, x: Tensor, gate: Tensor, const: Tensor, t: int, b: int, n: int,
+                 mm: Tensor | None = None) -> Tensor:
         """Both KLs on this call's soft count, their value kept in kl_terms; returns d KL / d x."""
         site = self.sites[i]
         u_prec = self.precision if self.unit_precision is None else self.unit_precision
@@ -508,7 +533,8 @@ class ScanEnergy:
         # would recompute the whole layer (OOM on the trainer's first trained step)
         with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v):
             xs = x.float().requires_grad_(True)
-            soft = soft_active(xs.abs() / (site.scale * site.mean), KL_THRESHOLD, KL_WIDTH)
+            mean = site.mean if mm is None else site.mean * mm.to(xs.dtype)  # (b * n,) per row
+            soft = soft_active(xs.abs() / (site.scale * mean), KL_THRESHOLD, KL_WIDTH)
             act = (soft * gate.float() + (const != 0).float()).reshape(t, b, n).reshape(t * b, n)
             if self.densities[i] is None:
                 lo, hi = DENSITY_RANGE
@@ -528,6 +554,10 @@ class ScanEnergy:
                     kl = kl + u_prec * unit_kl(act, d)
             (g,) = torch.autograd.grad(kl, xs)
         self.kl_terms.append(kl.detach())
+        if self.precision_mult is not None:
+            pm = self.precision_mult.to(device=g.device, dtype=g.dtype).reshape(-1)
+            assert pm.numel() in (1, b), f"precision_mult has {pm.numel()} entries, expected 1 or {b}"
+            g = g * (pm.repeat_interleave(n) if pm.numel() == b else pm)
         return g
 
     def _hook(self, i: int):

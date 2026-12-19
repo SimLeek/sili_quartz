@@ -728,3 +728,51 @@ def test_dose_mult_per_row_changes_only_its_row():
     torch.testing.assert_close(o_mix[1], o_1[1])
     torch.testing.assert_close(o_mix[0], o_03[0])
     assert not torch.equal(o_03[0], o_1[0])
+
+
+def _knob_run(h, mean=1.0, mean_mult=None, precision_mult=None, parts=None, inject=True, upstream=1.0,
+              steps=100):
+    """Like _dose_run, with the per-model mean and KL weight, and the backward limited to some of energy's
+    gradients (parts) or to none (inject False); upstream 0 leaves energy's gradients alone."""
+    site = ScanSite(nn.Identity(), mean=mean, mean_mult=mean_mult, density=0.5)  # not measured: rows differ
+    en = ScanEnergy([site])
+    en.rows_independent = True
+    en.precision_mult = precision_mult
+    torch.manual_seed(0)
+    x = h.clone().requires_grad_(True)
+    out = torch.cat([site.module(x) for _ in range(steps)], 1)
+    en.inject, en.inject_parts = inject, parts
+    (out.sum() * upstream).backward()
+    return out.detach(), x.grad
+
+
+_H2 = torch.tensor([[[0.2, 1.0, 4.0]], [[0.5, 0.0, 0.9]]])  # (b=2, 1, 3)
+
+
+def test_mean_mult_equals_the_site_mean_per_row():
+    """mean_mult m is the site mean x m for that row: drive, decay and the KL's threshold (exploration is
+    capped at 0.001 either way here), outputs and gradients."""
+    o2, g2 = _knob_run(_H2, mean=2.0)
+    o1, g1 = _knob_run(_H2, mean=1.0)
+    o_all, g_all = _knob_run(_H2, mean_mult=torch.tensor([2.0, 2.0]))
+    o_mix, g_mix = _knob_run(_H2, mean_mult=torch.tensor([2.0, 1.0]))
+    torch.testing.assert_close(o_all, o2)
+    torch.testing.assert_close(g_all, g2)
+    torch.testing.assert_close(o_mix[0], o2[0])
+    torch.testing.assert_close(g_mix[0], g2[0])
+    torch.testing.assert_close(o_mix[1], o1[1])
+    torch.testing.assert_close(g_mix[1], g1[1])
+    assert not torch.equal(o2[0], o1[0])
+
+
+def test_energy_gradient_parts_add_up_and_precision_mult_scales_only_the_kl_per_row():
+    _, full = _knob_run(_H2)
+    _, task = _knob_run(_H2, inject=False)
+    _, kl = _knob_run(_H2, parts={"kl"}, upstream=0.0)
+    _, rest = _knob_run(_H2, parts={"sp", "wake"}, upstream=0.0)
+    torch.testing.assert_close(task + kl + rest, full)
+    assert kl.abs().sum() > 0
+    _, kl_pm = _knob_run(_H2, precision_mult=torch.tensor([3.0, 1.0]), parts={"kl"}, upstream=0.0)
+    torch.testing.assert_close(kl_pm, kl * torch.tensor([3.0, 1.0])[:, None, None])
+    _, rest_pm = _knob_run(_H2, precision_mult=torch.tensor([3.0, 1.0]), parts={"sp", "wake"}, upstream=0.0)
+    torch.testing.assert_close(rest_pm, rest)

@@ -59,6 +59,9 @@ def main() -> None:
     ap.add_argument("--T", type=int, default=150)
     ap.add_argument("--advance", type=int, default=5, help="consecutive epochs over 0.9 to move to k + 1")
     ap.add_argument("--k-max", type=int, default=40)
+    ap.add_argument("--quiet-epochs", type=int, default=0,
+                    help="task switch: first this many epochs on 'quiet' (loss = mean h^2, the hidden state silent: "
+                         "a task that wants no energy), then delay for --epochs")
     ap.add_argument("--cal", type=Path)
     ap.add_argument("--cal-out", type=Path)
     ap.add_argument("--device", default="cuda:0")
@@ -72,8 +75,8 @@ def main() -> None:
     model.to(dev)
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity, a.rate_tau,
                          (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision)
-    ctl = make_level(a, energy, M, dev)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    ctl = make_level(a, energy, M, dev, model, opt)
     g = torch.Generator().manual_seed(77_000 + a.seed0)
     X_te = bits(M, a.T, torch.Generator().manual_seed(88_000 + a.seed0), dev)
     k = torch.ones(M, dtype=torch.long, device=dev)
@@ -84,7 +87,7 @@ def main() -> None:
     fh.write(json.dumps({"kind": "config", **{kk: (str(v) if isinstance(v, Path) else v) for kk, v in vars(a).items()}}) + "\n")
     t0 = time.time()
 
-    def run_seq(X, train: bool, keep_h: bool = False):
+    def run_seq(X, train: bool, keep_h: bool = False, quiet: bool = False):
         h = torch.zeros(M, H, device=dev)
         hit = torch.zeros(M, device=dev)
         cnt = torch.zeros(M, device=dev)
@@ -95,13 +98,17 @@ def main() -> None:
             y = X[ar, src.clamp_min(0)].argmax(-1)
             with torch.set_grad_enabled(train):
                 out, h = model.step(X[:, t], h)
-                loss_m = F.cross_entropy(out, y, reduction="none") * live
+                loss_m = h.pow(2).mean(1) if quiet else F.cross_entropy(out, y, reduction="none") * live
                 loss = loss_m.sum()
             if train:
                 opt.zero_grad(set_to_none=True)
-                loss.backward()
+                if ctl is not None:
+                    ctl.backward(loss)
+                else:
+                    loss.backward()
                 opt.step()
                 if ctl is not None:
+                    ctl.after_opt()
                     ctl.step(loss_m)
             with torch.no_grad():
                 hit += (out.argmax(-1) == y).float() * live
@@ -129,6 +136,18 @@ def main() -> None:
                     s.copy_(s0)
         return res
 
+    for ep in range(a.quiet_epochs):  # the task switch's first task: keep the hidden state silent
+        run_seq(bits(M, a.T, g, dev), train=True, quiet=True)
+        qrow = {"kind": "quiet_epoch", "epoch": ep}
+        if energy is not None:
+            qrow["forced"] = round(energy.forced_share(), 6)
+        _, hs_q = evaluate(X_te, keep_h=True)
+        if energy is not None:
+            energy.forced_share()
+        qrow["mean_abs_h"] = [round(float(v), 5) for v in hs_q.mean((0, 2))]
+        if ctl is not None and ep % 10 == 0:
+            qrow.update(ctl.quantiles())
+        fh.write(json.dumps(qrow) + "\n")
     forced = 0.0
     for ep in range(a.epochs):
         run_seq(bits(M, a.T, g, dev), train=True)
