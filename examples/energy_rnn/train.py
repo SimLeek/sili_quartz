@@ -25,7 +25,10 @@ div / (div - 1), so a neuron at its own rate sits on the setpoint (actor_objecti
 --reactivity 0 turns off only the setpoint error gradient (the no-setpoint ablation). Without --cal (site,
 self, lognormal): no reference at all, the site mean is the activation mean E|act(z)|, z ~ N(0, 1)
 (activation_mean; --act, tanh 0.556) and the KL density DENSITY_RANGE's ceiling (0.8, where every reference
-measurement was clamped anyway); --mean-mult scales the site mean (sensitivity).
+measurement was clamped anyway); --mean-mult scales the site mean (sensitivity, dose included).
+--level-ctl / --level-start: the layer level (ScanSite.level, setpoints only, dose unchanged), fixed or moved
+by task loss (level_control.py), from e.g. 1e-4. Task "latch": a bistable latch (set / reset pulses, target
+= the state), for tiny --hidden (1-4).
 
 Per epoch: each model's test accuracy (sine: share of steps within 0.1; rare: recall of the 1s; else
 accuracy). Per task end: accuracy with energy on and off on a second held-out sequence, the criterion
@@ -49,7 +52,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ensemble_rnn import ACTS, OUTPUT_SIZES, TASKS, EnsembleBasicRNN, task_batch  # noqa: E402
+from ensemble_rnn import ACTS, OUTPUT_SIZES, TASKS, EnsembleBasicRNN, latch_target, task_batch  # noqa: E402
+from level_control import LevelController  # noqa: E402
 
 from sili_quartz.energy.energy_scan import DENSITY_RANGE, ScanEnergy, ScanSite  # noqa: E402
 
@@ -118,6 +122,23 @@ def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | No
     return energy
 
 
+def add_level_args(ap) -> None:
+    ap.add_argument("--level-ctl", choices=["fixed", "jitter", "frustration"], default="fixed",
+                    help="the layer level's controller on task loss (level_control.py)")
+    ap.add_argument("--level-start", type=float, default=1.0, help="the layer level at the start (> 0)")
+    ap.add_argument("--level-window", type=int, default=50, help="steps per controller window")
+    ap.add_argument("--level-sigma", type=float, default=0.5, help="jitter: log-level perturbation")
+    ap.add_argument("--level-lr", type=float, default=0.2, help="controller step on log level")
+
+
+def make_level(a, energy, M: int, dev) -> LevelController | None:
+    """None: no energy, or the level fixed at 1 (the earlier arms)."""
+    if energy is None or (a.level_ctl == "fixed" and a.level_start == 1.0):
+        return None
+    return LevelController(energy.sites[0], M, a.level_ctl, a.level_start, a.level_window, a.level_sigma,
+                           a.level_lr, seed=a.seed0, device=dev)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--init", choices=["zero", "seizure", "random"], required=True)
@@ -130,6 +151,7 @@ def main() -> None:
     ap.add_argument("--self-ceiling", type=float, default=10.0, help="self: highest setpoint, x the site mean")
     ap.add_argument("--mean-mult", type=float, default=1.0, help="x the site mean (sensitivity sweeps)")
     ap.add_argument("--act", choices=list(ACTS), default="tanh", help="the hidden nonlinearity")
+    add_level_args(ap)
     ap.add_argument("--variant", choices=["same", "next"], required=True)
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
@@ -152,6 +174,7 @@ def main() -> None:
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity,
                          a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult, a.act)
 
+    ctl = make_level(a, energy, M, dev)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     fh = open(a.out, "w")
     fh.write(json.dumps({"kind": "config", **{k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}}) + "\n")
@@ -161,13 +184,14 @@ def main() -> None:
     def run_seq(X: torch.Tensor, task: str, train: bool, keep_h: bool = False):
         """One pass over X (M, T, 2). Returns per-model accuracy, predictions (M, steps), |h| (steps, M, H)."""
         o = OUTPUT_SIZES[task]
-        steps = X.shape[1] - (1 if a.variant == "next" else 0)
+        Y = latch_target(X) if task == "latch" else None  # the latch's target is its state, either variant
+        steps = X.shape[1] - (1 if a.variant == "next" and Y is None else 0)
         h = torch.zeros(M, H, device=dev)
         hit = torch.zeros(M, device=dev)
         cnt = torch.zeros(M, device=dev)
         preds, hs = [], []
         for t in range(steps):
-            tgt = X[:, t + 1] if a.variant == "next" else X[:, t]
+            tgt = Y[:, t] if Y is not None else X[:, t + 1] if a.variant == "next" else X[:, t]
             with torch.set_grad_enabled(train):
                 out, h = model.step(X[:, t], h)
                 out = out[:, :o]
@@ -179,6 +203,8 @@ def main() -> None:
                 opt.zero_grad(set_to_none=True)
                 loss_m.sum().backward()  # each model's own loss
                 opt.step()
+                if ctl is not None:
+                    ctl.step(loss_m)
             with torch.no_grad():
                 if task == "sine":
                     hit += ((out[:, 0] - tgt[:, 1]).abs() < 0.1).float()
@@ -202,12 +228,16 @@ def main() -> None:
         st = None
         if energy is not None:
             energy.enabled = energy_on
-            energy.adapt_rates = False  # testing leaves self-set setpoints as they were
+            energy.adapt_rates = False
+            if ctl is not None:
+                ctl.center()  # testing leaves self-set setpoints as they were
             st = [None if s is None else s.clone() for s in energy.states]
         res = run_seq(X, task, train=False, keep_h=keep_h)
         if energy is not None:
             energy.enabled = True
             energy.adapt_rates = True
+            if ctl is not None:
+                ctl.resume()
             for s, s0 in zip(energy.states, st):
                 if s is not None and s0 is not None:
                     s.copy_(s0)  # testing leaves the training state as it was
@@ -234,7 +264,10 @@ def main() -> None:
             for j in range(M):
                 if crit[j] is None and consec[j] >= 10:
                     crit[j] = ep
-            fh.write(json.dumps({"kind": "epoch", "task": task, "epoch": ep, "acc": [round(float(v), 4) for v in acc]}) + "\n")
+            erow = {"kind": "epoch", "task": task, "epoch": ep, "acc": [round(float(v), 4) for v in acc]}
+            if ctl is not None:
+                erow["level_log10_q10_med_q90"] = ctl.stats()["level_log10_q10_med_q90"]
+            fh.write(json.dumps(erow) + "\n")
         acc_on, preds, hs = evaluate(X_fin, task, keep_h=True)
         forced_te = energy.forced_share() if energy is not None else 0.0
         acc_off = evaluate(X_fin, task, energy_on=False)[0] if energy is not None else acc_on
@@ -256,6 +289,8 @@ def main() -> None:
             sp = energy.sites[0].rate.view(M, H).cpu()
             row["setpoint_stats"] = [rate_stats(sp[j]) for j in range(M)]
             row["setpoints"] = [[round(float(v), 4) for v in sp[j]] for j in range(M)]
+        if ctl is not None:
+            row.update(ctl.stats())
         fh.write(json.dumps(row) + "\n")
         fh.flush()
         print(f"{task}: acc_on {acc_on.mean():.3f} acc_off {acc_off.mean():.3f} crit {sum(c is not None for c in crit)}/{M} "

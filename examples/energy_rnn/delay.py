@@ -32,7 +32,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ensemble_rnn import ACTS, EnsembleBasicRNN  # noqa: E402
-from train import DENSITY_RANGE, make_energy, rate_stats  # noqa: E402
+from train import DENSITY_RANGE, add_level_args, make_energy, make_level, rate_stats  # noqa: E402
 
 
 def bits(M: int, T: int, g: torch.Generator, dev) -> torch.Tensor:
@@ -51,6 +51,7 @@ def main() -> None:
     ap.add_argument("--self-ceiling", type=float, default=10.0, help="self: highest setpoint, x the site mean")
     ap.add_argument("--mean-mult", type=float, default=1.0, help="x the site mean (sensitivity sweeps)")
     ap.add_argument("--act", choices=list(ACTS), default="tanh", help="the hidden nonlinearity")
+    add_level_args(ap)
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
     ap.add_argument("--hidden", type=int, default=64)
@@ -71,6 +72,7 @@ def main() -> None:
     model.to(dev)
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity, a.rate_tau,
                          (a.self_floor, a.self_ceiling), a.mean_mult, a.act)
+    ctl = make_level(a, energy, M, dev)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     g = torch.Generator().manual_seed(77_000 + a.seed0)
     X_te = bits(M, a.T, torch.Generator().manual_seed(88_000 + a.seed0), dev)
@@ -93,11 +95,14 @@ def main() -> None:
             y = X[ar, src.clamp_min(0)].argmax(-1)
             with torch.set_grad_enabled(train):
                 out, h = model.step(X[:, t], h)
-                loss = (F.cross_entropy(out, y, reduction="none") * live).sum()
+                loss_m = F.cross_entropy(out, y, reduction="none") * live
+                loss = loss_m.sum()
             if train:
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 opt.step()
+                if ctl is not None:
+                    ctl.step(loss_m)
             with torch.no_grad():
                 hit += (out.argmax(-1) == y).float() * live
                 cnt += live
@@ -110,11 +115,15 @@ def main() -> None:
         if energy is not None:
             energy.enabled = energy_on
             energy.adapt_rates = False
+            if ctl is not None:
+                ctl.center()
             st = [None if s is None else s.clone() for s in energy.states]
         res = run_seq(X, train=False, keep_h=keep_h)
         if energy is not None:
             energy.enabled = True
             energy.adapt_rates = True
+            if ctl is not None:
+                ctl.resume()
             for s, s0 in zip(energy.states, st):
                 if s is not None and s0 is not None:
                     s.copy_(s0)
@@ -134,7 +143,10 @@ def main() -> None:
             passed[j].append(ep)
         k = k + adv.long()
         consec = torch.where(adv, torch.zeros_like(consec), consec)
-        fh.write(json.dumps({"kind": "epoch", "epoch": ep, "k": k.tolist(), "acc": [round(float(v), 4) for v in acc]}) + "\n")
+        erow = {"kind": "epoch", "epoch": ep, "k": k.tolist(), "acc": [round(float(v), 4) for v in acc]}
+        if ctl is not None and ep % 10 == 0:
+            erow["level_log10_q10_med_q90"] = ctl.stats()["level_log10_q10_med_q90"]
+        fh.write(json.dumps(erow) + "\n")
         if ep % 100 == 0:
             kp = torch.tensor([len(p) for p in passed]).float()
             print(f"ep {ep}: k passed mean {kp.mean():.2f} max {kp.max():.0f} {time.time() - t0:.0f}s", flush=True)
@@ -145,10 +157,10 @@ def main() -> None:
     rates = (mean_abs / model_mean.clamp_min(1e-12)).cpu()
     duty = (hs > 0.1 * model_mean[None]).float().mean(0).cpu()
     kp = [len(p) for p in passed]
-    extra = {}
+    extra = {} if ctl is None else ctl.stats()
     if energy is not None and energy.sites[0].rate_tau is not None:  # where self-set setpoints settled
         sp = energy.sites[0].rate.view(M, H).cpu()
-        extra = {"setpoint_stats": [rate_stats(sp[j]) for j in range(M)],
+        extra |= {"setpoint_stats": [rate_stats(sp[j]) for j in range(M)],
                  "setpoints": [[round(float(v), 4) for v in sp[j]] for j in range(M)]}
     fh.write(json.dumps({**extra,
         "kind": "end", "seconds": round(time.time() - t0, 1), "k_passed": kp, "passed_epochs": passed,

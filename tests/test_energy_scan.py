@@ -623,3 +623,40 @@ def test_self_set_bounds_must_hold_the_start():
     ScanEnergy([site])
     with pytest.raises(AssertionError):
         site.module(torch.ones(1, 2, 3))
+
+
+def _level_run(h, level, seed=0):
+    site = ScanSite(nn.Identity(), mean=1.0, level=level)
+    en = ScanEnergy([site])
+    en.rows_independent = True
+    torch.manual_seed(seed)
+    return torch.cat([site.module(h) for _ in range(200)], 1)
+
+
+def test_level_scales_the_setpoints_not_the_dose():
+    """Activity L x as large at level L gives exactly L x the output of level 1 (same noise): the level
+    moves where the setpoints sit, energy's decisions are unchanged."""
+    h = torch.tensor([[[0.2, 1.0, 4.0]], [[0.5, 0.5, 0.5]]])  # (b=2, 1, 3)
+    lv = torch.tensor([3.0, 0.01])
+    out1 = _level_run(h, None)
+    outl = _level_run(h * lv.view(2, 1, 1), lv)
+    torch.testing.assert_close(outl, out1 * lv.view(2, 1, 1))
+
+
+def test_level_near_zero_shuts_ordinary_activity_off():
+    """At level 1e-4 ordinary activity is far above every setpoint: energy shuts it off (the near-0 start
+    an outer controller has to climb out of)."""
+    h = torch.full((1, 1, 8), 0.5)
+    out = _level_run(h, torch.tensor([1e-4]))
+    assert out[:, -50:].abs().max() < 1e-3
+
+
+def test_level_per_row_with_self_set_setpoints_settles_relative_to_the_level():
+    """Self-set setpoints are relative to the level: a row at level 2 with activity 2 x mean settles at 1."""
+    site = ScanSite(nn.Identity(), mean=1.0, rate_tau=50.0, level=torch.tensor([2.0, 1.0]))
+    en = ScanEnergy([site])
+    en.rows_independent = True
+    h = torch.tensor([[[2.0, 2.0]], [[1.0, 1.0]]])
+    for _ in range(1500):
+        site.module(h)
+    torch.testing.assert_close(site.rate, torch.ones(4), rtol=0.1, atol=0.0)

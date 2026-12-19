@@ -109,8 +109,28 @@ def rare_seq(T: int, g: torch.Generator) -> Tensor:
     return x
 
 
-TASKS = {"sine": sine_seq, "copy": copy_seq, "char": char_seq, "rare": rare_seq}
-OUTPUT_SIZES = {"sine": 1, "copy": 2, "char": 2, "rare": 2}
+def latch_seq(T: int, g: torch.Generator, p: float = 0.05) -> Tensor:
+    """A bistable latch's inputs: channel 0 a set pulse, channel 1 a reset pulse, each with probability p
+    per step (never both). The target (latch_target) is the state the last pulse left."""
+    u = torch.rand(T, generator=g)
+    x = torch.zeros(T, 2)
+    x[u < p, 0] = 1
+    x[(u >= p) & (u < 2 * p), 1] = 1
+    return x
+
+
+def latch_target(X: Tensor) -> Tensor:
+    """(M, T, 2) latch inputs -> (M, T, 2) one-hot state after each step's pulse, starting reset."""
+    state = torch.zeros(X.shape[0], dtype=torch.long, device=X.device)
+    ys = []
+    for t in range(X.shape[1]):
+        state = torch.where(X[:, t, 0] > 0, torch.ones_like(state), torch.where(X[:, t, 1] > 0, torch.zeros_like(state), state))
+        ys.append(state)
+    return torch.nn.functional.one_hot(torch.stack(ys, 1), 2).float()
+
+
+TASKS = {"sine": sine_seq, "copy": copy_seq, "char": char_seq, "rare": rare_seq, "latch": latch_seq}
+OUTPUT_SIZES = {"sine": 1, "copy": 2, "char": 2, "rare": 2, "latch": 2}
 
 
 def task_batch(task: str, T: int, seeds: list[int]) -> Tensor:

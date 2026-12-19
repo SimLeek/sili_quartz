@@ -201,6 +201,10 @@ class ScanSite:
     rate_tau: float | None = None
     rate_floor: float = 0.1
     rate_ceiling: float = 10.0
+    # layer level: a multiplier on the whole site's setpoints, () or (b,) (one per batch row when rows are
+    # independent models), e.g. set by an outer controller on task loss. Scales the activity the setpoints
+    # ask for (and a forced output), not the dose: drive stays cost x mean. None = 1. Must stay > 0.
+    level: Tensor | None = None
 
 
 class ScanEnergy:
@@ -378,6 +382,13 @@ class ScanEnergy:
             if rate.numel() != b * n:
                 assert rate.numel() == n, f"site {i}: rate has {rate.numel()} entries, expected {n} or {b * n}"
                 rate = rate.repeat(b)  # (b * n,), rows are batch-major
+        lvl = None
+        if site.level is not None:
+            lvl = site.level.to(device=x.device, dtype=x.dtype).reshape(-1)
+            assert lvl.numel() in (1, b), f"site {i}: level has {lvl.numel()} entries, expected 1 or {b}"
+            lvl = lvl.repeat_interleave(n) if lvl.numel() == b else lvl.expand(b * n)
+            rate = lvl if rate is None else rate * lvl
+        if rate is not None:
             x = x / rate
         recompute = False
         if self.step_seed is None:
@@ -441,7 +452,10 @@ class ScanEnergy:
         if site.rate_tau is not None and self.adapt_rates and not recompute:
             # running average of each neuron's output activity over the site mean, t tokens at once; a new
             # tensor (the old one is saved for this call's backward)
-            act = (out.detach().float() / site.scale).abs().mean(0) / site.mean
+            act = (out.detach().float() / site.scale).abs()
+            if lvl is not None:
+                act = act / lvl.float()  # the setpoints are relative to the level
+            act = act.mean(0) / site.mean
             if site.rate.numel() == n and b > 1:
                 act = act.view(b, n).mean(0)
             alpha = 1.0 - (1.0 - 1.0 / site.rate_tau) ** t
