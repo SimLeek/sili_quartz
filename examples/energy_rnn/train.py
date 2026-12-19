@@ -23,8 +23,8 @@ each neuron's setpoint starts at the site's and follows its own activity, a runn
 --rate-tau steps clipped to [--self-floor, --self-ceiling] (ScanSite.rate_tau; frozen while testing). Every energy arm sets drive_mult =
 div / (div - 1), so a neuron at its own rate sits on the setpoint (actor_objective.apply_rates).
 --reactivity 0 turns off only the setpoint error gradient (the no-setpoint ablation). Without --cal (site,
-self, lognormal): no reference at all, the site mean is the activation's prior E|act(z)|, z ~ N(0, 1)
-(prior_mean; --act, tanh 0.556) and the KL density DENSITY_RANGE's ceiling (0.8, where every reference
+self, lognormal): no reference at all, the site mean is the activation mean E|act(z)|, z ~ N(0, 1)
+(activation_mean; --act, tanh 0.556) and the KL density DENSITY_RANGE's ceiling (0.8, where every reference
 measurement was clamped anyway); --mean-mult scales the site mean (sensitivity).
 
 Per epoch: each model's test accuracy (sine: share of steps within 0.1; rare: recall of the 1s; else
@@ -69,7 +69,7 @@ def rate_stats(r: torch.Tensor) -> dict:
     return out
 
 
-def prior_mean(act: str = "tanh") -> float:
+def activation_mean(act: str = "tanh") -> float:
     """E|act(z)|, z ~ N(0, 1): a layer's mean activity at the operating point Xavier/LeCun/Kaiming inits aim
     for (unit-variance pre-activations). Needs no reference network (tanh 0.556, relu 0.399, leaky_relu
     0.403, softplus 0.806)."""
@@ -86,9 +86,9 @@ def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | No
     if kind == "none":
         return None
     M, H = model.m, model.hidden_size
-    if cal_path is None:  # no reference: the activation's prior, the KL density at DENSITY_RANGE's ceiling
+    if cal_path is None:  # no reference: the activation mean, the KL density at DENSITY_RANGE's ceiling
         assert kind in ("site", "self", "lognormal"), f"{kind} setpoints need the reference's rates (--cal)"
-        cal = {"site_mean": prior_mean(act), "density": DENSITY_RANGE[1]}
+        cal = {"site_mean": activation_mean(act), "density": DENSITY_RANGE[1]}
     else:
         cal = json.loads(cal_path.read_text())
         assert cal["variant"] == variant, f"{cal_path} is the {cal['variant']} reference"

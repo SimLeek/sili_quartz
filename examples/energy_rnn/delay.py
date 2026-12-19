@@ -10,8 +10,8 @@ timers (k = 1 first, then 2, 3, ...) rather than receive gradient through time. 
 after --advance consecutive epochs over 0.9 on a held-out sequence, k += 1 (up to --k-max). Chance is 0.5.
 
 Energy as train.py (make_energy); its site mean, KL density and natural rates come from this task's
-reference (random init, no energy, --cal-out), measured on its final test; without --cal, the activation's prior
-(train.prior_mean).
+reference (random init, no energy, --cal-out), measured on its final test; without --cal, the activation mean
+(train.activation_mean).
 
 Logged per epoch: each model's k and test accuracy; at the end: each model's largest k passed and the
 epoch it passed each k, forced share, the rate shape (train.rate_stats), accuracy with energy off at the
