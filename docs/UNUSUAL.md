@@ -30,6 +30,13 @@ WeightRenorm reversed rank collapse, which turned out to be purely
 directional (columns rotating into alignment, norms unchanged).
 *Trap:* scoring energy on whether it teaches behaviour by itself, or
 treating it as an intrinsic reward.
+**No ReLU behind energy** (user 2026-12-18). Energy's setpoint and wake
+gradients reach the weights through the activation; a dead ReLU passes
+none, so a forced neuron never learns to fire (zero-init ReLU RNN stayed
+fully dead with energy on; leaky ReLU, softplus and tanh revived).
+Use SiLU, GELU, tanh, leaky ReLU or softplus.
+*Trap:* building workarounds (pre-activation sites, straight-through
+gradients) to support ReLU; later activations already fix it.
 **Its setpoint error is a required part** (user 2026-12-01): besides the
 forward perturbation (forced fire / shut-off), each energy neuron gets a
 backprop error toward keeping its energy at the setpoint (1.0), raising a

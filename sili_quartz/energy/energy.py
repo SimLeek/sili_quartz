@@ -28,9 +28,13 @@ Then the parts below act.
 
 Setpoint vs KL (bend_proofs/setpoint_vs_kl): the setpoint pulls the units of a duplicate pair toward
 equal activity, and the setpoint value cancels out of the split. In training, pairs separate by
-reassignment with both units still on, so the two parts don't fight in practice. Put energy after an
-activation that passes gradient for negative inputs (SiLU, as in the model's `mlp.act_fn` sites).
-Behind a ReLU, a dead unit gets no gradient from the setpoint or the wake gradient (capacity, section 4).
+reassignment with both units still on, so the two parts don't fight in practice.
+
+Activations: put energy after an activation that passes gradient for negative inputs (SiLU, GELU,
+tanh, leaky ReLU, softplus; SiLU in the model's `mlp.act_fn` sites). Plain ReLU, and anything else flat
+at zero below zero, is NOT supported: behind it a dead unit gets no gradient from the setpoint or the
+wake gradient (capacity, section 4), so forcing never teaches it to fire. The ensemble RNN
+(examples/energy_rnn, --act) confirms it: zero-init ReLU stayed fully dead with energy on.
 
 Documents (docs/results/ unless noted):
 - capacity: 2026-12-08-capacity.md;

@@ -20,6 +20,10 @@ call's tokens, state kept on the GPU between calls.
   scaled to each site's mean activity; density measured per site on its first call. kl_loss() is
   their value. The parts and their trade-offs: energy.py's module docstring.
 
+Activations: the site must follow an activation with a gradient below zero (SiLU, GELU, tanh, leaky
+ReLU, softplus). Plain ReLU is not supported (energy.py's module docstring): energy's gradients reach
+the weights through the activation, and a dead ReLU passes none.
+
 `energy_scan_reference` is the plain-torch loop the kernel is tested against.
 """
 
