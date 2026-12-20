@@ -681,22 +681,48 @@ as much about the world as possible (often the same as becoming as competent as 
   `energy.set_dose(cost_scale=0.0, noise_scale=0.0)` before the loop, `--dose-file`, and the trainer's
   `write_atomic(run / "dose.json", ...)` at each merge with its `--actor-dose`. Also fix `sili_quartz/rl/twitch.py`'s docstring, which says the actor runs the model's energy
   at dose 0 (true only until the first merge).
-- **Train the input embeddings on next-input prediction (user, 2026-12-20):** the trainer keeps the
-  vision tower frozen (`examples/gamescaling_trainer.py`, "no adapters or direct updates in the vision
-  tower") so the predictor cannot make frames predictable by making them all look alike. A zero- or
-  random-init net has to learn its embeddings, so this is probably required. Image tokens: predict the
-  next frame at the same x,y position (already how `PerTokenTether.step_slots` works: each query slot
-  predicts its own 2x2 cell of the next frame, not the next token to the right); text tokens, if any:
-  next token to the right. Collapse risk: gradient into the target side (frame t+1's embeddings) is
-  minimized by embedding every frame alike. Arms, one piece each:
-  1. input side only: gradient through frame t's embeddings, target t+1 detached (no collapse incentive);
-  2. both sides, energy on the embedding site as the only guard (setpoints stop constant / dead neurons,
-     KL stops duplicates);
-  3. both sides + a variance floor (VICReg-style);
-  4. both sides + a slow EMA copy of the encoder as the target (BYOL / JEPA);
-  5. both sides + a pixel-reconstruction anchor.
-  Measure embedding collapse directly: per-dimension variance over frames, participation ratio, and copy
-  error (frames that differ must still differ in embedding).
+- **Train the input encoder on next-input prediction (user, 2026-12-20):** the trainer keeps the vision
+  tower frozen (`examples/gamescaling_trainer.py`, "no adapters or direct updates in the vision tower")
+  so the predictor cannot make frames predictable by making them all look alike. A zero- or random-init
+  net has to learn its encoder, so this is probably required. The target is the raw next input itself,
+  not a learned embedding, so embedding every frame alike does not lower the error:
+  - Image tokens: each encoder column (averaged across its layers / stages) predicts the next frame's
+    input at its own x,y position (as `PerTokenTether.step_slots` does now for 2x2 cells), not the next
+    token to the right. Text tokens, if any: next token to the right.
+  - What a column predicts depends on how much it compresses: a 16x16x3 patch into 768 values is no
+    compression (predict the patch); into 128, predict a downscaled patch; a multi-stage convolution
+    predicts one downscaled image per stage. Spread the colour channels over each layer's width (R/G/B
+    on channels [0,1), [1,2), [2,3) of a 3-channel layer; [0,10), [10,20), [20,30) of a 30-channel one).
+    A wider, downscaled CNN may learn to average the input downscaled or interleaved; both are fine if
+    the target matches.
+  - Check first on small video files, encoder alone: do the first layers grow edge-orientation detectors
+    (interpretability: filter visualisation, activation maximisation, oriented-grating probes)? And do deep
+    columns with w, h near 1 turn into "object" neurons (predicting a region's average colour / motion)?
+    Run at the sizes we pick; pick sizes that work.
+  - Then mix gradients: the encoder gets alpha x its own column prediction error + beta x the error
+    backpropagated from the rest of the model (actor, next-token / next-input prediction), alpha near 1,
+    beta near 0, so the encoder mostly trains itself and is nudged toward what helps the actor. Either one
+    backprop all the way down with the downstream gradient scaled at the encoder's output, or two models
+    whose backprops feed each other, pre-mixed. alpha, beta and the compression ratio are arms.
+  - Bend (`bend_proofs/`): prove what can and cannot work before building: whether the column-average
+    target has trivial minimisers at each compression ratio, and which alpha / beta mixes keep the
+    encoder from being pulled into a shortcut by the downstream gradient.
+  Measure collapse anyway: per-dimension variance over frames, participation ratio, and copy error.
+- **SelfPredictor without a fixed random projection (user, 2026-12-20):** `SelfPredictor`
+  (`sili_quartz/rl/actor_objective.py`, the `progress` reward) projects each layer group's state
+  (1024 wide) to 64 by a fixed random matrix, then a linear map predicts the next state. The model gets no
+  gradient from it (inputs detached), but the policy is rewarded through it: changes in the ~94% of each
+  group's state outside the projection earn no progress, and the agent could learn to seek change only
+  where the projection looks. Arms, one piece each:
+  1. no projection: predict the full group state (per-dimension standardized by running variance)
+     through a rank-64 linear map; the bottleneck is learned (it keeps the predictable directions) and
+     the target stays fixed, so no collapse and no fake progress;
+  2. a fresh random projection every step (a sketch of the full error, unbiased in expectation; nothing
+     fixed to satisfy);
+  3. online PCA (Oja / GHA) of the state, slow; restart the ProgressMeter baseline when it moves.
+  Not a projection trained on the prediction error: it can shrink the target, and the falling error
+  reads as learning progress (paid reward for collapse). Bend: extend `bend_proofs/learning_progress` to a
+  moving target to check which arms can be farmed.
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
