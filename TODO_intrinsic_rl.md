@@ -681,6 +681,22 @@ as much about the world as possible (often the same as becoming as competent as 
   `energy.set_dose(cost_scale=0.0, noise_scale=0.0)` before the loop, `--dose-file`, and the trainer's
   `write_atomic(run / "dose.json", ...)` at each merge with its `--actor-dose`. Also fix `sili_quartz/rl/twitch.py`'s docstring, which says the actor runs the model's energy
   at dose 0 (true only until the first merge).
+- **Train the input embeddings on next-input prediction (user, 2026-12-20):** the trainer keeps the
+  vision tower frozen (`examples/gamescaling_trainer.py`, "no adapters or direct updates in the vision
+  tower") so the predictor cannot make frames predictable by making them all look alike. A zero- or
+  random-init net has to learn its embeddings, so this is probably required. Image tokens: predict the
+  next frame at the same x,y position (already how `PerTokenTether.step_slots` works: each query slot
+  predicts its own 2x2 cell of the next frame, not the next token to the right); text tokens, if any:
+  next token to the right. Collapse risk: gradient into the target side (frame t+1's embeddings) is
+  minimized by embedding every frame alike. Arms, one piece each:
+  1. input side only: gradient through frame t's embeddings, target t+1 detached (no collapse incentive);
+  2. both sides, energy on the embedding site as the only guard (setpoints stop constant / dead neurons,
+     KL stops duplicates);
+  3. both sides + a variance floor (VICReg-style);
+  4. both sides + a slow EMA copy of the encoder as the target (BYOL / JEPA);
+  5. both sides + a pixel-reconstruction anchor.
+  Measure embedding collapse directly: per-dimension variance over frames, participation ratio, and copy
+  error (frames that differ must still differ in embedding).
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
