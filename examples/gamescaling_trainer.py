@@ -338,6 +338,14 @@ def main() -> None:
                          "--intero), detached from the model: advantage = r + gamma V(next) - V instead of the "
                          "per-position baseline; trained toward that TD target")
     ap.add_argument("--critic-gamma", type=float, default=0.9)
+    ap.add_argument("--noop-dev-floor", choices=("none", "mean"), default="none",
+                    help="--reward ...,noop_dev: floor each cell's residual variance (the divisor) at the frame's mean "
+                         "variance, so a cell the slots predict almost perfectly (HUD, sky) cannot make one change "
+                         "worth ~1e4 (docs/results/2026-12-20-energy-actor-combos.md)")
+    ap.add_argument("--critic-effect", action="store_true",
+                    help="--reward ...,noop_dev with the scalar --critic: the effect reward gets its own critic head "
+                         "(own value, advantage normalisation and explained-variance blend) instead of joining the "
+                         "reward mix; its advantage is added to the others")
     ap.add_argument("--critic-pred", action="store_true",
                     help="--critic (scalar): a second head for the predictor's skill per turn (copy error minus the "
                          "column's on the transition the action led to, from the tether: 0 on a still screen); its "
@@ -452,7 +460,10 @@ def main() -> None:
     assert not (a.critic_pred and a.critic_kind == "vector"), "--critic-pred needs the scalar critic"
     if a.critic and a.critic_kind == "scalar":
         progress_head = a.progress_gamma is not None and "progress" in drives_set
-        critic = WarmCritic(critic_in, ["energy"] + (["pred"] if a.critic_pred else []) + (["progress"] if progress_head else []),
+        assert not a.critic_effect or ("noop_dev" in drives_set and a.per_turn), \
+            "--critic-effect: --reward ...,noop_dev, the per-turn learner"
+        critic = WarmCritic(critic_in, ["energy"] + (["pred"] if a.critic_pred else []) + (["progress"] if progress_head else [])
+                            + (["effect"] if a.critic_effect else []),
                             a.critic_gamma, gammas={"progress": a.progress_gamma} if progress_head else None).to(a.device)
     else:
         critic = torch.nn.Linear(critic_in, a.critic_groups).to(a.device) if a.critic else None
@@ -993,7 +1004,8 @@ def main() -> None:
                         P_0 = idle_column(want[:K + 2], snap)
                         surp_s = round(time.time() - t_i, 3)
                         if P_0 is not None and P_0.shape == T_b.shape:
-                            per_drive["noop_dev"] = {0: float(0.5 * ((T_b - P_0).pow(2) / v_).sum())}
+                            v_d = torch.maximum(v_, v_.mean()) if a.noop_dev_floor == "mean" else v_
+                            per_drive["noop_dev"] = {0: float(0.5 * ((T_b - P_0).pow(2) / v_d).sum())}
                     surp["n"] += 1
                     alpha_s = max(1.0 / surp["n"], 0.01)
                     surp["v"] = (1 - alpha_s) * surp["v"] + alpha_s * res_
@@ -1003,6 +1015,7 @@ def main() -> None:
                 progress_meter.update(sp_err)
                 per_drive["progress"] = {0: progress_meter.progress(progress_meter.windows[0])}
             progress_r = per_drive.pop("progress", None) if "progress" in getattr(critic, "heads", ()) else None
+            effect_r = per_drive.pop("noop_dev", None) if "effect" in getattr(critic, "heads", ()) else None
             rewards = mix(per_drive) if per_drive and all(per_drive.values()) else {}
             # the prediction of turn t's next frame
             tres = None
@@ -1028,6 +1041,8 @@ def main() -> None:
                     heads_r["pred"] = tres["pair_skill"]
                 if progress_r is not None:  # its own head and discount (--progress-gamma)
                     heads_r["progress"] = progress_r[0]
+                if effect_r is not None:  # its own head (--critic-effect)
+                    heads_r["effect"] = effect_r[0]
                 loss_critic, adv0, critic_info = critic.step_one(c_t, heads_r, c_n)
                 adv = {0: adv0} if adv0 is not None else {}
             elif rewards:
@@ -1142,6 +1157,7 @@ def main() -> None:
                    "reward_mean": round(rewards[0], 4) if rewards else None,
                    **({f"reward_{k}": round(v[0], 4) for k, v in per_drive.items() if v}),
                    **({"reward_progress": round(progress_r[0], 5)} if progress_r else {}),
+                   **({"reward_noop_dev": round(effect_r[0], 4)} if effect_r else {}),
                    "logp_mean": round(float(lp_tok[ok].mean()), 3), "loss_pg": round(float(loss_pg), 4),
                    "ppo_turns": matched, "think_turns": think_matched, "pr": round(float(pr), 3),
                    "floor": dual.floor, "lam": round(lam, 4), "ent": round(float(ent), 4), "dose": round(d, 4),

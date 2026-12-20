@@ -8,8 +8,9 @@ Per run, overall and per third of the run (a trend: each run is its own control)
 - coherence: share of decisions that parse; input coherence (same-state minus cross-state key-set
   similarity of sampled actions, tools/probes/repertoire_probe.py, energy off) when --repertoire has a row
   whose model path is in the run's directory (the last such row);
-- prediction: the tether's error over the copy-the-last-frame error (tether_mse / tether_copy_mse,
-  trainer.jsonl; < 1 beats copy);
+- prediction: the tether's error over the copy-the-last-frame error, as median(tether_mse) over
+  median(tether_copy_mse) per part (trainer.jsonl; < 1 beats copy). A ratio per turn blew up on still
+  screens (menus, pauses), where copying is near perfect and the tether is not worse;
 - empowerment: the action's effect on the screen, change after acting minus after idling in matched
   windows, in units of D (tools/probes/action_effect.py, lag 2 as the actor is pipelined), from --effect;
 - neural health: participation ratio (pr), the learner's forced share (energy_intervened / energy_changed)
@@ -55,8 +56,9 @@ def card(run: Path, effects: dict, reps: list[dict]) -> dict:
                            {p: _mean_part([1.0 if r.get("parsed") else 0.0 for r in actor], p) for p in PARTS}.items()}
     rep = [r for r in reps if str(run) in str(r.get("model", ""))]
     out["input_coherence"] = rep[-1]["coherence"] if rep else None
-    out["pred_over_copy"] = thirds([r["tether_mse"] / r["tether_copy_mse"] for r in trained
-                                    if r.get("tether_mse") is not None and r.get("tether_copy_mse")])
+    tc = [r for r in trained if r.get("tether_mse") is not None and r.get("tether_copy_mse")]
+    num, den = thirds([r["tether_mse"] for r in tc]), thirds([r["tether_copy_mse"] for r in tc])
+    out["pred_over_copy"] = {p: (round(num[p] / den[p], 4) if num[p] is not None and den[p] else None) for p in PARTS}
     e = effects.get(run.name)
     out["effect"] = {p: e[p]["effect"] for p in PARTS} if e else None
     out["pr"] = thirds([r["pr"] for r in trained if isinstance(r.get("pr"), (int, float))])
