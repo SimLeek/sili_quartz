@@ -1,4 +1,4 @@
-"""What the --per-turn learner relies on (examples/gamescaling_trainer.py, run_per_turn): a forward made under
+"""What the online learner relies on (examples/gamescaling_trainer.py): a forward made under
 pass-through saved-tensor hooks can be backpropagated after the optimizer, weight return and the step meter changed
 the weights in place, and its gradient then differs from the exact one by about one optimizer step; a held
 graph dropped without a backward (a jump or merge) is freed."""

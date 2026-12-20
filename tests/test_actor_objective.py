@@ -1,35 +1,11 @@
-import math
 import os
 
 import pytest
 import torch
 
-from sili_quartz.history.predictive_info import PredictiveInfo, gaussian_bc, pointwise_mi
 from sili_quartz.rl.actor_objective import (
     Dual, participation_ratio, turn_positions,
 )
-
-
-def _correlated(n=4000, d=4, rho=0.8, seed=0):
-    g = torch.Generator().manual_seed(seed)
-    x = torch.randn(n, d, generator=g)
-    y = rho * x + math.sqrt(1 - rho**2) * torch.randn(n, d, generator=g)
-    return x, y, -0.5 * d * math.log(1 - rho**2)
-
-
-def test_gaussian_bc_recovers_known_mi_and_is_differentiable():
-    x, y, true = _correlated()
-    x.requires_grad_(True)
-    mi = gaussian_bc(x, y)
-    assert abs(float(mi.detach()) - true) < 0.05
-    mi.backward()
-    assert x.grad is not None and torch.isfinite(x.grad).all()
-
-
-def test_pointwise_mi_averages_to_mi():
-    x, y, true = _correlated()
-    pmi = pointwise_mi(x, y, x, y)
-    assert abs(float(pmi.mean()) - true) < 0.1
 
 
 def test_participation_ratio_isotropic_vs_rank_one():
@@ -52,26 +28,6 @@ def test_dual_rises_only_below_floor():
     for _ in range(20):
         dual.update(12.0)
     assert dual.lam == 0.0
-
-
-@pytest.mark.parametrize("arm,dx", [("A1", 64), ("A1-act", 32), ("A2", 32), ("A3", 32)])
-def test_predictive_info_pairs_and_bank(arm, dx):
-    pi = PredictiveInfo(arm, d_model=16, d=32, bank=512)
-    feats = {k: torch.randn(6, 16) for k in ("s", "a", "rA", "rB")}
-    out = pi(feats)
-    assert out["mi"] is None and out["pairs"] == 5
-    for _ in range(60):
-        out = pi({k: torch.randn(6, 16) for k in ("s", "a", "rA", "rB")})
-    assert out["mi"] is not None and out["reward"].shape == (5,)
-    assert pi._project(pi.bank)[0].shape[1] == dx
-
-
-def test_noisy_code_bounds_mi_for_a_static_stream():
-    pi = PredictiveInfo("A1-act", d_model=16, d=8, bank=2048)
-    for _ in range(200):
-        v = torch.randn(1, 16).repeat(6, 1)  # identical states within a window
-        out = pi({k: v for k in ("s", "a", "rA", "rB")})
-    assert float(out["mi"]) <= 8 * 0.5 * math.log(2) + 0.3
 
 
 MODEL = os.path.expanduser("~/models/GameScaling-0.8B-work")
@@ -105,37 +61,6 @@ def _out_energy(n_choice: int):
     return energy
 
 
-def test_output_energy_passes_at_dose_zero_and_keeps_gradient():
-    from sili_quartz.rl.actor_objective import output_energy
-
-    energy = _out_energy(4)
-    energy.set_dose(cost_scale=0.0, noise_scale=0.0)
-    logits = torch.randn(5, 6, requires_grad=True)
-    cols = torch.tensor([1, 2, 3, 4])
-    out = output_energy(energy, logits, cols)
-    assert torch.allclose(out.log_softmax(-1), logits.log_softmax(-1), atol=1e-5)
-    out.log_softmax(-1)[:, 2].sum().backward()
-    assert logits.grad is not None and logits.grad.abs().sum() > 0
-
-
-def test_output_energy_shuts_off_an_always_chosen_token():
-    """A collapsed policy (one choice token at p ~ 1 every step) loses that token
-    once its energy is drained; format columns outside `cols` are untouched."""
-    from sili_quartz.rl.actor_objective import output_energy
-
-    energy = _out_energy(4)
-    energy.set_dose(cost_scale=50.0, noise_scale=0.0)
-    logits = torch.full((1, 6), -10.0)
-    logits[0, 1] = 10.0  # the collapsed choice
-    logits[0, 0] = 0.0  # a format token, not in cols
-    cols = torch.tensor([1, 2, 3, 4])
-    probs = [output_energy(energy, logits, cols).softmax(-1)[0] for _ in range(60)]
-    assert probs[0][1] > 0.99
-    assert probs[-1][1] < 0.01  # shut off
-    assert probs[-1][0] > 0.9  # the mass goes to what is left; format token logit unchanged
-    assert torch.isclose(output_energy(energy, logits, cols)[0, 0], logits[0, 0])
-
-
 def test_flat_token_site_steps_over_tokens_not_rows():
     from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
@@ -145,40 +70,6 @@ def test_flat_token_site_steps_over_tokens_not_rows():
     out = mod(torch.ones(7, 3))  # (tokens, n), e.g. the vision merger
     assert out.shape == (7, 3)
     assert energy.states[0].numel() == 3  # one state per neuron, not per (token, neuron)
-
-
-def test_input_tether_trains_the_state_or_head_and_never_the_target():
-    from sili_quartz.history.global_tethers import InputTether
-
-    torch.manual_seed(0)
-    for mode in ("head", "col"):
-        tet = InputTether(mode, d_model=16, bank=64)
-        state = torch.randn(6, 16, requires_grad=True)
-        target = torch.randn(6, 16, requires_grad=True)
-        out = tet(state, target)
-        out["tether_loss"].backward()
-        assert state.grad is not None and torch.isfinite(state.grad).all() and state.grad[:-1].abs().sum() > 0
-        assert target.grad is None  # detached: the input cannot move toward the prediction
-        if mode == "head":
-            assert tet.head.weight.grad is not None
-        assert tet.targets.shape[0] == 5 and math.isfinite(out["tether_copy_mse"])
-
-
-def test_input_tether_col_mode_matches_column_averages_and_leaves_the_rest_free():
-    from sili_quartz.history.global_tethers import InputTether
-
-    torch.manual_seed(1)
-    inp = torch.randn(40, 16)
-    reduce = InputTether("col", d_model=16, col_size=8).reduce
-    cols = inp @ reduce  # (40, 2): the value each column's average must match
-    # state_t: columns averaging to input_t+1's values, plus anything that averages to 0
-    free = torch.randn(40, 2, 8)
-    free = free - free.mean(-1, keepdim=True)
-    nxt = torch.cat([cols[1:], torch.zeros(1, 2)])
-    state = (nxt[:, :, None] + free).reshape(40, 16)
-    assert InputTether("col", d_model=16, bank=1000, col_size=8)(state, inp)["tether_mse"] < 1e-6
-    shuffled = inp[torch.randperm(40)]
-    assert InputTether("col", d_model=16, bank=1000, col_size=8)(state, shuffled)["tether_mse"] > 0.1
 
 
 def test_image_means_takes_each_turns_own_image_run():
@@ -224,119 +115,6 @@ def _chunk_states(n_layers=4, chunk=2, T=30, d=6, seed=0):
             for k in range(chunk):
                 hs[lo + k + 1][0, 2 * t + 1] = nxt + free[k]
     return hs, [2 * t + 1 for t in range(T)], [(2 * t, 2 * t + 1) for t in range(T)]
-
-
-def test_chunk_tether_is_zero_when_each_chunks_layer_average_is_the_next_input():
-    from sili_quartz.history.global_tethers import ChunkTether
-
-    hs, after, runs = _chunk_states()
-    out = ChunkTether(4, chunk=2)(hs, after, runs)
-    assert out["tether_mse"] < 1e-6 and len(out["tether_chunk_mse"]) == 2
-    hs2, _, _ = _chunk_states(seed=1)
-    assert ChunkTether(4, chunk=2)(hs2[:1] + hs[1:], after, runs)["tether_mse"] > 0.1  # inputs changed
-
-
-def test_chunk_tether_trains_the_layers_and_never_the_chunk_input():
-    from sili_quartz.history.global_tethers import ChunkTether
-
-    hs, after, runs = _chunk_states()
-    hs = [h.clone().requires_grad_(True) for h in hs]
-    ChunkTether(4, chunk=2)(hs, after, runs)["tether_loss"].backward()
-    assert hs[1].grad is not None and hs[1].grad.abs().sum() > 0
-    assert hs[0].grad is None or hs[0].grad.abs().sum() == 0  # chunk 0's input: detached target only
-
-
-def test_input_share_is_one_for_a_copying_chunk_and_lower_otherwise():
-    from sili_quartz.rl.actor_objective import input_share
-
-    x = torch.randn(1, 10, 8)
-    assert torch.allclose(input_share([x, x, x], chunk=2), torch.ones(1))
-    s = input_share([x, torch.randn(1, 10, 8), torch.randn(1, 10, 8)], chunk=2)
-    assert 0 <= float(s) < 0.5
-
-
-def test_row_norm_band_pulls_rows_back_into_the_band_and_cycles_layers():
-    from sili_quartz.rl.continual import RowNormBand
-
-    torch.manual_seed(0)
-    lins = {f"l{i}": torch.nn.Linear(4, 3) for i in range(4)}
-    band = RowNormBand(lins, frac=0.8, per_call=2)
-    with torch.no_grad():
-        lins["l0"].weight[0] *= 3.0
-        lins["l1"].weight[1] *= 0.1
-        lins["l3"].weight[2] *= 5.0
-    changed, rows = band.step()  # visits l0, l1
-    assert changed == ["l0.weight", "l1.weight"] and rows == 2
-    n0 = lins["l0"].weight.norm(dim=1)
-    assert torch.allclose(n0[0], band.base["l0"][0] / 0.8)
-    assert torch.allclose(lins["l1"].weight.norm(dim=1)[1], band.base["l1"][1] * 0.8)
-    changed, rows = band.step()  # visits l2, l3
-    assert changed == ["l3.weight"] and rows == 1
-
-
-def test_output_tether_matches_the_last_chunks_layer_average_to_the_emitted_tokens():
-    from sili_quartz.rl.actor_objective import OutputTether
-
-    g = torch.Generator().manual_seed(0)
-    n_layers, chunk, L, d = 4, 2, 40, 6
-    emb = torch.randn(L, d, generator=g)  # emitted token embedding at each position
-    hs = [torch.randn(1, L, d, generator=g) for _ in range(n_layers + 1)]
-    qs = list(range(1, L))
-    for q in qs:  # the last chunk's layers at q-1 average to the token emitted at q
-        free = torch.randn(chunk, d, generator=g)
-        free = free - free.mean(0)
-        for k in range(chunk):
-            hs[n_layers - chunk + k + 1][0, q - 1] = emb[q] + free[k]
-    hs = [h.requires_grad_(True) for h in hs]
-    emitted = emb[qs].clone().requires_grad_(True)
-    out = OutputTether(n_layers, chunk)(hs, qs, emitted)
-    assert out["tether_out_mse"] < 1e-6
-    out = OutputTether(n_layers, chunk)(hs, qs, emitted[torch.randperm(len(qs))])
-    out["tether_out_loss"].backward()
-    assert out["tether_out_mse"] > 0.1 and hs[n_layers].grad.abs().sum() > 0 and emitted.grad is None
-    assert hs[1].grad is None  # only the last chunk is tied to the output
-
-
-def test_gaussian_capacity_is_zero_when_every_probe_predicts_the_same_and_grows_with_spread():
-    from sili_quartz.rl.empowerment import gaussian_capacity
-
-    sigma2 = torch.ones(8)
-    same = torch.randn(1, 8).repeat(4, 1)
-    assert float(gaussian_capacity(same, sigma2)) == 0.0
-    g = torch.Generator().manual_seed(0)
-    spread = torch.randn(4, 8, generator=g)
-    small, big = float(gaussian_capacity(spread, sigma2)), float(gaussian_capacity(3 * spread, sigma2))
-    assert 0 < small < big
-    assert float(gaussian_capacity(spread, 100 * sigma2)) < small  # a worse world model claims less control
-
-
-def test_chunk0_stats_gate_opens_only_when_the_tether_beats_copying():
-    from sili_quartz.history.global_tethers import ChunkTether
-
-    hs, after, runs = _chunk_states(T=60)
-    tet = ChunkTether(4, chunk=2)
-    tet(hs, after, runs)
-    st = tet.chunk0_stats()
-    assert st["ready"] and st["mse"] < 1e-6 and st["sigma2"].shape == (6,)
-    # a slowly changing world (copying the current frame predicts well) and predictions unrelated to it
-    g = torch.Generator().manual_seed(3)
-    world = torch.cumsum(0.05 * torch.randn(201, 6, generator=g), 0)
-    tet2 = ChunkTether(4, chunk=2)
-    tet2.bx[0], tet2.by[0], tet2.bc = torch.randn(200, 6, generator=g), world[1:], world[:-1]
-    st2 = tet2.chunk0_stats()
-    assert not st2["ready"] and st2["copy_mse"] < 0.1 < st2["mse"]
-
-
-def test_chunk_tether_can_leave_the_chunks_nearest_the_output_untouched():
-    from sili_quartz.history.global_tethers import ChunkTether
-
-    hs, after, runs = _chunk_states()
-    hs = [h.clone().requires_grad_(True) for h in hs]
-    out = ChunkTether(4, chunk=2, n_tethered=1)(hs, after, runs)
-    out["tether_loss"].backward()
-    assert len(out["tether_chunk_mse"]) == 1
-    assert hs[1].grad.abs().sum() > 0 and hs[2].grad.abs().sum() > 0
-    assert hs[3].grad is None and hs[4].grad is None  # the output-side chunk gets nothing
 
 
 def test_energy_trace_records_the_share_of_intervened_neurons_per_position_and_drive_averages_frames():
@@ -393,38 +171,6 @@ def test_intervened_counts_held_shut_offs_too():
     assert float(tr[first:].min()) == 1.0  # every token after the first shut-off counts
 
 
-def test_cov_control_selects_about_k_of_tokens_over_the_window_and_targets_confident_rewarded_tokens():
-    from sili_quartz.rl.actor_objective import CovControl
-
-    g = torch.Generator().manual_seed(0)
-    ctl = CovControl("kl", k=0.01, window=20000)
-    picked = total = 0
-    for _ in range(200):
-        lp = -torch.rand(100, generator=g) * 3
-        adv = torch.randn(100, generator=g)
-        mask, thr = ctl.select(lp, adv)
-        if thr is not None:
-            picked += int(mask.sum()); total += 100
-            cov = (lp - lp.mean()) * (adv - adv.mean())
-            assert bool((cov[mask] > 0).all())  # confident and rewarded, or unlikely and punished
-    assert 0.005 < picked / total < 0.02
-
-
-def test_kl_cov_penalizes_only_selected_tokens_and_clip_cov_only_drops_their_gradient():
-    from sili_quartz.rl.actor_objective import CovControl
-
-    lp = torch.tensor([-0.1, -1.0, -2.0], requires_grad=True)
-    old = torch.tensor([-0.5, -1.0, -1.5])
-    pg = -lp * 1.0
-    mask = torch.tensor([True, False, False])
-    out = CovControl("kl").apply(pg, lp, old, mask)
-    assert torch.allclose(out - pg, torch.tensor([0.4, 0.0, 0.0]))
-    ctl = CovControl("clip", clip_prob=1.0)
-    out = ctl.apply(pg, lp, old, mask)
-    out.sum().backward()
-    assert lp.grad.tolist() == [0.0, -1.0, -1.0]  # the selected token gets no PPO gradient
-
-
 def test_column_averaged_energy_spreads_one_neurons_change_over_its_column():
     from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
 
@@ -461,23 +207,6 @@ def test_episodic_novelty_is_low_for_a_repeated_frame_high_for_a_new_one_and_cau
     n_before = nov.bank.shape[0]
     nov(same, [30])  # a replayed decision is not stored twice
     assert nov.bank.shape[0] == n_before
-
-
-def test_rnd_novelty_falls_for_a_frame_the_predictor_has_trained_on():
-    from sili_quartz.rl.actor_objective import RNDNovelty
-
-    torch.manual_seed(0)
-    rnd = RNDNovelty(d=16, hidden=32, out=8)
-    opt = torch.optim.Adam(rnd.predictor.parameters(), lr=1e-2)
-    seen = torch.randn(4, 16)
-    for _ in range(5):
-        rnd(torch.randn(8, 16))  # warm the running statistics
-    _, before = rnd(seen)
-    for _ in range(200):
-        _, loss = rnd(seen)
-        opt.zero_grad(); loss.backward(); opt.step()
-    _, after = rnd(seen)
-    assert float(after) < 0.2 * float(before)
 
 
 def test_reward_mix_puts_drives_on_one_scale_and_passes_a_single_drive_through():

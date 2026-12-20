@@ -1,42 +1,22 @@
-"""Track A objective parts. The predictive-information machinery (gaussian_bc, pointwise_mi,
-PredictiveInfo) and the superseded global tethers (InputTether, ChunkTether) lost the
-tournament and live in sili_quartz/history/ (still importable for old arms). The text
-below describes the original A.10 design.
+"""The actor's training objective parts (the setup of ENL33FN / EFX_ctl, examples/gamescaling_trainer.py).
 
-Track A objective parts (A.10): predictive information of the agent's own stream,
-the health floor and the dual that sets the energy dose.
+- Energy on the model: site means (measure_site_means, measure_io_means), the per-site calibration and
+  per-neuron rates (apply_calibration, apply_rates), make_energy, and the decoder hook for the actor.
+- The next-input predictor (PerTokenTether): 1x1 x depth columns, read at the query slots.
+- Rewards: the energy setpoint distance (energy_drive, setpoint_site_weights), episodic novelty
+  (EpisodicNovelty), learning progress of a self-predictor (SelfPredictor), and their running
+  standardization and sum (RewardMix).
+- Health: the participation ratio of the centre block and the dual that holds it above a floor (Dual).
+- turn_positions: where each turn's state and action tokens sit in a rendered window.
 
-Stream features, per turn t of a replayed conversation (one turn = one frame
-and the 200 ms action chunk chosen for it):
-- s_t: the centre block's state (`layers[12]` output) at the end of the user
-  turn, i.e. after seeing frame t and before acting;
-- a_t: the mean `layers[12]` state over the action chunk's tokens.
-Both are projected to d <= 64 by trainer-side linear maps (not part of the
-model).
-
-A1:      I(past; future) with past_t = [s_t, a_t], future_t = s_{t+1}.
-A1-act:  past_t = s_t.
-A2:      past_t = a_t (empowerment-like: actions to the next state).
-A3:      past_t = region A (layers[6]) state, future_t = region B (layers[18])
-         state at t+1.
-
-The estimate is gaussian_bc (bias-corrected Gaussian, the benched primary)
-over a bank of recent detached pairs plus the current window's pairs, which
-carry the gradient (the representation term). The pointwise value
-log p(f|p) - log p(f) under the same Gaussian fit is each chunk's reward for
-the policy-gradient term.
-
-Health: the participation ratio (PR) of the centre-block states over the
-window's tokens. Floor = 0.8 x its value over the first steps. The dual
-lambda <- max(0, lambda + eta * (floor - PR) / floor) is the energy dose
-(1 = TRACK_A_COSTS, 0.03 x the P0c text dose; capped at 1.5) and weights the health penalty in the loss.
+Retired parts (the MI arms, global tethers, output tether, output energy, Clip-Cov / KL-Cov, RND, the input-share
+band, boredom) are in history/sili_quartz/ (actor_objective_2026-12-20.py and history/).
 """
 
 from __future__ import annotations
 
 
 import numpy as np
-import math
 
 import torch
 from torch import Tensor, nn
@@ -146,26 +126,11 @@ def measure_io_means(model, run) -> list[float]:
     return mean_abs_outputs(io_modules(model), run)
 
 
-def choice_columns(tok, vocab: list[int]) -> list[int]:
-    """Columns of the action vocabulary that choose something (digits, '-', key
-    names), not format: separators, spaces, the end tag and end of turn. Energy
-    drains always-on neurons, so format tokens would be shut off and actions
-    would stop parsing."""
-    cols = []
-    for j, t in enumerate(vocab):
-        text = tok.decode([t], skip_special_tokens=False)
-        core = text.strip()
-        if not core or core == ";" or "<" in text or ">" in text or t == tok.eos_token_id:
-            continue
-        cols.append(j)
-    return cols
-
-
 def make_energy(model, mlp_means, attn_means, costs=TRACK_A_COSTS, decay_div=DECAY_DIV,
                 io_means=None, n_choice: int = 0, col: int = 0) -> ScanEnergy:
     """Every site is scaled to its layer's MLP activations, so a cost is the same dose everywhere.
     io_means: also the input neurons (io_modules). n_choice > 0: also an output site over
-    the action-choice probabilities (`output_energy`), scaled so a uniform spread is 1."""
+    the action-choice probabilities (retired: output_energy in history/), scaled so a uniform spread is 1."""
     mlp, attn = site_modules(model)
     sites = [ScanSite(m, ref, 1.0, costs[0]) for m, ref in zip(mlp, mlp_means)]
     sites += [ScanSite(m, ref, mean / ref, costs[1]) for m, mean, ref in zip(attn, attn_means, mlp_means)]
@@ -181,23 +146,6 @@ def make_energy(model, mlp_means, attn_means, costs=TRACK_A_COSTS, decay_div=DEC
     energy = ScanEnergy(sites, decay_div=decay_div, col=col)
     energy.out_index = out_index
     return energy
-
-
-def output_energy(energy: ScanEnergy, logits: Tensor, cols: Tensor) -> Tensor:
-    """Energy on the output neurons: the probabilities of the action-choice columns
-    `cols` of `logits` (..., V) over the action vocabulary, as one sequence over the
-    leading dims. Kept probabilities pass (with gradient), fired ones are set to
-    2 / n_choice, shut-off ones to near 0; returns logits on the same normalizer."""
-    if getattr(energy, "out_index", None) is None or not energy.enabled:
-        return logits
-    shape = logits.shape
-    flat = logits.reshape(-1, shape[-1]).float()
-    lse = flat.logsumexp(-1, keepdim=True)
-    p = (flat - lse).exp()[:, cols]
-    p2 = energy.apply(energy.out_index, p[None])[0]
-    out = flat.clone()
-    out[:, cols] = p2.clamp_min(1e-12).log() + lse
-    return out.reshape(shape).to(logits.dtype)
 
 
 def decoder_attn_post(energy: ScanEnergy, n_layers: int):
@@ -473,35 +421,6 @@ class PerTokenTether(nn.Module):
         return out
 
 
-class OutputTether(nn.Module):
-    """UNPROVEN: could be useful, not shown to help in any run yet; keep or move to history
-    once tested. The output side of the depth columns. The output neurons decide the
-    actual output, as the input is the actual input; the last chunk's layers
-    should also average to it. At each emitted action token, the average of
-    the last `chunk` layer outputs at the position that predicted it must match
-    that token's embedding (the output head is tied to the input embeddings),
-    detached, standardized per dimension by banks of recent values. A
-    representation loss only, never a reward."""
-
-    def __init__(self, n_layers: int, chunk: int = 4, bank: int = 4096):
-        super().__init__()
-        self.lo, self.chunk, self.bank_size = n_layers - chunk, chunk, bank
-        self.bx: Tensor | None = None
-        self.by: Tensor | None = None
-
-    def forward(self, hs, positions: list[int], emitted: Tensor) -> dict:
-        """positions: indices of emitted tokens; emitted: (P, d) their embeddings."""
-        pred_at = [q - 1 for q in positions]
-        x = torch.stack([hs[self.lo + k + 1][0, pred_at] for k in range(self.chunk)]).mean(0).float()
-        y = emitted.detach().float()
-        ref_x = x.detach() if self.bx is None else torch.cat([self.bx, x.detach()], 0)
-        ref_y = y if self.by is None else torch.cat([self.by, y], 0)
-        z = lambda v, r: (v - r.mean(0)) / (r.std(0) + 1e-5)  # noqa: E731
-        loss = (z(x, ref_x) - z(y, ref_y)).pow(2).mean()
-        self.bx, self.by = ref_x[-self.bank_size:], ref_y[-self.bank_size:]
-        return {"tether_out_loss": loss, "tether_out_mse": float(loss)}
-
-
 def energy_drive(trace: dict, runs: list[tuple[int, int]], weights: dict | None = None) -> list[float]:
     """Homeostatic drive per frame from ScanEnergy.trace (site -> (T,)), averaged over the
     frame's image tokens and over the sites (weighted by `weights`, site -> weight, if given).
@@ -528,48 +447,6 @@ def setpoint_site_weights(n_layers: int, mode: str = "middle") -> dict[int, floa
         return 1.0
 
     return {l: w(l) for l in range(n_layers)} | {n_layers + l: w(l) for l in range(n_layers)}
-
-
-class CovControl:
-    """Clip-Cov and KL-Cov (Cui et al. 2025, "The Entropy Mechanism of RL for
-    Reasoning LMs"): policy entropy falls with the covariance between a token's
-    log-prob and its advantage, so act only on the tokens that drive it.
-
-    Per token: cov = (log pi - mean) * (A - mean), means over the step's tokens,
-    current log-probs (detached). The paper selects a fraction of a batch of
-    millions of tokens; with ~10^2 tokens per step that is 0, so the same
-    fraction k is held over a rolling window of recent covariances instead:
-    tokens above the window's (1 - k) quantile are selected.
-    - "kl": selected tokens get + kl_coef * |log pi - log pi_old| on their PPO loss
-      (the paper's code; Eq. 14 writes KL(old || new)). Paper: k = 2e-3, coef 1.
-    - "clip": selected tokens lose their PPO gradient with probability clip_prob
-      (paper: 2e-4 of all tokens, i.e. a tenth of a top-2e-3 band)."""
-
-    def __init__(self, mode: str, k: float = 2e-3, kl_coef: float = 1.0, clip_prob: float = 0.1,
-                 window: int = 32768, seed: int = 0):
-        assert mode in ("kl", "clip")
-        self.mode, self.k, self.kl_coef, self.clip_prob, self.window = mode, k, kl_coef, clip_prob, window
-        self.buf = torch.empty(0)
-        self.gen = torch.Generator().manual_seed(seed)
-
-    def select(self, logp: Tensor, adv: Tensor) -> tuple[Tensor, float | None]:
-        """logp, adv: (N,) for the step's tokens. Returns the selection mask and the threshold."""
-        lp = logp.detach().float()
-        cov = (lp - lp.mean()) * (adv.float() - adv.float().mean())
-        self.buf = torch.cat([self.buf, cov.cpu()])[-self.window:]
-        if self.buf.numel() < 1.0 / self.k:  # too few tokens yet for a top-k fraction to mean anything
-            return torch.zeros_like(cov, dtype=torch.bool), None
-        thr = float(torch.quantile(self.buf, 1.0 - self.k))
-        return cov > thr, thr
-
-    def apply(self, pg: Tensor, logp: Tensor, old_logp: Tensor, mask: Tensor) -> Tensor:
-        """pg: (N,) per-token PPO losses; returns them with the control applied."""
-        if not bool(mask.any()):
-            return pg
-        if self.mode == "kl":
-            return pg + self.kl_coef * (logp - old_logp).abs() * mask
-        drop = mask & (torch.rand(mask.shape, generator=self.gen) < self.clip_prob).to(mask.device)
-        return torch.where(drop, pg.detach(), pg)
 
 
 class EpisodicNovelty:
@@ -656,49 +533,6 @@ class SelfPredictor(nn.Module):
         return float(loss.detach())
 
 
-class RNDNovelty(nn.Module):
-    """Random network distillation (Burda et al. 2018) on internal features.
-    A fixed random network and a trained predictor (both d -> hidden -> out)
-    read the frame representation, standardized by running statistics; the
-    predictor's error on a frame is its novelty, divided by the running
-    standard deviation of the errors. `loss` trains the predictor."""
-
-    def __init__(self, d: int = 1024, hidden: int = 256, out: int = 64, seed: int = 0):
-        super().__init__()
-        g = torch.Generator().manual_seed(seed + 77)
-
-        def mlp():
-            return nn.Sequential(nn.Linear(d, hidden), nn.ReLU(), nn.Linear(hidden, out))
-        self.target, self.predictor = mlp(), mlp()
-        with torch.no_grad():
-            for p in self.target.parameters():
-                p.copy_(torch.randn(p.shape, generator=g) / max(1, p.shape[-1]) ** 0.5)
-        self.target.requires_grad_(False)
-        self.n = 0
-        self.register_buffer("mu", torch.zeros(d))
-        self.register_buffer("m2", torch.ones(d))
-        self.err_n, self.err_mean, self.err_m2 = 0, 0.0, 0.0
-
-    def forward(self, frames: Tensor) -> tuple[list[float], Tensor]:
-        x = frames.detach().float()
-        for row in x:  # running mean/variance of the inputs (Welford)
-            self.n += 1
-            delta = row - self.mu
-            self.mu += delta / self.n
-            self.m2 += delta * (row - self.mu)
-        z = ((x - self.mu) / (self.m2 / max(1, self.n)).sqrt().clamp(min=1e-6)).clamp(-5, 5)
-        err = (self.predictor(z) - self.target(z)).pow(2).mean(1)
-        out = []
-        for e in err.detach().tolist():
-            self.err_n += 1
-            delta = e - self.err_mean
-            self.err_mean += delta / self.err_n
-            self.err_m2 += delta * (e - self.err_mean)
-            sd = (self.err_m2 / self.err_n) ** 0.5 if self.err_n > 1 else 1.0
-            out.append(e / sd if sd > 0 else 0.0)
-        return out, err.mean()
-
-
 class RewardMix:
     """Combine several drives without weights: each drive's per-action rewards
     are standardized by that drive's own running mean and standard deviation
@@ -731,20 +565,6 @@ class RewardMix:
         sd = (st[2] / st[0]) ** 0.5 if st[0] > 1 else 1.0
         return {k: (v - st[1]) / sd if sd > 0 else 0.0 for k, v in r.items()}
 
-
-def input_share(hs, chunk: int) -> Tensor:
-    """Per chunk: how much of the chunk's output still points along its input,
-    cos^2(mean of the chunk's layer outputs, chunk input), averaged over tokens.
-    1 = the chunk only copies its input; differentiable."""
-    out = []
-    for lo in range(0, len(hs) - 1, chunk):
-        inp = hs[lo][0].float()
-        avg = torch.stack([hs[lo + k + 1][0] for k in range(chunk)]).mean(0).float()
-        out.append(torch.nn.functional.cosine_similarity(avg, inp, dim=-1).pow(2).mean())
-    return torch.stack(out)
-
-
-# --- health and the dual ------------------------------------------------------------------------
 
 def participation_ratio(h: Tensor) -> Tensor:
     """(sum lambda)^2 / sum lambda^2 of the covariance of h's rows (tokens); differentiable."""
@@ -794,23 +614,6 @@ class Dual:
             out = out + self.lam_hi * torch.relu(health - self.ceiling) / self.ceiling
         return out
 
-
-class Boredom:
-    """A1+bored: raise the dose while the short-run information gain is below its long-run average."""
-
-    def __init__(self, short: float = 0.1, long: float = 0.01, step: float = 0.05, lam_max: float = 1.5):
-        self.short = self.long = None
-        self.a_s, self.a_l, self.step, self.lam_max = short, long, step, lam_max
-        self.extra = 0.0
-
-    def update(self, gain: float) -> float:
-        self.short = gain if self.short is None else (1 - self.a_s) * self.short + self.a_s * gain
-        self.long = gain if self.long is None else (1 - self.a_l) * self.long + self.a_l * gain
-        self.extra = min(self.lam_max, max(0.0, self.extra + (self.step if self.short < self.long else -self.step)))
-        return self.extra
-
-
-# --- where the turns are in a rendered conversation -------------------------------------------
 
 def turn_positions(ids: list[int], tok, prefill: str = "<think>\n\n</think>\n\n<|action_start|") -> list[dict]:
     """For each (user, assistant) pair: 'state' = index of the user turn's last

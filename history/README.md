@@ -13,7 +13,12 @@ importable as installed; check out the commit a result names to rerun it.
 | `tools/reinit_layers.py`, `tools/scramble_keys.py`, `tools/probes/randinit_report.py`, `tools/probes/noise_floor.py` | random-init checks and the lineage noise floor |
 | `tools/probes/trap_ranking.py`, `trap_ranking2.py` | empowerment estimators ranked on Minecraft trap states |
 | `tools/probes/empowerment_check.py`, `interest_probe.py` (+ test), `self_critic_probe.py` | probes of RL pieces no longer used (state empowerment, interestingness, the model as its own critic) |
-| `examples/gamescaling_trainer.py` (8de9fdc) | the trainer with every tether and reward option before 524b5ac |
+| `examples/gamescaling_trainer_2026-12-20.py`, `examples/gamescaling_actor_2026-12-20.py` | the trainer and actor with every option before they were cut to the ENL33FN / EFX_ctl setup (window replay, MI arms, other rewards, critics and drive signals; random, slow and merged-weight-sync actors, thoughts, interoception, output energy, tonic drive, mouse twitches, the simulated death screen) |
+| `examples/gamescaling_trainer_8de9fdc.py` | the trainer with every tether and reward option before 524b5ac |
+| `sili_quartz/history/` | predictive information (the MI arms) and the global tethers |
+| `sili_quartz/rl/empowerment.py` | state empowerment through the input tether |
+| `sili_quartz/streaming/sim_screen.py` (+ test) | a simulated Minecraft death screen in place of robonet |
+| `sili_quartz/rl/actor_objective_2026-12-20.py`, `continual_2026-12-20.py`, `tests/test_actor_objective_2026-12-20.py` | the full modules before the retired parts were cut: output energy, output tether, Clip-Cov / KL-Cov, RND, input-share band, boredom, the row-norm band |
 
 ## The memory families (moved from the top-level README, 2026-12-20)
 
