@@ -218,6 +218,16 @@ class ScanSite:
     # Updates only while ScanEnergy.adapt_rates is True, never on a checkpoint recompute. Not CUDA-graph
     # safe (a new tensor per call).
     rate_tau: float | None = None
+    # what the self-set setpoint averages: "out" energy's output (forced firing counts, a shut-off counts as
+    # silence), "in" energy's input (the neuron's own activity, so a shut-off cannot hold its own setpoint down),
+    # "mixed" the output, except that an entry energy lowered (a shut-off) counts the neuron's own activity:
+    # forced firing still counts, and a shut-off cannot hold its own setpoint down;
+    # "blend" out + rate_blend x (mixed - out). "out" alone traps a neuron after a quiet stretch (a low
+    # setpoint shuts it off, the shut-off reads as silence and holds the setpoint at its floor). RNN results:
+    # EnergyWrapper docs/results/2026-12-19-energy-mixed-setpoints.md, 2026-12-20-energy-final-verify.md.
+    rate_source: str = "mixed"
+    # weight on "mixed" for rate_source "blend": a float, or (b,) one per batch row (rows_independent)
+    rate_blend: float | Tensor = 0.0
     rate_floor: float = 0.1
     rate_ceiling: float = 10.0
     # layer level: a multiplier on the whole site's setpoints, () or (b,) (one per batch row when rows are
@@ -495,9 +505,23 @@ class ScanEnergy:
         if rate is not None:
             out = out * rate  # back to the neuron's own units
         if site.rate_tau is not None and self.adapt_rates and not recompute:
-            # running average of each neuron's output activity over the site mean, t tokens at once; a new
+            # running average of each neuron's activity (rate_source) over the site mean, t tokens at once; a new
             # tensor (the old one is saved for this call's backward)
-            act = (out.detach().float() / site.scale).abs()
+            assert site.rate_source in ("out", "in", "mixed", "blend"), site.rate_source
+            own = x if rate is None else x * rate
+            src = own if site.rate_source == "in" else out
+            act = (src.detach().float() / site.scale).abs()
+            if site.rate_source in ("mixed", "blend"):
+                own_a = (own.detach().float() / site.scale).abs()
+                mixed = torch.where(gate == 0, torch.maximum(act, own_a), act)
+                if site.rate_source == "mixed":
+                    act = mixed
+                else:
+                    w = site.rate_blend
+                    if isinstance(w, Tensor) and w.numel() > 1:
+                        assert w.numel() == b, (w.shape, b)
+                        w = w.to(act.device, torch.float32).repeat_interleave(n)
+                    act = act + w * (mixed - act)
             if lvl is not None:
                 act = act / lvl.float()  # the setpoints are relative to the level
             act = act.mean(0) / site.mean
