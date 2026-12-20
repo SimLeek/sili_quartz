@@ -286,7 +286,7 @@ tree and the pieces here are updated from them.
   - A dead signal is a bug or a setting. A live signal with worse behaviour
     is the objective.
 
-Scripts: `tools/lineage/` (copies of the sandbox orchestration).
+Scripts: `history/tools/lineage/` (copies of the sandbox orchestration).
 
 ### Intention persistence: the current setup is ablated (user, 2026-11-28)
 
@@ -346,10 +346,10 @@ by not breaking it (user). Fully random init of the 0.8B vision-language model
 cannot learn vision in 2-hour runs. Two middle grounds instead:
 
 1. **Random policy on pretrained perception:** the last chunk (layers 21–24)
-   re-initialized (`tools/reinit_layers.py`) while vision and the early layers
+   re-initialized (`history/tools/reinit_layers.py`) while vision and the early layers
    keep their weights. The drive must build a policy from scratch. Tests core
    requirement 2.
-2. **Scrambled keys** (`tools/scramble_keys.py`). Tests core requirement 1.
+2. **Scrambled keys** (`history/tools/scramble_keys.py`). Tests core requirement 1.
 
 Each start gets a 1-hour **no-training control** (the same random start,
 no updates). The generation's winner and runner-up are then trained from it
@@ -381,7 +381,7 @@ rate of improvement is logged, not only pass or fail.
 
 An offline track; it does not need the game.
 
-1. **Scramble:** built (`tools/scramble_keys.py`). It re-initializes the
+1. **Scramble:** built (`history/tools/scramble_keys.py`). It re-initializes the
    74 key rows of the tied embedding/output head (random direction, each
    row's own norm kept). **The no-method control, measured:**
    - **Keys:** the scrambled model presses no key at all (0 distinct keys in
@@ -397,7 +397,7 @@ An offline track; it does not need the game.
    - **Control, no method:** expected to stay stuck.
    - **Control, the method on the base model's own rows:** it must not erase
      an existing repertoire.
-3. **First result, fan-in consolidation v1** (`tools/fanin_consolidate.py`,
+3. **First result, fan-in consolidation v1** (`history/tools/fanin_consolidate.py`,
    4 rounds, floor 0.71× median):
    - **Untouched model (control):** repertoire kept (15 keys, entropy 2.73,
      LB share 0.375; base 13, 2.46, 0.38). Passes: consolidation does not erase

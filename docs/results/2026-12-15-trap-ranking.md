@@ -1,10 +1,10 @@
 # Trap ranking probe: which reward would rank the escape actions (2026-12-15)
 
-Offline probe on the simulated death screen (`sili_quartz/streaming/sim_screen.py`).
+Offline probe on the simulated death screen (`history/sili_quartz/streaming/sim_screen.py`).
 No Minecraft or robonet involved, so the 2026-12-15 control-loss bug does not touch it.
 Data: Bee `~/results_data/trap_ranking.jsonl` (v1), `~/results_data/trap_ranking2.jsonl` (v2).
 Code: v2 with the history arms is `history/tools/probes/trap_ranking2.py` (parked, user 2026-12-15);
-`tools/probes/trap_ranking.py` now runs v2's action pool with the prediction form and policy only.
+`history/tools/probes/trap_ranking.py` now runs v2's action pool with the prediction form and policy only.
 
 ## Measures
 
@@ -85,7 +85,7 @@ Trap g, keyboard / mouse:
 
 ## v3: rewards without counterfactual forwards (2026-12-15 evening)
 
-Data: Bee `~/results_data/trap_effect.jsonl`; code `tools/probes/trap_ranking.py` at 2bc2ca2.
+Data: Bee `~/results_data/trap_effect.jsonl`; code `history/tools/probes/trap_ranking.py` at 2bc2ca2.
 Same 203-action pool as v2 (a fresh draw of the 120 logged actions, so the tether rows differ a little from v2).
 
 - **effect_noop**: log N(real | prediction after the action) − log N(real | prediction after the idle action).

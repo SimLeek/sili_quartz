@@ -36,7 +36,7 @@ final norm and the tied head. In every checkpoint, strength is within 0.13 %
 of the base model's and direction within cosine 0.9997. Overlap is identical
 (0.158). The wiring to the outputs does not change.
 
-## Active fan-in (`tools/fanin_active.py`)
+## Active fan-in (`history/tools/fanin_active.py`)
 
 Activation × direct path to the key that was actually emitted. Same 24 replay
 windows (A2b, minutes 0–10; 1,103 key positions) for every model.

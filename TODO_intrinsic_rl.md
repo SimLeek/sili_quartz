@@ -96,7 +96,7 @@ noted, so read the size of each gap against the noise floor once it is measured.
   The bucket reward (share of forced or shut-off neurons) trains it less well, and it
   gives no gradient inside its band.
 
-## Tested and dropped (code in `sili_quartz/history/` or removed)
+## Tested and dropped (code in `history/sili_quartz/history/` or removed)
 
 - One global prediction vector from the last action token (chunk tether): never
   reached copy.
@@ -456,7 +456,7 @@ Also noted in [track-a-required-pieces.md](docs/energy-controller/track-a-requir
 ## Self-preservation and shutdown (user, 2026-12-07)
 
 On 2026-12-07 the W1 agent, stuck on the death screen, reached the desktop's logout dialog and
-pressed Reboot. Sessions now hold a root shutdown inhibitor (`tools/lineage/train_session3.sh`;
+pressed Reboot. Sessions now hold a root shutdown inhibitor (`history/tools/lineage/train_session3.sh`;
 polkit 127 still grants reboot to the desktop session despite
 `tools/agent_safety/50-agent-no-poweroff.rules`). Locks are a floor only: an agent that gets
 smart (the HDD transformer work) achieves whatever goal it picks, around any lock. So what the
@@ -581,7 +581,7 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       with and without the highlight pasted in, change in log p(click / Enter / Space). It reads outputs, so
       any sub-network that already acts on the highlight shows up. Untrained for empowerment it is only
       the baseline (user, 2026-12-15: expect nothing before an arm trains on it); rerun on the arms'
-      checkpoints. Built: `tools/probes/trap_ranking.py`, queued as PROBE_trap_ranking after the
+      checkpoints. Built: `history/tools/probes/trap_ranking.py`, queued as PROBE_trap_ranking after the
       `TRAP_OUT*` batch. Repeat rate (for the surprise addition
       below): on death-screen stretches (the state is known from the death text, no neighbours needed), how
       often the agent retakes an action that changed nothing earlier in the stretch, against its own action
@@ -677,7 +677,7 @@ Write-up in paper order: [docs/energy-controller/](docs/energy-controller/README
 Track A environment (2026-11-25): Minecraft 1.20.1 + Forge on the sandbox
 (Prism Launcher), driven through robonet on localhost (robot_network PR #5:
 bridge actions, headless monitor, key blocklist, kill switch);
-`tools/minecraft.py` stops, seed-resets and relaunches the world. Steps
+`history/tools/minecraft.py` stops, seed-resets and relaunches the world. Steps
 A.1, A.2, A.2b, A.4 done; A.5 needs the relaunch watchdog. See
 [2-methodology.md](docs/energy-controller/2-methodology.md) section 2.5.
 Part 1, introduction and related work, is a first pass (2026-11-23).
@@ -1091,7 +1091,7 @@ shut-off neurons. The setpoint error is a required part of energy (now
 
 ### 3. Cleanup before merge
 
-11. **Done (sili_quartz/history/):** predictive_info.py (gaussian_bc, pointwise_mi,
+11. **Done (history/sili_quartz/history/):** predictive_info.py (gaussian_bc, pointwise_mi,
     PredictiveInfo) and global_tethers.py (InputTether, ChunkTether), still
     importable for old arms. OutputTether marked UNPROVEN in place.
     **History folder for methods that lost the tournament.** The mutual-

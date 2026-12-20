@@ -54,7 +54,7 @@ SNR a^2 / V, and the trap gain g with it. Law 5, (a + b)^2 V = a^2 V + (2ab + b^
 a cell raises the SNR iff 2abV + b^2 V > a^2 w. Not "the cell beats copy": a cell whose error is far
 above copy's still helps when its b / w is above about half the set's a / V, and a cell with b <= 0
 never does. Taken in order of b / w, cells join until the inequality fails. The Gaussian step (SNR to
-ranking error) is an assumption outside Bend's naturals; `tools/probes/trap_ranking.py` measures g with
+ranking error) is an assumption outside Bend's naturals; `history/tools/probes/trap_ranking.py` measures g with
 all cells, b > 0 cells, this gate, and the beats-copy cells, on the simulated death screen.
 
 **What the surprise addition can add (law 4).** Rewarding the surprise of the action just taken makes the

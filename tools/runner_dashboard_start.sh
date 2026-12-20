@@ -8,7 +8,7 @@
 #   - the browser guard (kills browsers the game opens, spares the dashboard's Firefox)
 #   - Firefox on the dashboard with its own profile, window class "beerunner": openbox keeps it
 #     below every other window, undecorated and maximized (a live desktop background), and
-#     tools/minecraft.py's focus guard only closes browser classes, so it stays during sessions.
+#     history/tools/minecraft.py's focus guard only closes browser classes, so it stays during sessions.
 #   - unhide: maps that window again when "show desktop" or minimize-all iconifies it
 # The profile sends no traffic off the machine: every non-local request goes to a dead local
 # proxy (127.0.0.1:9), and updates, telemetry, safe browsing, prefetch and DNS-over-HTTPS are off.

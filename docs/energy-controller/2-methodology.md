@@ -105,7 +105,7 @@ itself, hears the game's audio, and acts only through keys and the mouse.
   - MineStudio 1.1.6 (Minecraft 1.16.5) is GameScaling's own published
     evaluation route. It is not used here, but remains the reference for
     the model's published numbers.
-- **Session control, `tools/minecraft.py` (runs on the sandbox):**
+- **Session control, `history/tools/minecraft.py` (runs on the sandbox):**
   - `status` (game running, window title, player in the world), `stop`
     (SIGTERM then SIGKILL; the mod does not guard against that).
   - `reset` puts the world back to its seed: a template of `level.dat` with
@@ -143,7 +143,7 @@ itself, hears the game's audio, and acts only through keys and the mouse.
     robot_network python process and releases all keys and buttons. The
     endpoint always refuses that combo. Over ssh: `python -m
     robonet.killswitch --now`.
-  - A watchdog (A.5, `tools/minecraft.py watch`) relaunches the game into
+  - A watchdog (A.5, `history/tools/minecraft.py watch`) relaunches the game into
     the world if it exits, and every 0.5 s closes windows the game opened
     (mods' "open folder"/"open link" buttons start a file manager or
     browser; the agent also reached Prism's "Kill Minecraft?" dialog once
@@ -421,7 +421,7 @@ the user can do (account, internet window, review).
 | P.2 | me | **Surprise meter** (running −log p of own output) and **learning-progress meter** (short- and long-window drop in loss) | **done**: progress is in noise units (noise from first differences, so a trend is not noise) |
 | P.3 | me | **Controllers**: P1, P1a, P1b, P2, P2a, P2+A, and the ×R/D variants, each a small class that reads the meters and sets energy's cost, noise and drive | **done**: two-sided, bounded, NaN-safe; P2 lowers δ while the loss falls and re-melts on a floor. Engagement's short-term utility is taken *relative to the long-term trend* (read literally, steady progress would read as disengaged), and the neutral engagement is its value at 2 noise units of long-term progress (≈0.44), so a loss floor (0.25) re-melts |
 | P.4 | me | **Mirostat baseline** (P0b), from the paper's algorithm 1 | test: observed surprise tracks τ on GameScaling's text head |
-| P.5 | me | **Loop-test harness**: promote `loop_vs_temperature.py` into `examples/` with all P-1 arms | **done** (`examples/proven/loop_test.py`): smoke run on the P40; δ₀ = P0c's own effect KL (1.82 nats/token), τ = the model's surprise on train text (3.92 nats); 0.9 s/token with energy on |
+| P.5 | me | **Loop-test harness**: promote `loop_vs_temperature.py` into `examples/` with all P-1 arms | **done** (`history/examples/proven/loop_test.py`): smoke run on the P40; δ₀ = P0c's own effect KL (1.82 nats/token), τ = the model's surprise on train text (3.92 nats); 0.9 s/token with energy on |
 | P.6 | me | **Run P-1** (about 2–4 h; one run per arm) | **done** (885 s): [results](../results/2026-11-26-p1-loop-test.md) |
 | P.7 | me | **Collapse loop**: wire the controllers into `model_collapse.py`; add free-running samples *during* each generation's training; then run P-2 (5 arms × 4 seeds × 10 generations, about 15–20 h) | 1-generation smoke, then the results doc |
 
@@ -431,11 +431,11 @@ the user can do (account, internet window, review).
 |---|---|---|---|
 | A.1 | user | Find the Minecraft version the no-quit mod supports | **done**: 1.20.1, Forge |
 | A.2 | user | **Internet window on the sandbox**: Prism Launcher, sign in, Forge 1.20.1, the no-quit mod and helper mods; create the world | **done** (2026-11-25); the window stays open for relaunches |
-| A.2b | me | **Session control**: `tools/minecraft.py` (status, stop, seed reset, fullscreen launch into the world) | **done**: stop → reset → launch reached the world in 52.6 s with a new player at spawn |
+| A.2b | me | **Session control**: `history/tools/minecraft.py` (status, stop, seed reset, fullscreen launch into the world) | **done**: stop → reset → launch reached the world in 52.6 s with a new player at spawn |
 | A.3 | me | **Offline check**: the game starts and loads the world with the network off | a launch with no network (if Prism needs the network to launch, the window stays open and this is recorded instead) |
 | A.4 | me | **robonet on localhost**: endpoint, headless brain with monitor, AI bridge | **done** (robot_network PR #5): a bridge client walked, jumped and turned the camera; 640×480 frames at 30 fps and non-silent audio arrived; 8 robonet bugs fixed on the way |
-| A.5 | me | **Containment**: blocked combos at the endpoint, kill switch; a watchdog that relaunches into the world if the game exits | blocklist, kill switch and watchdog **done** (F11 refused live; hotkey and `--now` stopped robonet; `tools/minecraft.py watch` relaunched a killed game into the world in 50.7 s) |
-| A.6 | me | **Evaluation telemetry**: read the world's per-player statistics file on a timer (evaluation only; never reaches the agent) | `tools/minecraft.py stats` **done** (distance, jumps, play time, mined/crafted/used/picked up/killed, deaths); the game writes the file on autosave (~5 min); chunks visited still missing (A.6b) |
+| A.5 | me | **Containment**: blocked combos at the endpoint, kill switch; a watchdog that relaunches into the world if the game exits | blocklist, kill switch and watchdog **done** (F11 refused live; hotkey and `--now` stopped robonet; `history/tools/minecraft.py watch` relaunched a killed game into the world in 50.7 s) |
+| A.6 | me | **Evaluation telemetry**: read the world's per-player statistics file on a timer (evaluation only; never reaches the agent) | `history/tools/minecraft.py stats` **done** (distance, jumps, play time, mined/crafted/used/picked up/killed, deaths); the game writes the file on autosave (~5 min); chunks visited still missing (A.6b) |
 | A.7 | me | **GameScaling as an actor**: load the full `Qwen3_5ForConditionalGeneration` (vision); prompt template and action parser from the model card; map the action text to robonet events | **done**: plays through robonet; **0.28 s per decision** live on the 2060 (fp16), down from 4.3 s ([results](../results/2026-11-26-gamescaling-actor-smoke.md)): new frame only with a sliding KV window, CUDA-graph decode, 640×360 frames, pipelined execution |
 | A.8 | me | **A-0 baselines**: one 2 h session of untouched GameScaling, one of a random policy | the reference statistics and the compression thresholds (stuck and noise ends) recorded |
 

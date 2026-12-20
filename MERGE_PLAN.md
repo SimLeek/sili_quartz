@@ -33,20 +33,20 @@ Feature: Repository layout                                                  # co
     Then every import and script path that names them is updated and the tests pass
   Scenario: Finished or superseded things go to history/                     # done (trainer: 3-step replay identical to the old one)
     When fanin_active, fanin_consolidate, queue24e/25/25c/26, and the trainer's historical
-         options (into history/examples/gamescaling_trainer.py) move under history/
+         options (into history/examples/gamescaling_trainer_8de9fdc.py) move under history/
     Then the working trainer keeps only the options in current use
   Scenario: Machine setup is generic, not Bee-specific                       # done
     When tools/bee/50-agent-no-poweroff.rules -> tools/agent_safety/ (with the review comment as its header)
     And tools/bee/gpu-power-limits.service -> tools/gpu/p40-blower-fan-power-limit.service (P40 only)
     And tools/disk_no_park.sh -> tools/setup/hdd/
-    And tools/lineage/plan_combos.py -> tools/lineage/planning/
+    And tools/lineage/plan_combos.py -> tools/lineage/planning/ (since 2026-12-20: history/tools/lineage/planning/plan_combos.py)
     Then no file or folder name refers to Bee
   Scenario: The library folder gets sub-packages                             # done
     Given sili_quartz/ is one flat list of modules
     When it is split into the sub-packages energy/, rl/, streaming/, utils/
     Then fast_decode.py and similar support libraries sit under utils/
   Scenario: Entry points are discoverable                                    # done
-    Then README.md links tools/minecraft.py as the entry point for all tracks
+    Then README.md links history/tools/minecraft.py as the entry point for all tracks
 
 Feature: Code changes                                                       # comments 10-13, 34
   Scenario: No chunked session KV                                            # doing: built, tests pass; training check W1 queued
@@ -63,7 +63,7 @@ Feature: Code changes                                                       # co
     Then PipelinedExecutor's docstring notes it is the stand-in for something like SuperMimic (also a TODO item)
     And stream_state.py's docstring says it replays the actor's stream (probes and training), not training-only
   Scenario: Launch a copy of a chosen world                                  # done
-    When tools/minecraft.py launch/session gets --world-template <name>
+    When history/tools/minecraft.py launch/session gets --world-template <name>
     Then a copy of that world (e.g. the user's test chamber) is started instead of World 1
 
 Feature: Evaluation: one report                                             # comments 16, 22-24, 35-38, 41
@@ -82,7 +82,7 @@ Feature: Evaluation: one report                                             # co
         the training machine's screen, so the user can watch it
         (hours or days are fine; weeks or months mean the suite must be narrowed)
   Scenario: eval_node runs the suite                                         # doing: wired; checked with the first real report
-    Then tools/lineage/eval_node.sh calls tools/report.py's probe suite, with the
+    Then history/tools/lineage/eval_node.sh calls tools/report.py's probe suite, with the
          prediction / empowerment / curiosity probes for this work plus general-capability probes
 
 Feature: Energy's KL prior and neuron separation                            # user, 2026-12-06
