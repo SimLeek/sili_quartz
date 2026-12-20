@@ -644,6 +644,19 @@ as much about the world as possible (often the same as becoming as competent as 
   (evaluation only) and next-frame prediction vs a random policy and a no-energy control.
 - Thoughts (short trained thoughts) are not in the current setup; restore from
   `history/examples/gamescaling_{actor,trainer}_2026-12-20.py` if wanted.
+- **Fold Twitch into the main energy (user, 2026-12-20):** a few runs to find how much of
+  `sili_quartz/rl/twitch.py` can move into the model's own energy. Extend energy to the action output
+  (the action head's columns as an energy site, like the other sites), and credit every forced fire as
+  the agent's own action (log it with the policy's own log-probability, as Twitch does now). Frustration
+  bursts then raise the main energy's drive instead of a separate twitch site. One piece per arm:
+  1. Twitch as now (control).
+  2. Output site in the main energy, Twitch off.
+  3. 2 + frustration on the main energy.
+  The rates must not be oracle numbers: Twitch's 10 twitches/min (infant active sleep) and 6 s hold
+  (Minecraft log mining) go. Firing-pattern candidates, each its own arm:
+  - one strong fire then reset (Twitch now: e >= 2 -> one press, e = 0);
+  - fire at the normal rate until the energy drains back to the setpoint (no one-shot reset);
+  - repeated firing / a long hold.
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
