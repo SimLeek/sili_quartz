@@ -653,10 +653,12 @@ as much about the world as possible (often the same as becoming as competent as 
   2. Output site in the main energy, Twitch off.
   3. 2 + frustration on the main energy.
   The rates must not be oracle numbers: Twitch's 10 twitches/min (infant active sleep) and 6 s hold
-  (Minecraft log mining) go. Firing-pattern candidates, each its own arm:
-  - one strong fire then reset (Twitch now: e >= 2 -> one press, e = 0);
-  - fire at the normal rate until the energy drains back to the setpoint (no one-shot reset);
-  - repeated firing / a long hold.
+  (Minecraft log mining; the time a key the agent holds lasts before energy shuts it off, a forced
+  release, not a forced hold) go. Firing-pattern candidates, each its own arm:
+  - one strong fire then reset (both the main energy and Twitch now: e >= 2 -> output 2 / one ~0.5 s
+    press for one step, e = 0);
+  - fire at the normal rate until the energy drains back to the setpoint (no one-shot reset; untried);
+  - repeated firing / a long hold (untried).
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
