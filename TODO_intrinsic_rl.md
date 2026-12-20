@@ -612,7 +612,7 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       tether) plus the run metrics (still-screen time, trap escape
       time, health). Nothing kept on assumption; slow (likely > 42 h), but worth it.
 
-## Next PR: small random-init models in a new world (user, 2026-12-20)
+## Next PR: small random-init and zero-init models in a new world (user, 2026-12-20)
 
 Same RL (the ENL33FN / EFX_ctl setup), different AI, different world. Goal: given a world and a body, learn
 as much about the world as possible (often the same as becoming as competent as possible).
@@ -640,7 +640,7 @@ as much about the world as possible (often the same as becoming as competent as 
 - **Display:** every game on screen at once while the agents play (displayarray or OpenCV windows / a tiled
   view).
 - **Launcher:** see README "Launching a session (needs a new launcher)".
-- **First measurement:** random-init net on Crafter with the intrinsic rewards only: achievements unlocked
+- **First measurement:** random-init and zero-init nets on Crafter with the intrinsic rewards only: achievements unlocked
   (evaluation only) and next-frame prediction vs a random policy and a no-energy control.
 - Thoughts (short trained thoughts) are not in the current setup; restore from
   `history/examples/gamescaling_{actor,trainer}_2026-12-20.py` if wanted.
