@@ -149,10 +149,6 @@ PROBES = [
           lambda r, ck, out, a: _py("tools/probes/layer_diversity_probe.py",
                                     f"--run {r} --checkpoint {_ck_arg(ck)} --out {out}"
                                     + (f" --layers {a.layers}" if a.layers else ""))),
-    Probe("self_critic", True, 300,
-          lambda r: None if ("--critic" in flags(r) or "--intero" in flags(r)) else "no critic or energy reading",
-          lambda r, ck, out, a: _py("tools/probes/self_critic_probe.py",
-                                    f"--ref {r} --windows 200 --out {out} {_ck_arg(ck)}")),
     Probe("spectrum", True, 60, lambda r: None if any((r / "checkpoints").glob("step_*.pt")) else "no checkpoint",
           lambda r, ck, out, a: _py("tools/probes/spectrum_probe.py", f"--out {out} {_ck_arg(ck)}")),
     Probe("recurrence", True, 600, lambda r: None,
@@ -191,13 +187,6 @@ def _wm(res, key):
     return None
 
 
-def _first(d: dict | None, prefix: str):
-    for k, v in (d or {}).items():
-        if k.startswith(prefix):
-            return v
-    return None
-
-
 COLUMNS = [
     ("effective scenes", "~", lambda res: (res.get("coverage") or {}).get("effective_scenes")),
     ("skill own", "▲", lambda res: (res.get("coverage") or {}).get("skill_vs_copy")),
@@ -206,7 +195,6 @@ COLUMNS = [
     ("held-out top", "▲", lambda res: _wm(res, "top")),
     ("layer change", "~", lambda res: (res.get("layer_diversity") or {}).get("change_summary")),
     ("layer diversity", "▲", lambda res: (res.get("layer_diversity") or {}).get("diversity_summary")),
-    ("critic head corr", "▲", lambda res: _first(res.get("self_critic"), "head_vs_")),
     ("eff. rank", "~", lambda res: (res.get("spectrum") or {}).get("mean_eff_rank")),
     ("state-frame corr", "~", lambda res: (res.get("recurrence") or {}).get("state_frame_corr")),
     ("distinct actions", "~", lambda res: (res.get("repertoire") or {}).get("distinct_actions")),
