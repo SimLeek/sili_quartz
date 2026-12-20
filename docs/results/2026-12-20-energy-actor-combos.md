@@ -184,3 +184,16 @@ third: 84 / 97 / 39 (EFX_ctl 13 / 32 / 25).
 - Both changes that cut the pausing (floor, own head) also cut escapes, which fits the reading that the
   reward for changing well-predicted cells (menus, HUD) is what teaches Esc.
 - One seed per arm.
+
+### Decision (user, 2026-12-20)
+
+- The control wins: floor + frustration + effect reward, with the plain variance divisor and the effect reward
+  in the mixed reward (no floor, no own critic head). The menu-opening the fixes removed is the curiosity
+  being studied, and removing it cost trap escapes.
+- No NaN/Inf in any trainer log. EFX_ctl's pre-clip gradient norm is flat (median 310 / 466 / 457; ENL33
+  without the effect reward 173 / 176 / 150), kept bounded by the variance clamp (1e-6), the reward
+  mix's per-drive standardization and the global clip at 1.0.
+- Open, for longer runs: the reward mix's running statistics never forget, so one outlier can mute the
+  effect reward for the rest of the run; expected fix is resetting or decaying them at sleep annealing.
+  The critic loss rises over the run (median 1.2 → 2.95) while its explained variance holds (.94); cause
+  unknown.
