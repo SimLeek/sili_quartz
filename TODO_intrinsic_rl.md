@@ -659,6 +659,19 @@ as much about the world as possible (often the same as becoming as competent as 
     press for one step, e = 0);
   - fire at the normal rate until the energy drains back to the setpoint (no one-shot reset; untried);
   - repeated firing / a long hold (untried).
+- **Drop the energy calibration file (user, 2026-12-20):** `--energy-calibration` (from
+  `tools/energy_calibrate.py`, measured on the pretrained base model) sets each site's mean
+  (`make_energy`'s mlp / attn / io means) and its drive_mult, decay_div and cost_mult
+  (`apply_calibration`); `--energy-rates` sets per-neuron setpoints. That is per-model tuning, and a
+  zero- or random-init net has no healthy reference to measure. EnergyWrapper's tested replacements
+  (docs/results 2026-12-18 to 2026-12-20; ScanEnergy synced to sili_quartz d05a834):
+  - site mean = the fixed activation mean E|act(z)| of the layer's activation (tolerates ~1-3x; below
+    ~0.3x everything is forced), instead of a measured mean;
+  - per-neuron setpoints self-set, `rate_source` "mixed" (the default), instead of a rates file;
+  - default drive_mult / decay_div / cost_mult instead of calibrated ones.
+  Arms, one piece each: the three replacements together (control for this PR), then each with the
+  actor-critic on the activation mean (the alternative for regularly annealed nets) once sleep annealing
+  is in. Check forced share, dead share and setpoints pinned at the floor or ceiling per site.
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
