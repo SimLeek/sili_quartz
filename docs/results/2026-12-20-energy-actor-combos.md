@@ -119,3 +119,68 @@ the health card's effect column.)
 - Loops: only the floor alone (T), floor + frustration (F) and frustration + effect reward without the floor
   (FNz, looping a no-op `0 0 0`, 18% no-op share) spend more than 10% of the time in loops > 10 s.
 - One seed per arm and in-world minutes range 7-120, so differences of a few traps are within noise.
+
+## Effect reward fixes (EFX, 2026-12-20)
+
+Same setup as ENL33FN (floor + frustration + effect reward, 2 h, one seed each). The effect reward
+`noop_dev` divides each cell's squared change by the slot predictor's running residual variance, so cells the
+predictor gets almost right (HUD, sky, menus) give the largest reward; raw values run 2-5e4.
+Code: sili_quartz 1098f5b (ctl, floor, head), ba1bb29 (head2). Data: Bee `~/results_data/energy_efx2`
+(health card, loops, wide, trap report; trainer-log thirds from `~/runs/tlog_efx.py`).
+
+| run | what changes from ENL33FN |
+|---|---|
+| EFX_ctl | nothing (rerun of ENL33FN on 1098f5b) |
+| EFX_floor | `--noop-dev-floor mean`: per-cell variance floored at its frame mean |
+| EFX_head | `--critic-effect`: effect reward gets its own critic head; bug: raw reward (~4e4) fed to the head |
+| EFX_head2 | `--critic-effect` with the reward standardized first (`RewardMix.standardize`) |
+
+Health card and traps:
+
+| run | pred/copy 1st → last third | pr | traps | escaped | median escape s | median trap s 1st / 2nd half | frustration in / out of traps | twitches in traps |
+|---|---|---|---|---|---|---|---|---|
+| ENL33FN | 2.12 → 2.56 | 37.9 → 41.7 | 20 | .75 | 3.7 | 61 / 9.2 | .13 / .06 | 9 |
+| EFX_ctl | 2.02 → 1.35 | 39.5 → 34.2 | 30 | .77 | 2.9 | 4.8 / 5.4 | .14 / .09 | 7 |
+| EFX_floor | 1.63 → 4.75 | 40.4 → 39.7 | 15 | .33 | 67.5 | 120 / 120 | .25 / .05 | 41 |
+| EFX_head | 19.7 → 19.6 | 40.2 → 37.5 | 17 | .24 | 56.0 | 120 / 120 | 0 / 0 | 1 |
+| EFX_head2 | 1.61 → 7.25 | 35.0 → 32.9 | 18 | .33 | 24.0 | 120 / 120 | .06 / .10 | 11 |
+
+Behaviour (wide):
+
+| run | keys | action entropy | no-op share | trap share | play min | mined/h | picked/h | metres/h | deaths/h | pauses/h |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ENL33FN | 51.5 | 4.85 | 0 | .10 | 77.5 | 42.6 | 7.7 | 318 | 1.5 | 76 |
+| EFX_ctl | 55.0 | 4.65 | 0 | .16 | 80.6 | 14.2 | 3.0 | 561 | 1.5 | 310 |
+| EFX_floor | 45.0 | 4.68 | .002 | .23 | 104.4 | 3.4 | 0 | 295 | 2.3 | 5 |
+| EFX_head | 10.0 | 1.51 | .20 | .27 | 101.7 | 18.9 | 6.5 | 55 | 0 | 2 |
+| EFX_head2 | 53.5 | 4.48 | 0 | .24 | 90.5 | 25.8 | 5.3 | 469 | 0.7 | 14.5 |
+
+Trainer log, median per third (pred/copy here is the median of the per-row ratio, not the health card's
+ratio of medians; frustration and grad-norm columns are row counts over the whole run):
+
+| run | raw effect reward | energy head EV | effect head EV | entropy | grad norm | frustrated rows | grad norm > 1e3 |
+|---|---|---|---|---|---|---|---|
+| ENL33FN | 25k / 36k / 32k | .98 / .89 / .88 | – | .89 / 1.85 / 1.40 | 270 / 354 / 485 | 64 (5%) | 169 |
+| EFX_ctl | 23k / 41k / 35k | .97 / .95 / .94 | – | 1.19 / 1.21 / 1.47 | 310 / 466 / 456 | 70 (6%) | 178 |
+| EFX_floor | 21k / 24k / 24k | .98 / .96 / .84 | – | .96 / 1.22 / 1.20 | 421 / 384 / 689 | 92 (8%) | 247 |
+| EFX_head | 29k / 45k / 48k | .87 / −.09 / −.34 | −7.2 / −15.7 / −12.9 | .45 / .41 / .36 | 8e6 / 1.3e7 / 1.4e7 | 0 | 1332 (all) |
+| EFX_head2 | 30k / 34k / 38k | .99 / .94 / .67 | .96 / .96 / .78 | .69 / 1.20 / 1.45 | 391 / 566 / 864 | 220 (18%) | 277 |
+
+EFX_head2's standardized effect reward stays near zero (median −0.18 / 0.10 / 0.10). Its frustrated rows by
+third: 84 / 97 / 39 (EFX_ctl 13 / 32 / 25).
+
+### Observations (no verdict)
+
+- The control reproduces ENL33FN's escapes (.77 vs .75, median escape 2.9 s vs 3.7 s) and improves prediction
+  over copy across the run (2.0 → 1.35). It pauses (opens menus) 310 times an hour (ENL33FN 76).
+- Flooring the divisor stops the raw reward from growing (21-24k) and removes the pausing (5/h), but
+  escapes fall to .33, traps time out at 120 s in both halves, and pred/copy rises to 4.75.
+- With the bug, the raw reward in the critic head drove the gradient norm to ~1e7: the energy head's
+  explained variance went negative, frustration never fired, and the actor collapsed (entropy .4, 20% no-ops).
+- Standardizing fixes the gradient (median grad norm 391-864) and both heads fit early (EV .96-.99),
+  but both heads' EVs fall in the last third (.67 / .78). Frustration fires most of any run (18% of rows),
+  but more often outside traps than inside (.10 vs .06). Escapes stay at .33 (median 24 s) and pred/copy
+  rises to 7.25. Pausing drops to 14.5/h; it mines and moves more than the floor run.
+- Both changes that cut the pausing (floor, own head) also cut escapes, which fits the reading that the
+  reward for changing well-predicted cells (menus, HUD) is what teaches Esc.
+- One seed per arm.
