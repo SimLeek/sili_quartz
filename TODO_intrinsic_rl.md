@@ -672,6 +672,12 @@ as much about the world as possible (often the same as becoming as competent as 
   Arms, one piece each: the three replacements together (control for this PR), then each with the
   actor-critic on the activation mean (the alternative for regularly annealed nets) once sleep annealing
   is in. Check forced share, dead share and setpoints pinned at the floor or ceiling per site.
+- **Actor dose as its own flag (user, 2026-12-20):** the actor starts at dose 0 and polls `RUN/dose.json`
+  every 20 decisions; the trainer writes `--actor-dose` (1.0, never changes) there at each merge, so the
+  only effect is energy off until the first merge (step 40). A leftover from planned dose schedules
+  (1f56c84). Replace with an actor `--dose` (1.0 from the first decision) and drop the file and the
+  polling. Also fix `sili_quartz/rl/twitch.py`'s docstring, which says the actor runs the model's energy
+  at dose 0 (true only until the first merge).
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
