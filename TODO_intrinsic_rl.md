@@ -676,7 +676,10 @@ as much about the world as possible (often the same as becoming as competent as 
   every 20 decisions; the trainer writes `--actor-dose` (1.0, never changes) there at each merge, so the
   only effect is energy off until the first merge (step 40). A leftover from planned dose schedules
   (1f56c84). Replace with an actor `--dose` (1.0 from the first decision) and drop the file and the
-  polling. Also fix `sili_quartz/rl/twitch.py`'s docstring, which says the actor runs the model's energy
+  polling. Specifically, fix the `if n % 20 == 0 and a.dose_file.exists():` branch in
+  `examples/gamescaling_actor.py` (line 267 at 740e28b), the `dose = 0.0` start and
+  `energy.set_dose(cost_scale=0.0, noise_scale=0.0)` before the loop, `--dose-file`, and the trainer's
+  `write_atomic(run / "dose.json", ...)` at each merge with its `--actor-dose`. Also fix `sili_quartz/rl/twitch.py`'s docstring, which says the actor runs the model's energy
   at dose 0 (true only until the first merge).
 
 ## Later PR: longer time horizons (user, 2026-12-14)
