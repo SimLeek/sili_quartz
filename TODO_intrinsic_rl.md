@@ -23,7 +23,8 @@ new arm can be slotted in after the run in progress.
    arms (B, C and T0/A seeds lost to the stale-adapter bug) and the mixed methods (CMB2_n3,
    C1_notwitch, PG2_pred_critic, FX4_twitch). Not the other energy runs.
 3. **Then:**
-   - Minecraft work moves into `history/`.
+   - Minecraft work moves into `history/`. **Done 2026-12-20** (cd7e044, 97ecc3b, d5710d6); the setup kept
+     is ENL33FN / EFX_ctl ([docs/results/2026-12-20-energy-actor-combos.md](docs/results/2026-12-20-energy-actor-combos.md)).
    - Most RL code stays: for most pieces it was never shown that they are *not* needed.
    - Move to MiniWorld or similar setups: many more puzzles and traps, far fewer menus.
    - Run small zero / random / infinitesimal-init Qwen-like models side by side, so many
@@ -611,7 +612,40 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
       tether) plus the run metrics (still-screen time, trap escape
       time, health). Nothing kept on assumption; slow (likely > 42 h), but worth it.
 
-## Next PR: longer time horizons (user, 2026-12-14)
+## Next PR: small random-init models in a new world (user, 2026-12-20)
+
+Same RL (the ENL33FN / EFX_ctl setup), different AI, different world. Goal: given a world and a body, learn
+as much about the world as possible (often the same as becoming as competent as possible).
+
+- **Model:** a much smaller Qwen3.5-style hybrid (Gated DeltaNet layers plus some full-attention layers),
+  zero / random / infinitesimal init; no pretrained vision or language. Qwen 4 later, maybe.
+  Consequences: full-weight training instead of LoRA (LoRA sync, weight return and the merged-weight
+  checkpoints exist for the pretrained 0.8B); energy uses the self-set "mixed" setpoints (no base-model
+  calibration or rates); a small discrete action head instead of the action grammar and key tokens
+  (twitches become columns over the actions); the stream-state machinery carries over.
+- **World:** no extrinsic reward (no score, no level wins; the trainer never read the game's reward
+  anyway) and no reset on level end: one persistent world. Keep what acts on the body in the moment
+  (health, hunger, thirst, temperature, battery, damage) as a new homeostatic drive, its own arm.
+  Candidates, ranked for a from-scratch net (comparison in the 2026-12-20 conversation):
+  1. Craftax-Classic (JAX, functional: easy to remove the reset) or Crafter (Python): 64x64 pixels or a
+     symbolic view, health / food / water / energy, a no-op action (for the effect reward); the 22
+     achievements as an evaluation-only competence score, never a reward.
+  2. Full Craftax once Classic is learned.
+  3. EVAAA (Unity, NeurIPS 2025) for the body-signal arm: satiation, hydration, temperature, damage.
+  4. XLand-MiniGrid for cheap mechanism checks.
+  5. Craftium (Luanti / Minetest, 3D) as the harder world later.
+- **Many pairs at once:** small model + fast world -> dozens of agent-world pairs per machine; the world
+  can step once per decision (no real-time pipeline, stale frames or credit lag needed); actor and learner
+  probably one process stepping a batch of worlds, separate weights per agent if cheap.
+- **Display:** every game on screen at once while the agents play (displayarray or OpenCV windows / a tiled
+  view).
+- **Launcher:** see README "Launching a session (needs a new launcher)".
+- **First measurement:** random-init net on Crafter with the intrinsic rewards only: achievements unlocked
+  (evaluation only) and next-frame prediction vs a random policy and a no-energy control.
+- Thoughts (short trained thoughts) are not in the current setup; restore from
+  `history/examples/gamescaling_{actor,trainer}_2026-12-20.py` if wanted.
+
+## Later PR: longer time horizons (user, 2026-12-14)
 
 The learner today (`gamescaling_trainer.py`, `--per-turn`) backpropagates through one turn (K+1 with
 `--credit-lag`): earlier context, both the attention KV and the linear-attention layers' recurrent state,
