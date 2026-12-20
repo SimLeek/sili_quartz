@@ -789,3 +789,15 @@ def test_warm_critic_per_head_discount():
     loss, adv, info = c.step_one(torch.ones(4), {"energy": 0.5, "progress": 1.0}, torch.zeros(4))
     assert torch.isfinite(loss) and "progress" in info
     assert WarmCritic(4, ["energy"], gamma=0.8).gammas == {"energy": 0.8}
+
+
+def test_reward_mix_standardize_is_the_mix_per_drive():
+    from sili_quartz.rl.actor_objective import RewardMix
+    a, b = RewardMix(), RewardMix()
+    for t, (x, y) in enumerate([(3e4, 1.0), (4e4, -2.0), (2.5e4, 0.5), (5e4, 3.0)]):
+        mixed = a({"noop_dev": {0: x}, "energy": {0: y}})[0]
+        split = b.standardize("noop_dev", {0: x})[0] + b.standardize("energy", {0: y})[0]
+        assert abs(mixed - split) < 1e-9
+        if t > 1:
+            assert abs(b.stats["noop_dev"][1] - sum((3e4, 4e4, 2.5e4, 5e4)[:t + 1]) / (t + 1)) < 1e-6
+            assert abs(b.standardize("x", {0: 1.0})[0]) < 10  # a fresh drive stays finite

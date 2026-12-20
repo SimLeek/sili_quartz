@@ -715,16 +715,21 @@ class RewardMix:
         keys = set.intersection(*(set(r) for r in per_drive.values())) if per_drive else set()
         out = {k: 0.0 for k in keys}
         for name, r in per_drive.items():
-            st = self.stats.setdefault(name, [0, 0.0, 0.0])
-            for v in r.values():
-                st[0] += 1
-                d = v - st[1]
-                st[1] += d / st[0]
-                st[2] += d * (v - st[1])
-            sd = (st[2] / st[0]) ** 0.5 if st[0] > 1 else 1.0
+            z = self.standardize(name, r)
             for k in keys:
-                out[k] += (r[k] - st[1]) / sd if sd > 0 else 0.0
+                out[k] += z[k]
         return out
+
+    def standardize(self, name: str, r: dict[int, float]) -> dict[int, float]:
+        """One drive's rewards against its running mean and standard deviation (updated with them first)."""
+        st = self.stats.setdefault(name, [0, 0.0, 0.0])
+        for v in r.values():
+            st[0] += 1
+            d = v - st[1]
+            st[1] += d / st[0]
+            st[2] += d * (v - st[1])
+        sd = (st[2] / st[0]) ** 0.5 if st[0] > 1 else 1.0
+        return {k: (v - st[1]) / sd if sd > 0 else 0.0 for k, v in r.items()}
 
 
 def input_share(hs, chunk: int) -> Tensor:

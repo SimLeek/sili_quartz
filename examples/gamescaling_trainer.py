@@ -1016,6 +1016,11 @@ def main() -> None:
                 per_drive["progress"] = {0: progress_meter.progress(progress_meter.windows[0])}
             progress_r = per_drive.pop("progress", None) if "progress" in getattr(critic, "heads", ()) else None
             effect_r = per_drive.pop("noop_dev", None) if "effect" in getattr(critic, "heads", ()) else None
+            if effect_r:  # standardized by its own running statistics, as RewardMix does for each drive: raw
+                # values run to ~4e4 and would set the critic's loss, and through the shared gradient clip
+                # shrink every other gradient (EFX_head, 1098f5b: frustration never fired)
+                effect_raw = effect_r
+                effect_r = mix.standardize("noop_dev", effect_r)
             rewards = mix(per_drive) if per_drive and all(per_drive.values()) else {}
             # the prediction of turn t's next frame
             tres = None
@@ -1157,7 +1162,8 @@ def main() -> None:
                    "reward_mean": round(rewards[0], 4) if rewards else None,
                    **({f"reward_{k}": round(v[0], 4) for k, v in per_drive.items() if v}),
                    **({"reward_progress": round(progress_r[0], 5)} if progress_r else {}),
-                   **({"reward_noop_dev": round(effect_r[0], 4)} if effect_r else {}),
+                   **({"reward_noop_dev": round(effect_raw[0], 4), "reward_effect_std": round(effect_r[0], 4)}
+                      if effect_r else {}),
                    "logp_mean": round(float(lp_tok[ok].mean()), 3), "loss_pg": round(float(loss_pg), 4),
                    "ppo_turns": matched, "think_turns": think_matched, "pr": round(float(pr), 3),
                    "floor": dual.floor, "lam": round(lam, 4), "ent": round(float(ent), 4), "dose": round(d, 4),
