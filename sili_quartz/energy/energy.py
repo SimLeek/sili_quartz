@@ -6,6 +6,11 @@ Two implementations share these parts:
   wake gate and fire-resets-to-zero; its KLs use these shared functions on a soft count scaled to
   each site's mean activity, with the density measured per site.
 
+Use `energy_scan.ScanEnergy` for new work (the next RL PR and after): it is the version tested in
+EnergyWrapper (`energywrap/scan_energy.py`, same code, synced at sili_quartz d05a834) and the only one with
+self-set setpoints. `EnergyDynamics` stays as the sili__new reference, the shared constants and KLs, and
+the older per-token hooks (`energy_hooks.NeuronEnergy`).
+
 Design rationale per parameter: sili__new `docs/research/energy.rst`. Invariants (|e| <= 2 is
 positively invariant, etc.): sili__new `energy-proofs.md`. Every part answers a different general
 problem, so each one is needed (user, 2026-12-08; docs/UNUSUAL.md, "Learning signals and health").
@@ -25,6 +30,19 @@ Then the parts below act.
 | KL density (`density`) | the target active share | per caller | a capacity knob: 0.25 beat 0.1 everywhere in the sim. Match the data's real activity. Must stay <= 0.8 p |
 | top-p ceiling (`p`) | a compute / power budget, not a sparsity target | per caller (pretrained: 1) | should rarely bind; sparsity comes from the KL and the shut-off |
 | wake gate (`wake_gate_steps`) | let a neuron that just fired settle before it competes again | off | not used in track A |
+
+ScanEnergy only (EnergyWrapper's RNN tests, 2026-12-18 to 2026-12-20; EnergyWrapper docs/results):
+
+| part | the problem it solves | default | trade-off / evidence |
+|---|---|---|---|
+| site mean = activation mean (`ScanSite.mean`) | a fresh (zero- or random-init) net has no healthy reference to measure the mean from | E\|act(z)\|, z ~ N(0, 1) (tanh .556, leaky ReLU .403, softplus .806), EnergyWrapper `example/ensemble/train.activation_mean` | matches the reference mean. Room ~1-3x (3x best on delay); 10x a mild loss; <= 0.3x a cliff (~100% forced). Err high, not low (sensitivity sweep of the fixed mean, 2026-12-18; no results doc) |
+| self-set setpoints (`ScanSite.rate_tau`, `rate_floor`, `rate_ceiling`) | per-neuron setpoints without a reference network's rates | off in ScanSite (None); EnergyWrapper's default: rate_tau 1e3 tokens, bounds [0.1, 10] x the site mean | tau 1e3 beats 1e4 (1e4 forces 16-76%); tau 100 never forces (the setpoint copies the state) (self-set setpoint sweep, 2026-12-18; no results doc) |
+| setpoint source (`ScanSite.rate_source`) | "out" traps a neuron after a quiet stretch: a low setpoint shuts it off, the shut-off reads as silence, the setpoint stays at its floor | "mixed": the output, except a shut-off entry counts the neuron's own activity | default (2026-12-20-energy-default-decision.md): smallest worst-case loss; vs reference setpoints delay +1.6-2.1, latch -.03-.11; vs "out" latch / task switch better, seizure-init rescue worse. "in" frees setpoints but energy almost never acts |
+| dose (`set_dose`) | one multiplier on cost and noise (drive follows cost) | 0.33 fixed | no tuner separated doses per task (2026-12-19-energy-self-tuning.md); dose controllers from the loss alone failed (2026-12-19-energy-dose-control.md) |
+| actor-critic on the activation mean (EnergyWrapper `self_tune.ActorCritic`, sigma floor 0.2) | per-model activation mean from the task loss | alternative, off | best on latch-like memory and after a quiet task; costs delay and left 19-29% of neurons dead after a long curriculum. For nets annealed (sleep) regularly. Decaying authority (`rate_source="blend"`) untested with real annealing (2026-12-20-energy-final-verify.md) |
+
+Not in sili_quartz: EnergyWrapper's wrapping helpers (`measure_sites`, `set_rates`, `wrap_scan_energy`)
+and `self_tune.py`.
 
 Setpoint vs KL (bend_proofs/setpoint_vs_kl): the setpoint pulls the units of a duplicate pair toward
 equal activity, and the setpoint value cancels out of the split. In training, pairs separate by

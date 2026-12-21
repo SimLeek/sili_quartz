@@ -659,6 +659,11 @@ as much about the world as possible (often the same as becoming as competent as 
     press for one step, e = 0);
   - fire at the normal rate until the energy drains back to the setpoint (no one-shot reset; untried);
   - repeated firing / a long hold (untried).
+- **Use `energy_scan.ScanEnergy` (user, 2026-12-20), this PR and after:** the version tested in
+  EnergyWrapper (same code as `energywrap/scan_energy.py`) and the only one with self-set setpoints.
+  Note `ScanSite.rate_tau` is None (off) by default here: set it (1e3 tokens, bounds [0.1, 10]) and keep
+  `rate_source="mixed"`. Not `energy.EnergyDynamics` / `energy_hooks.NeuronEnergy` (sili__new reference,
+  older per-token path). Parts and defaults: `sili_quartz/energy/energy.py`'s docstring tables.
 - **Drop the energy calibration file (user, 2026-12-20):** `--energy-calibration` (from
   `tools/energy_calibrate.py`, measured on the pretrained base model) sets each site's mean
   (`make_energy`'s mlp / attn / io means) and its drive_mult, decay_div and cost_mult
