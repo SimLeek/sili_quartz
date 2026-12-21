@@ -39,27 +39,26 @@ from sili_quartz.vision.video_data import VideoSplit, moving_squares  # noqa: E4
 EVAL_BATCH = 16
 
 
-def grid_shape(n: int, cell_h: int, cell_w: int, fit_h: int, fit_w: int, gap: int = 2) -> tuple[int, int, float]:
-    """(rows, cols, scale) for n equal cells in order, row by row: the column count whose grid fits (fit_h,
-    fit_w) at the largest scale (ties: the fewest empty cells); scale <= 1 (native size when it fits)."""
+def grid_layout(n: int, cell_h: int, cell_w: int, aspect: float, gap: int = 2) -> tuple[int, int]:
+    """(rows, clips per row) for n equal cells in order, row by row (a display layout; the model is not
+    touched): the shape closest to `aspect` (width / height, e.g. the window's), ties to fewer empty cells.
+    Native size: too large a grid is scrolled in the window."""
     best = None
-    for cols in range(1, n + 1):
-        rows = math.ceil(n / cols)
-        h, w = rows * (cell_h + gap) - gap, cols * (cell_w + gap) - gap
-        key = (min(1.0, fit_h / h, fit_w / w), -(rows * cols - n))
-        if best is None or key > best[0]:
-            best = (key, rows, cols)
-    (scale, _), rows, cols = best
-    return rows, cols, scale
+    for per_row in range(1, n + 1):
+        rows = math.ceil(n / per_row)
+        h, w = rows * (cell_h + gap) - gap, per_row * (cell_w + gap) - gap
+        key = (abs(math.log((w / h) / aspect)), rows * per_row - n)
+        if best is None or key < best[0]:
+            best = (key, rows, per_row)
+    return best[1], best[2]
 
 
-def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int],
-                      fit: tuple[int, int] = (720, 1280)) -> np.ndarray:
+def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int], aspect: float = 16 / 9) -> np.ndarray:
     """The step's scored windows in frame order, one grid image each: every clip trained on in the step is one
     cell (a row of tiles, see the module docstring), all clips playing together. (scored windows, height,
     width, 3) uint8 BGR (OpenCV's order, which displayarray shows); each tile frame x frame (pooled predictions
-    repeated to full size; zoom in the window). The grid's column count is chosen to fit `fit` (height, width:
-    displayarray's default window); it is shrunk only when it cannot fit at native size."""
+    repeated to full size; zoom in the window). Clips per row: the grid shape closest to `aspect` (width /
+    height), always at native size."""
     s = spec
     b, n = keep[0].shape[:2]
     cur = clips[:, s.temporal - 1:s.temporal - 1 + n].reshape(b * n, 3, s.frame, s.frame)
@@ -73,13 +72,11 @@ def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int],
     panel = torch.cat(row[:-1], -1)  # (b * n, 3, frame, width): clip-major, then window
     # grid: cols x rows cells, a 2-pixel gap right of and below each cell (dropped at the outer edge)
     h, w = panel.shape[-2:]
-    rows, cols, scale = grid_shape(b, h, w, *fit)
+    rows, cols = grid_layout(b, h, w, aspect)
     cells = F.pad(panel.reshape(b, n, 3, h, w), (0, 2, 0, 2))
     cells = torch.cat([cells, cells.new_zeros(rows * cols - b, *cells.shape[1:])])
     grid = cells.reshape(rows, cols, n, 3, h + 2, w + 2).permute(2, 3, 0, 4, 1, 5)
     grid = grid.reshape(n, 3, rows * (h + 2), cols * (w + 2))[:, :, :-2, :-2]
-    if scale < 1:
-        grid = F.interpolate(grid, scale_factor=scale, mode="area")
     img = ((grid.clamp(-1, 1) + 1) * 127.5).round().byte()
     return img.flip(1).permute(0, 2, 3, 1).contiguous().cpu().numpy()
 
@@ -139,8 +136,8 @@ def main() -> None:
                          "GPUs); auto: on below compute capability 8.0 (e.g. the P40)")
     ap.add_argument("--silent", action="store_true", help="no prediction window")
     ap.add_argument("--show-every", type=int, default=1, help="steps between batches sent to the window")
-    ap.add_argument("--show-size", default="720x1280",
-                    help="height x width the streamed grid is fitted to (shrunk only when it cannot fit at native size)")
+    ap.add_argument("--show-aspect", type=float, default=16 / 9,
+                    help="width / height the streamed grid's layout (clips per row) aims for; always native size")
     a = ap.parse_args()
     if a.input_skip:
         a.input_member = False
@@ -191,8 +188,7 @@ def main() -> None:
         keep = [] if not a.silent and step % a.show_every == 0 else None
         loss, stats = column_loss(enc, clips, floor=a.floor, weight_from=a.weight_from, keep=keep)
         if keep is not None and not shown.exited():
-            shown.send(prediction_panels(clips, keep, spec, enc.regions,
-                                         fit=tuple(int(v) for v in a.show_size.split("x"))))
+            shown.send(prediction_panels(clips, keep, spec, enc.regions, aspect=a.show_aspect))
         # local wake (--local-wake): the wake gradient on each fired neuron's own fc1 only, energy's like the rest
         local = (enc.energy.local_wake_grads(params) if enc.energy is not None and enc.energy.wake_local
                  else [None] * len(params))
