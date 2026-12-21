@@ -161,3 +161,21 @@ def test_input_skip_zero_init_predicts_copy():
     cur = torch.stack([clips[:, i + s.temporal - 1] for i in range(wins)], 1).reshape(-1, 3, s.frame, s.frame)
     torch.testing.assert_close(cols[0], patch_targets(cur, s, s.patch))
     torch.testing.assert_close(cols[-1], patch_targets(cur, s, s.patch * s.merge))
+
+
+def test_one_call_attention_matches_per_image():
+    s = EncoderSpec()
+    clips = torch.rand(2, 4, 3, s.frame, s.frame) * 2 - 1
+    outs = []
+    for attention in ("per_image", "one_call"):
+        enc = ColumnEncoder(s, "random", seed=3, energy=False, attention=attention)
+        merged, cols = enc(clips)
+        (merged.pow(2).sum() + sum(c.pow(2).sum() for c in cols)).backward()
+        outs.append((merged.detach(), [c.detach() for c in cols], enc.model.blocks[0].attn.qkv.weight.grad.clone(),
+                     sorted(enc.model.state_dict())))
+    (m0, c0, g0, k0), (m1, c1, g1, k1) = outs
+    torch.testing.assert_close(m1, m0, rtol=1e-4, atol=1e-5)
+    for a, b in zip(c0, c1):
+        torch.testing.assert_close(b, a, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(g1, g0, rtol=1e-4, atol=1e-5)
+    assert k0 == k1  # same weights, same checkpoint keys

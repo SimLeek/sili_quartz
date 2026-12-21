@@ -60,6 +60,7 @@ zero-init layer does not charge and fire all at once.
 from __future__ import annotations
 
 import math
+import types
 from dataclasses import dataclass
 
 import torch
@@ -151,6 +152,39 @@ def build_encoder(spec: EncoderSpec, init: str, seed: int = 0) -> nn.Module:
     else:
         lecun_init_(model)
     return model.float()
+
+
+# --- attention: one call for all images (older GPUs) --------------------------------------------------------
+
+
+def _one_call_attention_forward(self, hidden_states: Tensor, cu_seqlens: Tensor,
+                                position_embeddings: tuple[Tensor, Tensor] | None = None, max_seqlen=None,
+                                **kwargs) -> Tensor:
+    """Qwen3_5VisionAttention.forward for images that all have `self.tokens_per_image` tokens: the same
+    qkv, rotary embedding, sdpa and proj, with every image's attention in one sdpa call over (images, heads,
+    tokens, head_dim) instead of one call per image. cu_seqlens is not read (no GPU -> CPU sync)."""
+    from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb_vision
+
+    n, t = hidden_states.shape[0], self.tokens_per_image
+    q, k, v = self.qkv(hidden_states).reshape(n, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+    cos, sin = position_embeddings
+    q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
+    q, k, v = (x.reshape(n // t, t, self.num_heads, -1).transpose(1, 2) for x in (q, k, v))
+    out = F.scaled_dot_product_attention(q, k, v, scale=self.scaling)  # (images, heads, t, head_dim)
+    return self.proj(out.transpose(1, 2).reshape(n, -1))
+
+
+def one_call_attention_(model: nn.Module, tokens_per_image: int) -> None:
+    """For GPUs without flash attention (compute capability below 8.0, e.g. the P40). There, transformers'
+    vision attention runs sdpa once per image (it only batches variable-length images through flash
+    attention), and reads the image lengths back to the CPU in every block: 480 small attention calls a
+    step at batch 16 x 5 windows x 6 blocks. Every image here has the same tokens, so one call computes the
+    same attention (tests/test_column_encoder.py checks it). Replaces each block's attention forward in place;
+    weights and state_dict keys are unchanged. Where flash attention is available, keep transformers'
+    version (attention "per_image", with attn_implementation flash attention)."""
+    for blk in model.blocks:
+        blk.attn.tokens_per_image = tokens_per_image
+        blk.attn.forward = types.MethodType(_one_call_attention_forward, blk.attn)
 
 
 # --- tokens -------------------------------------------------------------------------------------------------
@@ -275,12 +309,19 @@ class ColumnEncoder(nn.Module):
 
     def __init__(self, spec: EncoderSpec, init: str, seed: int = 0, energy: bool = True, dose: float = 0.33,
                  stagger: bool = False, local_wake: bool = False, wake_resample: bool = True,
-                 wake_per_token: bool = True, input_member: bool = True, input_skip: bool = False):
+                 wake_per_token: bool = True, input_member: bool = True, input_skip: bool = False,
+                 attention: str = "per_image"):
+        """attention: "per_image" transformers' vision attention (the normal version); "one_call" one sdpa
+        call for every image, for GPUs without flash attention (one_call_attention_)."""
         super().__init__()
         self.spec, self.init, self.stagger, self._staggered = spec, init, stagger, False
         assert not (input_member and input_skip), "one way to add the input: input_skip needs input_member False"
         self.input_member, self.input_skip = input_member, input_skip
         self.model = build_encoder(spec, init, seed)
+        assert attention in ("per_image", "one_call"), attention
+        self.attention = attention
+        if attention == "one_call":
+            one_call_attention_(self.model, spec.grid ** 2)
         self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
                                      wake_per_token=wake_per_token) if energy else None)
         self.columns = DepthColumns(self.model.blocks, spec.chunk, spec.group)
