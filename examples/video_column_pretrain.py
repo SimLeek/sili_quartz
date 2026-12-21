@@ -5,9 +5,10 @@
         [--batch 16] [--length 6] [--lr 1e-3] [--seed 0] [--save RUN.pt] [--silent]
 
 A displayarray window (moderngl branch: pip install "git+https://github.com/SimLeek/displayarray@moderngl")
-shows one training clip's prediction while it trains, left to right: the current frame (copy's prediction),
-the actual next frame, the next frame pooled as the block columns predict it, then each column's prediction
-(block chunks, then the merger). --silent: no window (e.g. for timing). Closing the window keeps training.
+streams every training prediction (StreamDisplay: each step's clips, window by window, played evenly until the
+next step's arrive). Each frame, left to right: the current frame (copy's prediction), the actual next frame,
+the next frame pooled as the block columns predict it, then each column's prediction (block chunks, then the
+merger). --silent: no window (e.g. for timing). Closing the window keeps training.
 
 Every --log-every steps: train loss, per column the prediction error over copy's (below 1 = better than
 copy), energy's forced share, and the same on held-out clips (the test split, fixed sample). See
@@ -37,21 +38,22 @@ from sili_quartz.vision.video_data import VideoSplit, moving_squares  # noqa: E4
 EVAL_BATCH = 16
 
 
-def prediction_panel(clips, keep, spec: EncoderSpec, regions: list[int]) -> np.ndarray:
-    """Clip 0's last scored window as one image row (see the module docstring), uint8 BGR (OpenCV's order,
-    which displayarray shows), each tile frame x frame (pooled predictions repeated to full size; zoom in the
-    window)."""
+def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int]) -> np.ndarray:
+    """Every scored window of the step as one image row each (see the module docstring), clip by clip in frame
+    order: (clips x scored windows, frame, width, 3) uint8 BGR (OpenCV's order, which displayarray shows), each
+    tile frame x frame (pooled predictions repeated to full size; zoom in the window)."""
     s = spec
-    j = keep[0].shape[1] - 1
-    cur, nxt = clips[0, s.temporal - 1 + j], clips[0, s.temporal + j]
-    tiles = [cur, nxt, tokens_to_image(patch_targets(nxt[None], s, s.patch), s, s.patch)[0]]
-    tiles += [tokens_to_image(k[0, j], s, r)[0] for k, r in zip(keep, regions)]
-    gap = torch.zeros(3, s.frame, 2, device=clips.device)
+    b, n = keep[0].shape[:2]
+    cur = clips[:, s.temporal - 1:s.temporal - 1 + n].reshape(b * n, 3, s.frame, s.frame)
+    nxt = clips[:, s.temporal:s.temporal + n].reshape(b * n, 3, s.frame, s.frame)
+    tiles = [cur, nxt, tokens_to_image(patch_targets(nxt, s, s.patch), s, s.patch)]
+    tiles += [tokens_to_image(k.reshape(-1, s.values), s, r) for k, r in zip(keep, regions)]
+    gap = torch.zeros(b * n, 3, s.frame, 2, device=clips.device)
     row = []
     for t in tiles:
-        row += [F.interpolate(t[None].float(), size=(s.frame, s.frame), mode="nearest")[0], gap]
+        row += [F.interpolate(t.float(), size=(s.frame, s.frame), mode="nearest"), gap]
     img = ((torch.cat(row[:-1], -1).clamp(-1, 1) + 1) * 127.5).round().byte()
-    return img.flip(0).permute(1, 2, 0).contiguous().cpu().numpy()
+    return img.flip(1).permute(0, 2, 3, 1).contiguous().cpu().numpy()
 
 
 def main() -> None:
@@ -108,7 +110,7 @@ def main() -> None:
                          "embedding as a linear layer); off: transformers' own versions (preferred on newer "
                          "GPUs); auto: on below compute capability 8.0 (e.g. the P40)")
     ap.add_argument("--silent", action="store_true", help="no prediction window")
-    ap.add_argument("--show-every", type=int, default=1, help="steps between window updates")
+    ap.add_argument("--show-every", type=int, default=1, help="steps between batches sent to the window")
     a = ap.parse_args()
     if a.input_skip:
         a.input_member = False
@@ -150,18 +152,16 @@ def main() -> None:
                           "params": sum(p.numel() for p in enc.parameters())}) + "\n")
     shown = None
     if not a.silent:
-        from displayarray import display  # moderngl branch; needs a display (pass --silent without one)
-        shown = display()
+        from displayarray import StreamDisplay  # moderngl branch; needs a display (pass --silent without one)
+        shown = StreamDisplay(a.out.stem)  # the window is named after the run
     t0, step = time.time(), 0
     while (not a.steps or step < a.steps) and (not a.seconds or time.time() - t0 < a.seconds):
         clips = draw(rng, a.batch)
         clear_energy_logs(enc.energy)
         keep = [] if not a.silent and step % a.show_every == 0 else None
         loss, stats = column_loss(enc, clips, floor=a.floor, weight_from=a.weight_from, keep=keep)
-        if keep is not None:
-            img = prediction_panel(clips, keep, spec, enc.regions)
-            if not shown.exited():
-                shown.update(img, a.out.stem)  # the window is named after the run
+        if keep is not None and not shown.exited():
+            shown.send(prediction_panels(clips, keep, spec, enc.regions))
         # local wake (--local-wake): the wake gradient on each fired neuron's own fc1 only, energy's like the rest
         local = (enc.energy.local_wake_grads(params) if enc.energy is not None and enc.energy.wake_local
                  else [None] * len(params))
