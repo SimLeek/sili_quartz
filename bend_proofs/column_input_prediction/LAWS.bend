@@ -123,3 +123,29 @@ law pooled_target_consistent:
   for +c: Nat
   for +d: Nat
   {Nat.add(Nat.add(a, b), Nat.add(c, d)) == Nat.add(Nat.add(a, c), Nat.add(b, d)) : Nat}
+
+# --- F. what the weight may read (added 2026-12-21) ----------------------------------------------------------
+# One input, copy 0, and two equally likely next values: 0 (still) and 4 (changed). A weighted squared loss
+# sum w (p - y)^2 is least at p = sum w y / sum w (written cross-multiplied). The unweighted optimum is the
+# mean, 2. Laws 9-10's floor 1 was an illustration, not derived: a weight that reads the target (change
+# |y - copy| + floor) moves the optimum off the mean at every floor; a weight read from the input alone
+# (the same for both outcomes) never does.
+
+# LAW 12. Target-read weight, floor 1 (weights 1 and 5): optimum 10/3, not 2 (3 * 20 = 10 * 6).
+law target_weight_floor1_biased:
+  {Nat.mul(3n, Nat.add(Nat.mul(0n, 1n), Nat.mul(4n, 5n))) == Nat.mul(10n, Nat.add(1n, 5n)) : Nat}
+
+# LAW 13. Floor 0.1 (weights x 10: 1 and 41): optimum 82/21, nearly always-changed (21 * 164 = 82 * 42).
+law target_weight_floor_tenth_biased:
+  {Nat.mul(21n, Nat.add(Nat.mul(0n, 1n), Nat.mul(4n, 41n))) == Nat.mul(82n, Nat.add(1n, 41n)) : Nat}
+
+# LAW 14. Floor 10 (weights 10 and 14): optimum 7/3, still off 2 (3 * 56 = 7 * 24): a higher floor
+# shrinks the bias (here 4 / (2 + floor)) but never removes it.
+law target_weight_floor10_biased:
+  {Nat.mul(3n, Nat.add(Nat.mul(0n, 10n), Nat.mul(4n, 14n))) == Nat.mul(7n, Nat.add(10n, 14n)) : Nat}
+
+# LAW 15. Input-read weight w, the same for both outcomes: optimum 2, the mean, for every w
+# (2 * (w + w) = 0 w + 4 w).
+law input_weight_unbiased:
+  for +w: Nat
+  {Nat.mul(2n, Nat.add(w, w)) == Nat.add(Nat.mul(0n, w), Nat.mul(4n, w)) : Nat}

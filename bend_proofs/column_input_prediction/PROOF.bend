@@ -73,5 +73,20 @@ def Laws.change_weight_on_change():
 def Laws.pooled_target_consistent(a, b, c, d):
   Arith.add_middle_swap(a, b, c, d)
 
+def Laws.target_weight_floor1_biased():
+  {==}
+
+def Laws.target_weight_floor_tenth_biased():
+  {==}
+
+def Laws.target_weight_floor10_biased():
+  {==}
+
+# 2 (w + w) = (w + w) + ((w + w) + 0); 4 w = w + (w + (w + (w + 0))): regroup twice.
+def Laws.input_weight_unbiased(w):
+  %Arith.add_assoc(w, w, 0n) : {Nat.mul(2n, Nat.add(w, w)) == Nat.add(w, Nat.add(w, _)) : Nat}
+  %Arith.add_assoc(w, w, Nat.add(Nat.add(w, w), 0n)) : {Nat.mul(2n, Nat.add(w, w)) == _ : Nat}
+  {==}
+
 def main() -> Nat:
   Laws.Cp.zeros2(6n, 6n, 3n)

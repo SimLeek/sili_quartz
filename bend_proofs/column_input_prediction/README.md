@@ -5,7 +5,7 @@ encoder. Can the encoder train itself by predicting the next frame with column a
 value of the next frame, at the column's own x, y, is the average of a group of neurons), with the rest of
 the model's gradient mixed in at a small weight? What can and cannot work?
 
-**Laws (`LAWS.bend`, `bend PROOF.bend --check-only`: all 11 check, < 1 s; false variants (law 2's bound 4
+**Laws (`LAWS.bend`, `bend PROOF.bend --check-only`: all 15 check, < 1 s; false variants (law 2's bound 4
 -> 5, law 4's 7 -> 8, law 8's 100 -> 99, law 1 against a fixed 0 instead of c) fail).** Whole numbers
 throughout: a group of g neurons predicts the value t when its sum is g t; error = (sum - g t)^2.
 
@@ -20,6 +20,8 @@ throughout: a group of g neurons predicts the value t when its sum is g t; error
 | C | 8 `cost_quadratic_in_beta` | prediction cost alpha offset^2: 10x less beta costs 100x less |
 | D | 9, 10 | 3 still cells + 1 that changes 2 -> 6: uniform weights put 3/4 on the still cells (copy is exact there, nothing learned); weight = change + 1 puts 5/8 on the changed cell |
 | E | 11 `pooled_target_consistent` | a 2 x 2 block pooled by rows or by columns gives the same target |
+| F | 12-14 `target_weight_*_biased` | next value 0 or 4 (copy 0), weight = change + floor: optimum 10/3 at floor 1, 82/21 at floor 0.1, 7/3 at floor 10, never the mean 2 (added 2026-12-21; a false "= 2" fails) |
+| F | 15 `input_weight_unbiased` | a weight read from the input alone (the same for both outcomes): optimum 2, the mean, for every weight |
 
 The offset algebra of laws 6-8 is derived by hand (minimise a quadratic) and the laws check the resulting
 fractions, as in `../learning_progress`.
@@ -41,7 +43,12 @@ fractions, as in `../learning_progress`.
    falls as beta^2. One backprop with the downstream gradient scaled by beta at the encoder's output, or two
    models whose gradients are pre-mixed, give the same mix.
 4. **Weight the loss by change** (laws 9-10), as `PerTokenTether`'s weight "change" does: otherwise most of
-   the loss sits on still cells where copy is exact and nothing is learned.
+   the loss sits on still cells where copy is exact and nothing is learned. **But read the change from the
+   input, not the target** (laws 12-15, 2026-12-21): a weight computed from the next frame (copy's error
+   against it) moves the optimum off the expected next frame toward "it changed", at every floor (the
+   floor only shrinks the bias, here 4 / (2 + floor)); laws 9-10's floor 1 was an illustration, not an
+   optimum. A weight from the input alone (the change between the window's last two frames) keeps the
+   optimum at the mean for any weights and still puts the loss where things move.
 5. **Stages agree** (law 11): a multi-stage encoder can predict one downscaled image per stage (each stage's
    pooled target), and an exact lower stage makes the upper exact; they never pull against each other.
 

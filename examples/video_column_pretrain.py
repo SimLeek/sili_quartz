@@ -52,6 +52,8 @@ def main() -> None:
     ap.add_argument("--floor", type=float, default=0.1,
                     help="training loss weight per token = its change over the mean change + floor (eval "
                          "stats keep 0.1, so runs with different floors stay comparable)")
+    ap.add_argument("--weight-from", choices=("target", "input"), default="target",
+                    help="loss weight from the change t -> t+1 (reads the target, biased) or t-1 -> t (input)")
     ap.add_argument("--energy-parts", default="all",
                     help="energy gradients added in the backward: all, none, or a comma list of sp, wake, kl")
     ap.add_argument("--data", type=Path, default=None)
@@ -103,7 +105,7 @@ def main() -> None:
     while (not a.steps or step < a.steps) and (not a.seconds or time.time() - t0 < a.seconds):
         clips = draw(rng, a.batch)
         clear_energy_logs(enc.energy)
-        loss, stats = column_loss(enc, clips, floor=a.floor)
+        loss, stats = column_loss(enc, clips, floor=a.floor, weight_from=a.weight_from)
         opt.zero_grad(set_to_none=True)
         if a.energy_sgd > 0 and enc.energy is not None and a.energy_backward == "paired":
             task, e_grads = paired_backward(loss, enc.energy, params)

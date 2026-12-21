@@ -335,16 +335,22 @@ class ColumnEncoder(nn.Module):
         return merged, cols
 
 
-def column_loss(enc: ColumnEncoder, clips: Tensor, floor: float = 0.1) -> tuple[Tensor, dict]:
+def column_loss(enc: ColumnEncoder, clips: Tensor, floor: float = 0.1, weight_from: str = "target") -> tuple[Tensor, dict]:
     """Next-frame prediction from every window but the last: window ending at frame t predicts frame t + 1.
-    Squared error per token, weighted by the token's change (copy error over its mean) + floor. Returns
-    (loss, stats): per column the unweighted prediction error over copy's (below 1 = better than copy)."""
+    Squared error per token, weighted by the token's change over its mean + floor. weight_from "target":
+    the change t -> t + 1 (copy's error), which reads the target and biases the optimum toward change
+    (bend_proofs/column_input_prediction laws 12-14); "input": the change t - 1 -> t, known before the
+    target (law 15: unbiased). Returns (loss, stats): per column the unweighted prediction error over
+    copy's (below 1 = better than copy) and the error weighted by the target's change (floor 0.1 in stats
+    whatever the training weight, so runs stay comparable)."""
+    assert weight_from in ("target", "input")
     s = enc.spec
     b, l = clips.shape[:2]
     wins = l - s.temporal + 1
     _, cols = enc(clips)
     nxt = clips[:, s.temporal:]            # frames t + 1 for windows 0 .. wins - 2
     cur = clips[:, s.temporal - 1:l - 1]   # frames t (copy)
+    prev = clips[:, s.temporal - 2:l - 2]  # frames t - 1 (the window's first frame; temporal >= 2)
     n_used = wins - 1
     total, stats = 0.0, {}
     regions = [s.patch] * (len(cols) - 1) + [s.patch * s.merge]
@@ -355,8 +361,14 @@ def column_loss(enc: ColumnEncoder, clips: Tensor, floor: float = 0.1) -> tuple[
         cp = patch_targets(cur.reshape(-1, 3, s.frame, s.frame), s, region)
         err = (pred - tgt).pow(2).mean(-1)
         copy_err = (cp - tgt).pow(2).mean(-1)
-        w = copy_err / (copy_err.mean() + 1e-8) + floor
+        if weight_from == "input":
+            pv = patch_targets(prev.reshape(-1, 3, s.frame, s.frame), s, region)
+            change = (cp - pv).pow(2).mean(-1)
+        else:
+            change = copy_err
+        w = change / (change.mean() + 1e-8) + floor
         total = total + (w * err).sum() / w.sum()
+        w_stat = copy_err / (copy_err.mean() + 1e-8) + 0.1
         stats[f"col{i}_vs_copy"] = float(err.mean().detach() / (copy_err.mean() + 1e-8))
-        stats[f"col{i}_w_vs_copy"] = float((w * err).sum().detach() / ((w * copy_err).sum() + 1e-8))
+        stats[f"col{i}_w_vs_copy"] = float((w_stat * err).sum().detach() / ((w_stat * copy_err).sum() + 1e-8))
     return total / len(cols) + wake_loss(enc.energy), stats
