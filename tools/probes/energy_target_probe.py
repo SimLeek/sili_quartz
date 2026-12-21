@@ -54,7 +54,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--energy-rates", type=Path, default=None,
-                    help="per-neuron setpoints (energy_calibrate.py --rates-out), floor/ceiling as per-site "
+                    help="per-neuron setpoints (history/tools/energy_calibrate.py --rates-out), floor/ceiling as per-site "
                          "quantiles --rate-floor-q / --rate-ceiling-q")
     ap.add_argument("--rate-floor-q", type=float, default=0.001)
     ap.add_argument("--rate-ceiling-q", type=float, default=0.999)

@@ -79,7 +79,7 @@ retired and passes the old flags. A launcher for a new environment (3D grid worl
    --dose-file RUN/dose.json --energy-calibration CAL --energy-rates RATES [--seconds S]`;
 3. once RUN/actor.jsonl has rows, start the trainer on the P40 (fp32, under `tools/gpu_guard.sh`):
    `--run RUN --energy-calibration CAL --energy-rates RATES [--seconds S]` (the same CAL and RATES, made
-   for the base model by `tools/energy_calibrate.py`);
+   for the base model by `history/tools/energy_calibrate.py`);
 4. stop the trainer if the actor ends, and the actor if the trainer crashes; clear `/dev/shm/sq_lora_<RUN>`
    before reusing a run name; delete `RUN/replay/stream_*.pt` afterwards (they only serve the live learner).
 

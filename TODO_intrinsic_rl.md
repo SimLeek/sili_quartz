@@ -665,7 +665,7 @@ as much about the world as possible (often the same as becoming as competent as 
   `rate_source="mixed"`. Not `energy.EnergyDynamics` / `energy_hooks.NeuronEnergy` (sili__new reference,
   older per-token path). Parts and defaults: `sili_quartz/energy/energy.py`'s docstring tables.
 - **Drop the energy calibration file (user, 2026-12-20):** `--energy-calibration` (from
-  `tools/energy_calibrate.py`, measured on the pretrained base model) sets each site's mean
+  `history/tools/energy_calibrate.py`, measured on the pretrained base model) sets each site's mean
   (`make_energy`'s mlp / attn / io means) and its drive_mult, decay_div and cost_mult
   (`apply_calibration`); `--energy-rates` sets per-neuron setpoints. That is per-model tuning, and a
   zero- or random-init net has no healthy reference to measure. EnergyWrapper's tested replacements

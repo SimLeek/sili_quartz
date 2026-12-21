@@ -69,7 +69,7 @@ def calibrate_site(r10: float, r50: float, r90: float) -> tuple[float, float]:
 
 
 def apply_calibration(energy, cal: dict) -> None:
-    """Set each site's drive_mult / decay_div / cost_mult from an energy_calibrate.py file (its sites in
+    """Set each site's drive_mult / decay_div / cost_mult from a history/tools/energy_calibrate.py file (its sites in
     make_energy's order: MLP per layer, attention per layer, then the input sites). Call before set_dose."""
     sites = cal["sites"]
     assert len(sites) == len(energy.sites) - (1 if getattr(energy, "out_index", None) is not None else 0), \
@@ -81,7 +81,7 @@ def apply_calibration(energy, cal: dict) -> None:
 
 
 def apply_rates(energy, rates, floor: float, ceiling: float, quantiles: bool = False) -> dict:
-    """Per-neuron setpoints (ScanSite.rate) from energy_calibrate.py --rates-out: each neuron's own mean
+    """Per-neuron setpoints (ScanSite.rate) from history/tools/energy_calibrate.py --rates-out: each neuron's own mean
     activity over its site mean, clipped to [floor, ceiling] (a dead neuron is still woken up to the
     floor, a runaway one held to the ceiling). Every neuron at its own rate then sits on the setpoint:
     drive_mult = div / (div - 1) (calibrate_site with r50 = 1); decay_div keeps the site's band, so a

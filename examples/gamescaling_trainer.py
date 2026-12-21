@@ -151,10 +151,10 @@ def main() -> None:
                          "pipelined: frame t+1 is captured before action t has played out, so the first frame "
                          "action t can change is t+2 (K = 1). Holds K more turns' graphs between steps")
     ap.add_argument("--energy-calibration", type=Path, required=True,
-                    help="tools/energy_calibrate.py output: per-site drive multiplier, decay divisor and cost "
+                    help="history/tools/energy_calibrate.py output: per-site drive multiplier, decay divisor and cost "
                          "multiplier, and the site means they were measured against (actor and trainer must match)")
     ap.add_argument("--energy-rates", type=Path, default=None,
-                    help="per-neuron setpoints (tools/energy_calibrate.py --rates-out): each neuron is held to its "
+                    help="per-neuron setpoints (history/tools/energy_calibrate.py --rates-out): each neuron is held to its "
                          "own long-run rate instead of its site's (actor and trainer must match)")
     ap.add_argument("--rate-floor", type=float, default=0.001,
                     help="with --energy-rates: lowest own rate (a quantile level with --rate-quantiles)")

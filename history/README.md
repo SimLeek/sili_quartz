@@ -12,6 +12,7 @@ importable as installed; check out the commit a result names to rerun it.
 | `tools/reinit_layers.py`, `tools/scramble_keys.py`, `tools/probes/randinit_report.py`, `tools/probes/noise_floor.py` | random-init checks and the lineage noise floor |
 | `tools/probes/trap_ranking.py`, `trap_ranking2.py` | empowerment estimators ranked on Minecraft trap states |
 | `tools/probes/self_critic_probe.py` | the model as its own energy critic |
+| `tools/energy_calibrate.py` | per-site energy calibration and per-neuron rates measured on the pretrained base model (moved 2026-12-20: new work uses the activation mean and self-set setpoints, not a reference model; the existing calibration and rates files still run the current actor and trainer) |
 | `examples/gamescaling_trainer_2026-12-20.py`, `examples/gamescaling_actor_2026-12-20.py` | the trainer and actor with every option before they were cut to the ENL33FN / EFX_ctl setup (window replay, MI arms, other rewards, critics and drive signals; random, slow and merged-weight-sync actors, thoughts, interoception, output energy, tonic drive, mouse twitches, the simulated death screen) |
 | `examples/gamescaling_trainer_8de9fdc.py` | the trainer with every tether and reward option before 524b5ac |
 | `sili_quartz/history/` | predictive information (the MI arms) and the global tethers |

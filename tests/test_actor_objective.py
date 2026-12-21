@@ -420,7 +420,7 @@ def test_per_turn_tether_scale_pools_recent_transitions_so_a_still_frame_is_not_
     assert abs(one[0] - pooled[0]) < 1e-6  # the first call: nothing to pool yet
 
 
-# --- per-site energy calibration (tools/energy_calibrate.py) -------------------------------------
+# --- per-site energy calibration (history/tools/energy_calibrate.py) -------------------------------------
 
 
 def test_calibrate_site_centres_the_median_and_holds_the_10_90_band():

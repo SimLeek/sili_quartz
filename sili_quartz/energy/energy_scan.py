@@ -196,7 +196,7 @@ class ScanSite:
     cost: float = 0.03
     flat_tokens: bool = False  # the module outputs (tokens, n), e.g. the vision merger
     density: float | None = None  # the KL's target active share; None = measured on the first call
-    # per-site calibration (energy_calibrate.py; 1.0 / None = the shared dose): a neuron of mean
+    # per-site calibration (history/tools/energy_calibrate.py; 1.0 / None = the shared dose): a neuron of mean
     # activity r x mean settles at energy decay_div * (1 - r / drive_mult), so drive_mult centres the
     # site's median neuron on the setpoint and decay_div sets the calm band's width (+-2 / decay_div)
     drive_mult: float = 1.0

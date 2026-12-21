@@ -158,10 +158,10 @@ def main():
                     help="start from a trainer checkpoint (the trainer must get the same --init)")
     ap.add_argument("--dose-file", type=Path, required=True, help="RUN/dose.json, the dose the trainer writes")
     ap.add_argument("--energy-calibration", type=Path, required=True,
-                    help="the learner's per-site calibration (tools/energy_calibrate.py), so the actor runs the "
+                    help="the learner's per-site calibration (history/tools/energy_calibrate.py), so the actor runs the "
                          "energy the learner trains with")
     ap.add_argument("--energy-rates", type=Path, default=None,
-                    help="per-neuron setpoints (tools/energy_calibrate.py --rates-out; actor and trainer must match)")
+                    help="per-neuron setpoints (history/tools/energy_calibrate.py --rates-out; actor and trainer must match)")
     ap.add_argument("--rate-floor", type=float, default=0.001, help="with --energy-rates: lowest own rate (quantile)")
     ap.add_argument("--rate-ceiling", type=float, default=0.999, help="with --energy-rates: highest own rate (quantile)")
     ap.add_argument("--rate-quantiles", action=argparse.BooleanOptionalAction, default=True,
