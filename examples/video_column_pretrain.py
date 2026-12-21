@@ -22,6 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from sili_quartz.energy.energy_scan import paired_backward  # noqa: E402
 from sili_quartz.vision.column_encoder import ColumnEncoder, EncoderSpec, clear_energy_logs, column_loss  # noqa: E402
 from sili_quartz.vision.video_data import VideoSplit, moving_squares  # noqa: E402
 
@@ -41,6 +42,10 @@ def main() -> None:
     ap.add_argument("--energy-sgd", type=float, default=0.0,
                     help="> 0: energy's gradients kept out of Adam's moments and applied after its step as plain "
                          "SGD at this lr (two backwards: task alone, then energy alone); 0: all through Adam")
+    ap.add_argument("--energy-backward", choices=("two", "paired"), default="two",
+                    help="with --energy-sgd: two backwards (task, then energy) or one with both cotangents")
+    ap.add_argument("--input-member", action="store_true",
+                    help="the current frame counts as one more member of every column's average")
     ap.add_argument("--energy-parts", default="all",
                     help="energy gradients added in the backward: all, none, or a comma list of sp, wake, kl")
     ap.add_argument("--data", type=Path, default=None)
@@ -64,7 +69,9 @@ def main() -> None:
     spec = EncoderSpec()
     enc = ColumnEncoder(spec, a.init, a.seed, energy=not a.no_energy, dose=a.dose, stagger=a.stagger,
                        local_wake=a.local_wake, wake_resample=a.wake_resample,
-                       wake_per_token=a.wake_per_token).to(a.device)
+                       wake_per_token=a.wake_per_token, input_member=a.input_member).to(a.device)
+    if enc.energy is not None and a.energy_sgd > 0 and a.energy_backward == "paired":
+        enc.energy.record_injections = True
     if enc.energy is not None and a.energy_parts != "all":
         enc.energy.inject_parts = set() if a.energy_parts == "none" else set(a.energy_parts.split(","))
         assert enc.energy.inject_parts <= {"sp", "wake", "kl"}, a.energy_parts
@@ -90,7 +97,17 @@ def main() -> None:
         clear_energy_logs(enc.energy)
         loss, stats = column_loss(enc, clips)
         opt.zero_grad(set_to_none=True)
-        if a.energy_sgd > 0 and enc.energy is not None:
+        if a.energy_sgd > 0 and enc.energy is not None and a.energy_backward == "paired":
+            task, e_grads = paired_backward(loss, enc.energy, params)
+            for p, g in zip(params, task):
+                p.grad = g
+            gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
+            opt.step()
+            with torch.no_grad():
+                for p, g in zip(params, e_grads):
+                    if g is not None:
+                        p.add_(g, alpha=-a.energy_sgd)
+        elif a.energy_sgd > 0 and enc.energy is not None:
             enc.energy.inject = False  # the task's gradient alone: Adam's moments never see energy's
             loss.backward(retain_graph=True)
             task = [p.grad for p in params]
@@ -135,7 +152,8 @@ def main() -> None:
             if not np.isfinite(float(loss)):
                 break
     if a.save:
-        torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "state": enc.model.state_dict(),
+        torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member,
+                    "state": enc.model.state_dict(),
                     "step": step}, a.save)
 
 

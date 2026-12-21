@@ -188,6 +188,21 @@ class _AddGrad(torch.autograd.Function):
         return g + extra, None, None, None, None, None
 
 
+def paired_backward(loss: Tensor, energy: "ScanEnergy", params: list[Tensor]) -> tuple[list, list]:
+    """One backward, two cotangents: the task loss's and energy's (record_injections must have been on in
+    the forward). Returns (task grads, energy grads) per param, None where unused: the same numbers as a
+    task-only backward plus an energy-only one (bend_proofs/one_backward_energy), in one traversal of
+    the graph (autograd's batched gradients: each op's backward runs once on both cotangents)."""
+    surrogate = sum((x * g.detach()).sum() for x, g in energy.injections) if energy.injections else None
+    if surrogate is None:
+        task = torch.autograd.grad(loss, params, allow_unused=True)
+        return list(task), [None] * len(params)
+    outs = torch.stack([loss, surrogate.to(loss.dtype)])
+    both = torch.autograd.grad(outs, params, grad_outputs=torch.eye(2, device=loss.device, dtype=loss.dtype),
+                               is_grads_batched=True, allow_unused=True)
+    return [None if g is None else g[0] for g in both], [None if g is None else g[1] for g in both]
+
+
 @dataclass
 class ScanSite:
     module: nn.Module
@@ -304,6 +319,11 @@ class ScanEnergy:
         self.inject = True  # False: the backward adds no energy gradients (a second backward, _AddGrad)
         # a subset of {"sp", "wake", "kl"}: the backward adds only those of energy's gradients; None = all
         self.inject_parts: set[str] | None = None
+        # True: no gradient is added in the backward; each call's input x and energy's gradient for it
+        # (the inject_parts sum) go to self.injections instead, so the caller can backpropagate energy's
+        # part as its own cotangent: sum((x * g).sum()) is a surrogate whose gradient is exactly energy's
+        self.record_injections = False
+        self.injections: list[tuple[Tensor, Tensor]] = []
         # KL weight per model (batch row, rows_independent), (b,): multiplies both KLs' gradient for that row
         # on top of precision (each row's KL terms touch only its own entries). None = 1. Must stay >= 0.
         self.precision_mult: Tensor | None = None
@@ -499,13 +519,12 @@ class ScanEnergy:
                 else:
                     wake_g = w_size * fired.float() * self.wake_signs[i]
             if sp_g.numel() or wake_g.numel():
-                x = _AddGrad.apply(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), self, i)
+                x = self._add_grad(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), i)
         else:
             gate, const = energy_scan(x.detach(), self.states[i], noise, dose, site.scale)
         if want_kl:
             kl_g = self._kl_grad(i, x.detach(), gate, const, t, b, n, mm)
-            x = _AddGrad.apply(x, x.new_zeros(0, dtype=torch.float32), x.new_zeros(0, dtype=torch.float32), kl_g,
-                               self, i)
+            x = self._add_grad(x, x.new_zeros(0, dtype=torch.float32), x.new_zeros(0, dtype=torch.float32), kl_g, i)
         if not self.effects:
             out = x
         elif self.col > 1 and n % self.col == 0:
@@ -557,6 +576,18 @@ class ScanEnergy:
                 self.trace[i] = hit.float().mean(-1).detach()
         out = out.reshape(t, b, n).transpose(0, 1)
         return out[:, 0] if one_step else out
+
+    def _add_grad(self, x: Tensor, sp: Tensor, wake: Tensor, kl: Tensor, i: int) -> Tensor:
+        if not self.record_injections:
+            return _AddGrad.apply(x, sp, wake, kl, self, i)
+        parts = self.inject_parts
+        g = None
+        for name, part in (("sp", sp), ("wake", wake), ("kl", kl)):
+            if part.numel() and (parts is None or name in parts):
+                g = part.to(x.dtype) if g is None else g + part.to(x.dtype)
+        if g is not None:
+            self.injections.append((x, g))
+        return x
 
     def _kl_grad(self, i: int, x: Tensor, gate: Tensor, const: Tensor, t: int, b: int, n: int,
                  mm: Tensor | None = None) -> Tensor:

@@ -76,3 +76,54 @@ def test_local_wake_trains_the_fired_neurons_input_weights_in_a_zero_init_net():
         for w in enc.energy.wrappers:
             w.wake_terms = []
     assert fc1.grad is not None and float(fc1.grad.abs().max()) > 0
+
+
+def _energy_grads(enc, clips, params, paired: bool):
+    from sili_quartz.energy.energy_scan import paired_backward
+    from sili_quartz.vision.column_encoder import clear_energy_logs
+    e = enc.energy
+    e.record_injections = paired
+    clear_energy_logs(e)
+    torch.manual_seed(5)
+    loss, _ = column_loss(enc, clips)
+    if paired:
+        return paired_backward(loss, e, params)
+    e.inject = False
+    task = torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+    e.inject = True
+    energy = torch.autograd.grad(loss * 0.0, params, allow_unused=True)
+    return list(task), list(energy)
+
+
+def test_paired_backward_matches_two_backwards():
+    s = EncoderSpec()
+    torch.manual_seed(0)
+    enc = ColumnEncoder(s, "random", seed=0, energy=True, wake_resample=True, wake_per_token=True)
+    clips = torch.rand(2, 4, 3, s.frame, s.frame) * 2 - 1
+    for _ in range(3):  # let the states and setpoints move off rest
+        column_loss(enc, clips)
+    enc.energy.adapt_rates = False
+    saved = enc.energy.snapshot_states()
+    params = list(enc.parameters())
+    two = _energy_grads(enc, clips, params, paired=False)
+    enc.energy.load_states(saved, "cpu")
+    one = _energy_grads(enc, clips, params, paired=True)
+    for k in range(2):
+        nz = 0
+        for a, b in zip(two[k], one[k]):
+            a = torch.zeros(()) if a is None else a
+            b = torch.zeros(()) if b is None else b
+            torch.testing.assert_close(b, a, rtol=1e-4, atol=1e-6)
+            nz += int(float(a.abs().sum()) > 0)
+        assert nz > 0  # both the task's and energy's gradients reach some parameter
+
+
+def test_input_member_zero_init_predicts_copy_over_k():
+    s = EncoderSpec()
+    enc = ColumnEncoder(s, "zero", energy=False, input_member=True)
+    clips = torch.rand(1, 3, 3, s.frame, s.frame) * 2 - 1
+    _, cols = enc(clips)
+    wins = 3 - s.temporal + 1
+    cur = torch.stack([clips[:, i + s.temporal - 1] for i in range(wins)], 1).reshape(-1, 3, s.frame, s.frame)
+    torch.testing.assert_close(cols[0], patch_targets(cur, s, s.patch) / (s.chunk + 1))
+    torch.testing.assert_close(cols[-1], patch_targets(cur, s, s.patch * s.merge) / 2)
