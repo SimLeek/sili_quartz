@@ -40,7 +40,8 @@ def load(ckpt: Path | None, init: str, device) -> ColumnEncoder:
     else:
         c = torch.load(ckpt, map_location="cpu")
         enc = ColumnEncoder(EncoderSpec(**c["spec"]), c["init"], energy=False)
-        enc.model.load_state_dict(c["state"])
+        state = {k: v for k, v in c["state"].items() if ".act_fn.fc." not in k}  # older checkpoints duplicated fc1
+        enc.model.load_state_dict(state)
     return enc.to(device).eval()
 
 

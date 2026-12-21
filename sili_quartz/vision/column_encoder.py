@@ -174,7 +174,7 @@ class _PositionRows(nn.Module):
         super().__init__()
         self.act, self.site, self.per_frame = act, nn.Identity(), per_frame
         self.shape: tuple[int, int] | None = None  # (B, L), set before each forward
-        self.fc: nn.Linear | None = None
+        self.__dict__["fc"] = None  # the linear before the activation; not a submodule (no duplicate state_dict keys)
         self.wake, self.signs, self.fc_in = 0.0, None, None
         self.resample = False  # a fresh random sign per fired entry instead of a fixed one per neuron
         self.wake_terms: list[Tensor] = []
@@ -221,10 +221,10 @@ def attach_energy(model: nn.Module, spec: EncoderSpec, dose: float = 0.33, rate_
     wrappers = []
     for blk in model.blocks:
         blk.mlp.act_fn = _PositionRows(blk.mlp.act_fn, spec.grid ** 2)
-        blk.mlp.act_fn.fc = blk.mlp.linear_fc1
+        blk.mlp.act_fn.__dict__["fc"] = blk.mlp.linear_fc1
         wrappers.append(blk.mlp.act_fn)
     model.merger.act_fn = _PositionRows(model.merger.act_fn, (spec.grid // spec.merge) ** 2)
-    model.merger.act_fn.fc = model.merger.linear_fc1
+    model.merger.act_fn.__dict__["fc"] = model.merger.linear_fc1
     wrappers.append(model.merger.act_fn)
     sites = [ScanSite(w.site, mean=mean, density=DENSITY_RANGE[1]) for w in wrappers]
     for w, st in zip(wrappers, sites):

@@ -38,6 +38,9 @@ def main() -> None:
                     help="the wake gradient divided by the call's token count, as the setpoint error is")
     ap.add_argument("--local-wake", action="store_true",
                     help="the wake gradient on the fired neuron's own input weights only (not backpropagated)")
+    ap.add_argument("--energy-sgd", type=float, default=0.0,
+                    help="> 0: energy's gradients kept out of Adam's moments and applied after its step as plain "
+                         "SGD at this lr (two backwards: task alone, then energy alone); 0: all through Adam")
     ap.add_argument("--energy-parts", default="all",
                     help="energy gradients added in the backward: all, none, or a comma list of sp, wake, kl")
     ap.add_argument("--data", type=Path, default=None)
@@ -64,7 +67,8 @@ def main() -> None:
     if enc.energy is not None and a.energy_parts != "all":
         enc.energy.inject_parts = set() if a.energy_parts == "none" else set(a.energy_parts.split(","))
         assert enc.energy.inject_parts <= {"sp", "wake", "kl"}, a.energy_parts
-    opt = torch.optim.AdamW(enc.parameters(), lr=a.lr, weight_decay=0.0)
+    params = list(enc.parameters())
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
     if a.synthetic:
         def draw(r, n):
             return moving_squares(n, a.length, spec.frame, r, a.device)
@@ -85,9 +89,27 @@ def main() -> None:
         clear_energy_logs(enc.energy)
         loss, stats = column_loss(enc, clips)
         opt.zero_grad(set_to_none=True)
-        loss.backward()
-        gn = float(torch.nn.utils.clip_grad_norm_(enc.parameters(), 1.0))
-        opt.step()
+        if a.energy_sgd > 0 and enc.energy is not None:
+            enc.energy.inject = False  # the task's gradient alone: Adam's moments never see energy's
+            loss.backward(retain_graph=True)
+            task = [p.grad for p in params]
+            for p in params:
+                p.grad = None
+            enc.energy.inject = True
+            (loss * 0.0).backward()  # zero task gradient: only energy's injections (setpoint, KL, wake) flow
+            e_grads = [p.grad for p in params]
+            for p, g in zip(params, task):
+                p.grad = g
+            gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
+            opt.step()
+            with torch.no_grad():
+                for p, g in zip(params, e_grads):
+                    if g is not None:
+                        p.add_(g, alpha=-a.energy_sgd)
+        else:
+            loss.backward()
+            gn = float(torch.nn.utils.clip_grad_norm_(enc.parameters(), 1.0))
+            opt.step()
         step += 1
         if step % a.log_every == 0 or step == 1:
             row = {"step": step, "t": round(time.time() - t0, 1), "loss": round(float(loss.detach()), 5), "gn": round(gn, 3),
