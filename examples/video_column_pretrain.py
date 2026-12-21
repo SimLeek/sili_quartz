@@ -2,7 +2,7 @@
 
     python examples/video_column_pretrain.py --out RUN.jsonl --init zero|random [--no-energy]
         [--data ~/datasets/ucf101/prep_64_10fps --split 1 | --synthetic] [--steps N] [--seconds S]
-        [--batch 16] [--length 6] [--lr 1e-3] [--seed 0] [--save RUN.pt] [--silent]
+        [--batch 4] [--length 6] [--lr 1e-3] [--seed 0] [--save RUN.pt] [--silent]
 
 A displayarray window (moderngl branch: pip install "git+https://github.com/SimLeek/displayarray@moderngl")
 streams every training prediction (StreamDisplay): each step's clips as a grid, one cell per clip, all
@@ -120,7 +120,9 @@ def main() -> None:
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--steps", type=int, default=0)
     ap.add_argument("--seconds", type=float, default=0.0)
-    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--batch", type=int, default=4,
+                    help="clips per step (4: about the readout of 16 at the same wall time, closer to real time; "
+                         "docs/results/2026-12-21-column-encoder.md)")
     ap.add_argument("--length", type=int, default=6, help="frames per clip (temporal - 1 + windows)")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=0)
