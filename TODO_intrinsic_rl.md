@@ -66,11 +66,6 @@ disagree, and offline A8b-family runs read with probe v4 (graph-dead vs conditio
       chunks vs click chunks (clicking in the air swings the arm every click, holding swings once: the
       visual-change rewards may favour clicks).
 
-## Last before merge (user, 2026-12-09 review)
-
-- [ ] Names, not acronyms, for variables in every file this PR changes (`sp_g` -> `setpoint_grad`, `hs` ->
-      `hidden_states`, ...); known acronyms stay (`kl`). Add linting to the repo (ruff config, as sili__new
-      has; there is none today) with an acronym-variable check that allows `kl`. Lowest priority: last.
 
 ## Kept on the model (proven or mostly proven)
 
@@ -614,6 +609,28 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
 
 ## Next PR: small random-init and zero-init models in a new world (user, 2026-12-20)
 
+Order (user, 2026-12-20, PR start; branch `research/small-models-new-world`):
+
+- Part 1, the image encoder alone:
+  - [x] Bend: column-average input prediction on the image tokenizer (`bend_proofs/column_input_prediction`:
+        raw-input target has no trivial minimiser, several neurons per predicted value, alpha ~1 / beta ~0
+        gradient mix, change weighting, stages agree).
+  - [ ] Small random-init and zero-init Qwen3.5-style models, several per GPU, training and acting in
+        parallel; only the embedding / input-predicting part for now.
+  - [ ] Download a dataset of small videos for next-input prediction.
+  - [ ] Verify it predicts well (against copy) and gives useful information to later parts of the model
+        (edge-orientation detectors in the first layers, "object" columns deep; probe readouts).
+- Part 2, the RL system:
+  - [ ] The full small models (same two inits), several per GPU, training and acting in parallel.
+  - [ ] Energy settings that need no healthy reference model (items below).
+  - [ ] Craftax-Classic, maybe Craftax, with the needed changes (no extrinsic reward, no level resets).
+  - [ ] Model-game pairs running in parallel.
+  - [ ] Display: stitch the 64x64 screens with 1-pixel borders (OpenCV or similar), kept within the screen's
+        width and height, shown with displayarray.
+  - [ ] Update the launcher.
+  - [ ] Fix the input predictor (items below).
+- Part 3: the rest of the items in this section.
+
 Same RL (the ENL33FN / EFX_ctl setup), different AI, different world. Goal: given a world and a body, learn
 as much about the world as possible (often the same as becoming as competent as possible).
 
@@ -746,6 +763,12 @@ as much about the world as possible (often the same as becoming as competent as 
   against `noop_dev` (and both together). Keep K small even though the small models make probes cheap,
   so the method carries over to large models without much cost; K is an arm (e.g. 2 / 4 / 8), reported
   with its cost per decision.
+
+## Later: linting (user, 2026-12-09 review; deferred 2026-12-20 behind getting RL working reliably)
+
+- [ ] Names, not acronyms, for variables (`sp_g` -> `setpoint_grad`, `hs` -> `hidden_states`, ...); known
+      acronyms stay (`kl`). Add linting to the repo (ruff config, as sili__new has; there is none today)
+      with an acronym-variable check that allows `kl`. After the small-model RL PR.
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
