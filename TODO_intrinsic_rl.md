@@ -764,6 +764,15 @@ as much about the world as possible (often the same as becoming as competent as 
   so the method carries over to large models without much cost; K is an arm (e.g. 2 / 4 / 8), reported
   with its cost per decision.
 
+## Later, in sili: energy step speed (user, 2026-12-20)
+
+- [ ] Profile and speed up energy's step in sili's CUDA engine, not in torch (sili is the repo made for
+      kernels). Torch numbers on the P40 (column encoder, batch 16): no energy 107 ms/step, energy in Adam
+      199, energy outside Adam with two backwards 266, with the paired backward 283
+      (bend_proofs/one_backward_energy). Candidates: energy's per-site small ops around the scan (~92 ms
+      in torch, unprofiled), and a fused two-cotangent backward that reads each weight and saved
+      activation once for both channels (same arithmetic as two backwards; saves traffic and launches).
+
 ## Later: linting (user, 2026-12-09 review; deferred 2026-12-20 behind getting RL working reliably)
 
 - [ ] Names, not acronyms, for variables (`sp_g` -> `setpoint_grad`, `hs` -> `hidden_states`, ...); known
