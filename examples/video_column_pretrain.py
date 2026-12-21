@@ -11,9 +11,9 @@ right: the current frame (copy's prediction), the actual next frame, the next fr
 columns predict it, then each column's prediction (block chunks, then the merger). --silent: no window (e.g.
 for timing). Closing the window keeps training.
 
-The predictions are shown as single neurons (--show-averages: the averaged values): each value's 4 neurons
-as a 2 x 2 block where the value is, neuron 0 top left to 3 bottom right, each neuron averaged across the
-chunk's blocks with the input member, so each 2 x 2 block's mean is the averaged value.
+The predictions are shown as single neurons (--show-averages: the averaged values): each column's tile is a
+2 x 2 grid of full images, one per neuron of each value's group (neuron 0 top left to 3 bottom right), each
+neuron averaged across the chunk's blocks with the input member; the four images' mean is the average.
 
 Every --log-every steps: train loss, per column the prediction error over copy's (below 1 = better than
 copy), energy's forced share, and the same on held-out clips (the test split, fixed sample). See
@@ -59,15 +59,15 @@ def grid_layout(n: int, cell_h: int, cell_w: int, aspect: float, gap: int = 2) -
 
 
 def neuron_mosaic(neurons, spec: EncoderSpec, region: int) -> torch.Tensor:
-    """A column's single neurons as an image: (N * tokens, values, group) -> (N, 3, 2 h, 2 w), each value's 4
-    neurons as a 2 x 2 block (neuron 0 top left .. 3 bottom right) where the value's pixel is in the average
-    image (tokens_to_image), so zoomed out it reads as the average."""
+    """A column's single neurons as images: (N * tokens, values, group) -> (N, 3, 2 h, 2 w), one full image per
+    neuron of each value's group (the image tokens_to_image makes from that neuron alone), in a 2 x 2 grid:
+    neuron 0 top left, 1 top right, 2 bottom left, 3 bottom right. Same size as the average's tile, in its place."""
     g = neurons.shape[-1]
     k = math.isqrt(g)
     assert k * k == g, f"a square group is needed for the mosaic, got {g}"
     imgs = torch.stack([tokens_to_image(neurons[..., i], spec, region) for i in range(g)], -1)  # (N, 3, h, w, g)
     n, c, h, w = imgs.shape[:4]
-    return imgs.reshape(n, c, h, w, k, k).permute(0, 1, 2, 4, 3, 5).reshape(n, c, h * k, w * k)
+    return imgs.reshape(n, c, h, w, k, k).permute(0, 1, 4, 2, 5, 3).reshape(n, c, k * h, k * w)
 
 
 def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int], aspect: float = 16 / 9) -> np.ndarray:
@@ -159,8 +159,8 @@ def main() -> None:
     ap.add_argument("--silent", action="store_true", help="no prediction window")
     ap.add_argument("--show-every", type=int, default=1, help="steps between batches sent to the window")
     ap.add_argument("--show-averages", action="store_true",
-                    help="the window shows each column's averaged values (default: its single neurons, each "
-                         "value's 4 as a 2 x 2 block where the value is, so zoomed out they read as the average)")
+                    help="the window shows each column's averaged values (default: its single neurons, a 2 x 2 "
+                         "grid of full images, one per neuron of each value's group)")
     ap.add_argument("--show-aspect", type=float, default=16 / 9,
                     help="width / height the streamed grid's layout (clips per row) aims for; always native size")
     a = ap.parse_args()
