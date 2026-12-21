@@ -34,6 +34,9 @@ from sili_quartz.vision.column_encoder import (ColumnEncoder, EncoderSpec, clear
 from sili_quartz.vision.video_data import VideoSplit, moving_squares  # noqa: E402
 
 
+EVAL_BATCH = 16
+
+
 def prediction_panel(clips, keep, spec: EncoderSpec, regions: list[int]) -> np.ndarray:
     """Clip 0's last scored window as one image row (see the module docstring), uint8 BGR (OpenCV's order,
     which displayarray shows), each tile frame x frame (pooled predictions repeated to full size; zoom in the
@@ -95,7 +98,9 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-every", type=int, default=100)
-    ap.add_argument("--eval-clips", type=int, default=64, help="held-out clips per evaluation (in batches of --batch)")
+    ap.add_argument("--eval-clips", type=int, default=64,
+                    help="held-out clips per evaluation, drawn in batches of 16 whatever --batch (the same clips "
+                         "for every batch size)")
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--old-gpu", choices=("auto", "on", "off"), default="auto",
@@ -131,14 +136,15 @@ def main() -> None:
     if a.synthetic:
         def draw(r, n):
             return moving_squares(n, a.length, spec.frame, r, a.device)
-        eval_sets = [draw(eval_rng, a.batch) for _ in range(max(1, a.eval_clips // a.batch))]
+        eval_sets = [draw(eval_rng, EVAL_BATCH) for _ in range(max(1, a.eval_clips // EVAL_BATCH))]
     else:
         train = VideoSplit(a.data / f"train{a.split}.u8", a.data / f"train{a.split}.json")
         test = VideoSplit(a.data / f"test{a.split}.u8", a.data / f"test{a.split}.json")
 
         def draw(r, n):
             return train.sample(n, a.length, r, a.device)
-        eval_sets = [test.sample(a.batch, a.length, eval_rng, a.device) for _ in range(max(1, a.eval_clips // a.batch))]
+        eval_sets = [test.sample(EVAL_BATCH, a.length, eval_rng, a.device)
+                     for _ in range(max(1, a.eval_clips // EVAL_BATCH))]
     log = open(a.out, "w")
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "spec": vars(spec),
                           "params": sum(p.numel() for p in enc.parameters())}) + "\n")
@@ -155,7 +161,7 @@ def main() -> None:
         if keep is not None:
             img = prediction_panel(clips, keep, spec, enc.regions)
             if not shown.exited():
-                shown.update(img, "prediction")
+                shown.update(img, a.out.stem)  # the window is named after the run
         # local wake (--local-wake): the wake gradient on each fired neuron's own fc1 only, energy's like the rest
         local = (enc.energy.local_wake_grads(params) if enc.energy is not None and enc.energy.wake_local
                  else [None] * len(params))
