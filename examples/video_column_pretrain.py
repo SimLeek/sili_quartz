@@ -5,10 +5,10 @@
         [--batch 16] [--length 6] [--lr 1e-3] [--seed 0] [--save RUN.pt] [--silent]
 
 A displayarray window (moderngl branch: pip install "git+https://github.com/SimLeek/displayarray@moderngl")
-streams every training prediction (StreamDisplay: each step's clips, window by window, played evenly until the
-next step's arrive). Each frame, left to right: the current frame (copy's prediction), the actual next frame,
-the next frame pooled as the block columns predict it, then each column's prediction (block chunks, then the
-merger). --silent: no window (e.g. for timing). Closing the window keeps training.
+streams every training prediction (StreamDisplay): each step's clips as a grid, one cell per clip, all
+playing their scored windows in frame order, spread evenly until the next step's arrive. Each cell, left to
+right: the current frame (copy's prediction), the actual next frame, the next frame pooled as the block
+columns predict it, then each column's prediction (block chunks, then the merger). --silent: no window (e.g. for timing). Closing the window keeps training.
 
 Every --log-every steps: train loss, per column the prediction error over copy's (below 1 = better than
 copy), energy's forced share, and the same on held-out clips (the test split, fixed sample). See
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -39,9 +40,10 @@ EVAL_BATCH = 16
 
 
 def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int]) -> np.ndarray:
-    """Every scored window of the step as one image row each (see the module docstring), clip by clip in frame
-    order: (clips x scored windows, frame, width, 3) uint8 BGR (OpenCV's order, which displayarray shows), each
-    tile frame x frame (pooled predictions repeated to full size; zoom in the window)."""
+    """The step's scored windows in frame order, one grid image each: every clip trained on in the step is one
+    cell (a row of tiles, see the module docstring), all clips playing together. (scored windows, height,
+    width, 3) uint8 BGR (OpenCV's order, which displayarray shows); each tile frame x frame (pooled predictions
+    repeated to full size; zoom in the window)."""
     s = spec
     b, n = keep[0].shape[:2]
     cur = clips[:, s.temporal - 1:s.temporal - 1 + n].reshape(b * n, 3, s.frame, s.frame)
@@ -52,7 +54,16 @@ def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int]) -> np.
     row = []
     for t in tiles:
         row += [F.interpolate(t.float(), size=(s.frame, s.frame), mode="nearest"), gap]
-    img = ((torch.cat(row[:-1], -1).clamp(-1, 1) + 1) * 127.5).round().byte()
+    panel = torch.cat(row[:-1], -1)  # (b * n, 3, frame, width): clip-major, then window
+    # grid: cols x rows cells, a 2-pixel gap right of and below each cell (dropped at the outer edge)
+    cols = math.ceil(math.sqrt(b))
+    rows = math.ceil(b / cols)
+    h, w = panel.shape[-2:]
+    cells = F.pad(panel.reshape(b, n, 3, h, w), (0, 2, 0, 2))
+    cells = torch.cat([cells, cells.new_zeros(rows * cols - b, *cells.shape[1:])])
+    grid = cells.reshape(rows, cols, n, 3, h + 2, w + 2).permute(2, 3, 0, 4, 1, 5)
+    grid = grid.reshape(n, 3, rows * (h + 2), cols * (w + 2))[:, :, :-2, :-2]
+    img = ((grid.clamp(-1, 1) + 1) * 127.5).round().byte()
     return img.flip(1).permute(0, 2, 3, 1).contiguous().cpu().numpy()
 
 
