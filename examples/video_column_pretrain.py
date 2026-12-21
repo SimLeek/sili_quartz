@@ -46,6 +46,9 @@ def main() -> None:
                     help="with --energy-sgd: two backwards (task, then energy) or one with both cotangents")
     ap.add_argument("--input-member", action="store_true",
                     help="the current frame counts as one more member of every column's average")
+    ap.add_argument("--input-skip", action="store_true",
+                    help="the current frame is added to every column's average (prediction = copy + average)")
+    ap.add_argument("--spec", default="{}", help="EncoderSpec overrides, JSON (e.g. a wider model, larger groups)")
     ap.add_argument("--energy-parts", default="all",
                     help="energy gradients added in the backward: all, none, or a comma list of sp, wake, kl")
     ap.add_argument("--data", type=Path, default=None)
@@ -66,10 +69,12 @@ def main() -> None:
     assert a.steps or a.seconds, "--steps or --seconds"
     torch.manual_seed(a.seed)
     rng, eval_rng = np.random.default_rng(a.seed), np.random.default_rng(12345)
-    spec = EncoderSpec()
+    spec = EncoderSpec(**json.loads(a.spec))
+    spec.check()
     enc = ColumnEncoder(spec, a.init, a.seed, energy=not a.no_energy, dose=a.dose, stagger=a.stagger,
                        local_wake=a.local_wake, wake_resample=a.wake_resample,
-                       wake_per_token=a.wake_per_token, input_member=a.input_member).to(a.device)
+                       wake_per_token=a.wake_per_token, input_member=a.input_member,
+                       input_skip=a.input_skip).to(a.device)
     if enc.energy is not None and a.energy_sgd > 0 and a.energy_backward == "paired":
         enc.energy.record_injections = True
     if enc.energy is not None and a.energy_parts != "all":
@@ -152,7 +157,7 @@ def main() -> None:
             if not np.isfinite(float(loss)):
                 break
     if a.save:
-        torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member,
+        torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member, "input_skip": a.input_skip,
                     "state": enc.model.state_dict(),
                     "step": step}, a.save)
 

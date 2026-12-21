@@ -127,3 +127,14 @@ def test_input_member_zero_init_predicts_copy_over_k():
     cur = torch.stack([clips[:, i + s.temporal - 1] for i in range(wins)], 1).reshape(-1, 3, s.frame, s.frame)
     torch.testing.assert_close(cols[0], patch_targets(cur, s, s.patch) / (s.chunk + 1))
     torch.testing.assert_close(cols[-1], patch_targets(cur, s, s.patch * s.merge) / 2)
+
+
+def test_input_skip_zero_init_predicts_copy():
+    s = EncoderSpec()
+    enc = ColumnEncoder(s, "zero", energy=False, input_skip=True)
+    clips = torch.rand(1, 3, 3, s.frame, s.frame) * 2 - 1
+    _, cols = enc(clips)
+    wins = 3 - s.temporal + 1
+    cur = torch.stack([clips[:, i + s.temporal - 1] for i in range(wins)], 1).reshape(-1, 3, s.frame, s.frame)
+    torch.testing.assert_close(cols[0], patch_targets(cur, s, s.patch))
+    torch.testing.assert_close(cols[-1], patch_targets(cur, s, s.patch * s.merge))

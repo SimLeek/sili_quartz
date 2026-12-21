@@ -13,7 +13,8 @@ has a trivial minimiser), and several neurons carry each value (laws 3-5: one ne
 copy neuron). The loss is weighted by how much each token changed between the frames (laws 9-10), plus a
 floor. Copy (the current frame, pooled the same way) is the baseline. input_member: that current frame,
 pooled the same way, counts as one more member of every column's average, beside the chunk's blocks (the
-merger column: beside the merger).
+merger column: beside the merger). input_skip: that frame is added to every column's average instead (a
+skip: prediction = copy + average).
 
 Token order follows the Qwen processor: (t, h / merge, w / merge, merge, merge), so the merger's 2 x 2 groups
 are 4 consecutive tokens and the model's position ids and interpolation apply unchanged.
@@ -278,10 +279,11 @@ class ColumnEncoder(nn.Module):
 
     def __init__(self, spec: EncoderSpec, init: str, seed: int = 0, energy: bool = True, dose: float = 0.33,
                  stagger: bool = False, local_wake: bool = False, wake_resample: bool = False,
-                 wake_per_token: bool = False, input_member: bool = False):
+                 wake_per_token: bool = False, input_member: bool = False, input_skip: bool = False):
         super().__init__()
         self.spec, self.init, self.stagger, self._staggered = spec, init, stagger, False
-        self.input_member = input_member
+        assert not (input_member and input_skip), "one way to add the input"
+        self.input_member, self.input_skip = input_member, input_skip
         self.model = build_encoder(spec, init, seed)
         self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
                                      wake_per_token=wake_per_token) if energy else None)
@@ -314,6 +316,13 @@ class ColumnEncoder(nn.Module):
             cols.append(avg.reshape(avg.shape[0], s.values, s.group).mean(-1))
         g_out = s.out // s.values
         cols.append(merged.reshape(merged.shape[0], s.values, g_out).mean(-1))
+        if self.input_skip:
+            # the input added to every column's average: a silent column predicts copy exactly, so the
+            # blocks only carry the change
+            cur = win[:, :, s.temporal - 1].reshape(b * wins, 3, s.frame, s.frame)
+            inp = patch_targets(cur, s, s.patch)
+            cols[:-1] = [col + inp for col in cols[:-1]]
+            cols[-1] = cols[-1] + patch_targets(cur, s, s.patch * s.merge)
         if self.input_member:
             # the input is one more member of every column's average: the window's last frame, pooled like
             # the target, on each of the value's neurons (so a column whose blocks output 0 predicts copy / k)
