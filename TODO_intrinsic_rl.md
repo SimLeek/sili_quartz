@@ -659,6 +659,12 @@ as much about the world as possible (often the same as becoming as competent as 
     press for one step, e = 0);
   - fire at the normal rate until the energy drains back to the setpoint (no one-shot reset; untried);
   - repeated firing / a long hold (untried).
+- **Drop the Minecraft-only hooks (user, 2026-12-20):** `tools/probes/menu_share.py` (the HUD test,
+  `in_world`) and what uses it: the actor's `--inject-key T` chat-trap clock, `tools/behavior_stats.py`'s
+  in-world filter (health card), `agency_probe.py` and `state_neighbors.py`'s frame filters, its
+  `tools/report.py` entry; plus the system prompt (`MINECRAFT_RULES`, `MINECRAFT_KEYS`) and key vocabulary.
+  To history once the new world's launcher replaces them; the probes need the new world's own notion of
+  "in play" (or none) instead.
 - **Use `energy_scan.ScanEnergy` (user, 2026-12-20), this PR and after:** the version tested in
   EnergyWrapper (same code as `energywrap/scan_energy.py`) and the only one with self-set setpoints.
   Note `ScanSite.rate_tau` is None (off) by default here: set it (1e3 tokens, bounds [0.1, 10]) and keep
