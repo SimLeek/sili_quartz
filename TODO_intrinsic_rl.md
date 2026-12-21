@@ -689,6 +689,9 @@ as much about the world as possible (often the same as becoming as competent as 
   - Image tokens: each encoder column (averaged across its layers / stages) predicts the next frame's
     input at its own x,y position (as `PerTokenTether.step_slots` does now for 2x2 cells), not the next
     token to the right. Text tokens, if any: next token to the right.
+  - Several neurons per predicted value: each predicted next-input float is the average of a group of
+    neurons (as `PerTokenTether`'s col_size > 1), never one neuron. One neuron per value just averages
+    and becomes a copy-input neuron, wasting memory and compute; a group leaves single neurons free.
   - What a column predicts depends on how much it compresses: a 16x16x3 patch into 768 values is no
     compression (predict the patch); into 128, predict a downscaled patch; a multi-stage convolution
     predicts one downscaled image per stage. Spread the colour channels over each layer's width (R/G/B
@@ -717,9 +720,8 @@ as much about the world as possible (often the same as becoming as competent as 
   1. no projection: predict the full group state (per-dimension standardized by running variance)
      through a rank-64 linear map; the bottleneck is learned (it keeps the predictable directions) and
      the target stays fixed, so no collapse and no fake progress;
-  2. a fresh random projection every step (a sketch of the full error, unbiased in expectation; nothing
-     fixed to satisfy);
-  3. online PCA (Oja / GHA) of the state, slow; restart the ProgressMeter baseline when it moves.
+  2. online PCA (Oja / GHA) of the state, slow; restart the ProgressMeter baseline when it moves.
+  Dropped (user): a fresh random projection every step, too much randomness to learn against.
   Not a projection trained on the prediction error: it can shrink the target, and the falling error
   reads as learning progress (paid reward for collapse). Bend: extend `bend_proofs/learning_progress` to a
   moving target to check which arms can be farmed.
