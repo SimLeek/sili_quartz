@@ -257,6 +257,9 @@ class ScanSite:
     # the self-set setpoints' normalisation. Exploration noise stays as is (capped at 0.001 at any usual
     # dose). None = 1. Must stay > 0.
     mean_mult: Tensor | None = None
+    # with ScanEnergy.wake_local: the parameters this site's wake gradient trains (e.g. the weight and bias of
+    # the linear layer feeding the activation); the wake's backward stops at them, earlier layers get nothing
+    local: list[Tensor] | None = None
 
 
 class ScanEnergy:
@@ -310,6 +313,11 @@ class ScanEnergy:
         # mean task loss grows with the batch: with many rows (e.g. one per image position) it swamps the task.
         self.wake_per_token = False
         self.wake_signs: list[Tensor | None] = [None] * len(sites)
+        # wake_local: the wake gradient is not added in the backward; each call's (site, input, wake gradient)
+        # goes to wake_pending, and local_wake_grads() backpropagates it to the site's `local` parameters only
+        # (a local rule: no wake gradient through every earlier layer). Setpoint and KL are unchanged.
+        self.wake_local = False
+        self.wake_pending: list[tuple[int, Tensor, Tensor]] = []
         self.aux_terms: list[Tensor] = []
         # share_stats[site]: the setpoint's share |sp| / (|sp| + |g|) of the gradient at the site in this
         # step's backwards, g = everything else arriving there (setpoint_shares() reads them). Under Adam
@@ -409,6 +417,7 @@ class ScanEnergy:
         self.aux_terms = []  # also drops terms a checkpointed recompute added during the last backward
         self.kl_terms = []
         self.share_stats = {}
+        self.wake_pending = []
         self.step_seed = seed
         self.snapshots = [None] * len(self.sites)
         if at_rest:
@@ -518,6 +527,10 @@ class ScanEnergy:
                     wake_g = w_size * fired.float() * signs
                 else:
                     wake_g = w_size * fired.float() * self.wake_signs[i]
+                if self.wake_local:
+                    assert site.local, f"wake_local: site {i} has no local parameters (ScanSite.local)"
+                    self.wake_pending.append((i, x, wake_g))
+                    wake_g = x.new_zeros(0, dtype=torch.float32)
             if sp_g.numel() or wake_g.numel():
                 x = self._add_grad(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), i)
         else:
@@ -576,6 +589,22 @@ class ScanEnergy:
                 self.trace[i] = hit.float().mean(-1).detach()
         out = out.reshape(t, b, n).transpose(0, 1)
         return out[:, 0] if one_step else out
+
+    def local_wake_grads(self, params: list[Tensor]) -> list[Tensor | None]:
+        """wake_local: the wake gradients recorded since the last call, each backpropagated to its site's
+        `local` parameters only, summed per parameter; aligned with params (None where none). Keeps the graph
+        (retain_graph): call after the forward, before the step's other backwards. Clears the record."""
+        pending, self.wake_pending = self.wake_pending, []
+        index = {id(p): k for k, p in enumerate(params)}
+        out: list[Tensor | None] = [None] * len(params)
+        for i, x, g in pending:
+            local = self.sites[i].local
+            grads = torch.autograd.grad(x, local, g.to(x.dtype), retain_graph=True, allow_unused=True)
+            for p, gp in zip(local, grads):
+                k = index.get(id(p))
+                if gp is not None and k is not None:
+                    out[k] = gp if out[k] is None else out[k] + gp
+        return out
 
     def _add_grad(self, x: Tensor, sp: Tensor, wake: Tensor, kl: Tensor, i: int) -> Tensor:
         if not self.record_injections:

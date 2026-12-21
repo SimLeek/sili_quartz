@@ -6,7 +6,7 @@ import torch.nn.functional as F
 pytest.importorskip("transformers.models.qwen3_5")
 
 from sili_quartz.vision.column_encoder import (ColumnEncoder, EncoderSpec, activation_mean_gelu_tanh,  # noqa: E402
-                                               column_loss, patch_targets, patchify)
+                                               column_loss, patch_targets, patchify, tokens_to_image)
 from sili_quartz.vision.video_data import moving_squares  # noqa: E402
 
 
@@ -16,6 +16,22 @@ def test_targets_line_up_with_patchify_tokens():
     tok = patchify(frames, s).reshape(-1, 3, s.temporal, s.patch, s.patch)
     pooled = F.avg_pool2d(tok[:, :, -1], s.patch // s.out_px).reshape(tok.shape[0], -1)  # last frame, per token
     torch.testing.assert_close(patch_targets(frames[:, -1], s, s.patch), pooled)
+
+
+def test_tokens_to_image_inverts_patch_targets():
+    s = EncoderSpec()
+    frame = torch.randn(2, 3, s.frame, s.frame)
+    for region in (s.patch, s.patch * s.merge):
+        img = tokens_to_image(patch_targets(frame, s, region), s, region)
+        torch.testing.assert_close(img, F.avg_pool2d(frame, region // s.out_px))
+
+
+def test_column_averages_depth_then_groups_with_members():
+    from sili_quartz.columns import column
+    a, b, m = torch.randn(5, 8), torch.randn(5, 8), torch.randn(5, 2)
+    want = ((a + b) / 2).reshape(5, 2, 4).mean(-1)
+    torch.testing.assert_close(column([a, b], 4), want)
+    torch.testing.assert_close(column([a, b], 4, [m]), (want * 2 + m) / 3)
 
 
 def test_merger_targets_follow_merge_groups():
@@ -70,12 +86,19 @@ def test_local_wake_trains_the_fired_neurons_input_weights_in_a_zero_init_net():
     enc = ColumnEncoder(s, "zero", energy=True, dose=1.0, local_wake=True)
     rng = np.random.default_rng(0)
     fc1 = enc.model.blocks[0].mlp.linear_fc1.bias  # its input (LayerNorm of a zero stream) is 0 at first: bias only
+    params = list(enc.parameters())
+    total = torch.zeros_like(fc1)
     for _ in range(60):
         loss, _ = column_loss(enc, moving_squares(1, 6, s.frame, rng, "cpu"))
+        for p, g in zip(params, enc.energy.local_wake_grads(params)):
+            if g is not None:
+                assert any(p is w for blk in enc.model.blocks for w in (blk.mlp.linear_fc1.weight, blk.mlp.linear_fc1.bias)) \
+                    or p is enc.model.merger.linear_fc1.weight or p is enc.model.merger.linear_fc1.bias
+                if p is fc1:
+                    total += g
         loss.backward()
-        for w in enc.energy.wrappers:
-            w.wake_terms = []
-    assert fc1.grad is not None and float(fc1.grad.abs().max()) > 0
+    assert fc1.grad is None or float(fc1.grad.abs().max()) == 0  # the task's backward gives fc1 nothing
+    assert float(total.abs().max()) > 0  # the local wake does, and only to fc1 layers
 
 
 def _energy_grads(enc, clips, params, paired: bool):
@@ -98,7 +121,7 @@ def _energy_grads(enc, clips, params, paired: bool):
 def test_paired_backward_matches_two_backwards():
     s = EncoderSpec()
     torch.manual_seed(0)
-    enc = ColumnEncoder(s, "random", seed=0, energy=True, wake_resample=True, wake_per_token=True)
+    enc = ColumnEncoder(s, "random", seed=0, energy=True)
     clips = torch.rand(2, 4, 3, s.frame, s.frame) * 2 - 1
     for _ in range(3):  # let the states and setpoints move off rest
         column_loss(enc, clips)

@@ -2,7 +2,12 @@
 
     python examples/video_column_pretrain.py --out RUN.jsonl --init zero|random [--no-energy]
         [--data ~/datasets/ucf101/prep_64_10fps --split 1 | --synthetic] [--steps N] [--seconds S]
-        [--batch 16] [--length 6] [--lr 1e-3] [--seed 0] [--save RUN.pt]
+        [--batch 16] [--length 6] [--lr 1e-3] [--seed 0] [--save RUN.pt] [--silent]
+
+A displayarray window (moderngl branch: pip install "git+https://github.com/SimLeek/displayarray@moderngl")
+shows one training clip's prediction while it trains, left to right: the current frame (copy's prediction),
+the actual next frame, the next frame pooled as the block columns predict it, then each column's prediction
+(block chunks, then the merger). --silent: no window (e.g. for timing). Closing the window keeps training.
 
 Every --log-every steps: train loss, per column the prediction error over copy's (below 1 = better than
 copy), energy's forced share, and the same on held-out clips (the test split, fixed sample). See
@@ -19,12 +24,31 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sili_quartz.energy.energy_scan import paired_backward  # noqa: E402
-from sili_quartz.vision.column_encoder import ColumnEncoder, EncoderSpec, clear_energy_logs, column_loss  # noqa: E402
+from sili_quartz.vision.column_encoder import (ColumnEncoder, EncoderSpec, clear_energy_logs, column_loss,  # noqa: E402
+                                               patch_targets, tokens_to_image)
 from sili_quartz.vision.video_data import VideoSplit, moving_squares  # noqa: E402
+
+
+def prediction_panel(clips, keep, spec: EncoderSpec, regions: list[int]) -> np.ndarray:
+    """Clip 0's last scored window as one image row (see the module docstring), uint8 BGR (OpenCV's order,
+    which displayarray shows), each tile frame x frame (pooled predictions repeated to full size; zoom in the
+    window)."""
+    s = spec
+    j = keep[0].shape[1] - 1
+    cur, nxt = clips[0, s.temporal - 1 + j], clips[0, s.temporal + j]
+    tiles = [cur, nxt, tokens_to_image(patch_targets(nxt[None], s, s.patch), s, s.patch)[0]]
+    tiles += [tokens_to_image(k[0, j], s, r)[0] for k, r in zip(keep, regions)]
+    gap = torch.zeros(3, s.frame, 2, device=clips.device)
+    row = []
+    for t in tiles:
+        row += [F.interpolate(t[None].float(), size=(s.frame, s.frame), mode="nearest")[0], gap]
+    img = ((torch.cat(row[:-1], -1).clamp(-1, 1) + 1) * 127.5).round().byte()
+    return img.flip(0).permute(1, 2, 0).contiguous().cpu().numpy()
 
 
 def main() -> None:
@@ -34,9 +58,11 @@ def main() -> None:
     ap.add_argument("--no-energy", action="store_true")
     ap.add_argument("--dose", type=float, default=0.33)
     ap.add_argument("--stagger", action="store_true", help="energy states start uniform in [0, 2)")
-    ap.add_argument("--wake-resample", action="store_true", help="a fresh random wake sign at every fire")
-    ap.add_argument("--wake-per-token", action="store_true",
-                    help="the wake gradient divided by the call's token count, as the setpoint error is")
+    ap.add_argument("--fixed-wake-signs", dest="wake_resample", action="store_false",
+                    help="one wake sign per neuron for the whole run (default: a fresh random sign at every fire)")
+    ap.add_argument("--wake-per-entry", dest="wake_per_token", action="store_false",
+                    help="the wake gradient per entry (default: divided by the call's token count, as the "
+                         "setpoint error is)")
     ap.add_argument("--local-wake", action="store_true",
                     help="the wake gradient on the fired neuron's own input weights only (not backpropagated)")
     ap.add_argument("--energy-sgd", type=float, default=0.0,
@@ -72,6 +98,8 @@ def main() -> None:
     ap.add_argument("--eval-clips", type=int, default=64, help="held-out clips per evaluation (in batches of --batch)")
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--silent", action="store_true", help="no prediction window")
+    ap.add_argument("--show-every", type=int, default=1, help="steps between window updates")
     a = ap.parse_args()
     if a.input_skip:
         a.input_member = False
@@ -106,14 +134,27 @@ def main() -> None:
     log = open(a.out, "w")
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "spec": vars(spec),
                           "params": sum(p.numel() for p in enc.parameters())}) + "\n")
+    shown = None
+    if not a.silent:
+        from displayarray import display  # moderngl branch; needs a display (pass --silent without one)
+        shown = display()
     t0, step = time.time(), 0
     while (not a.steps or step < a.steps) and (not a.seconds or time.time() - t0 < a.seconds):
         clips = draw(rng, a.batch)
         clear_energy_logs(enc.energy)
-        loss, stats = column_loss(enc, clips, floor=a.floor, weight_from=a.weight_from)
+        keep = [] if not a.silent and step % a.show_every == 0 else None
+        loss, stats = column_loss(enc, clips, floor=a.floor, weight_from=a.weight_from, keep=keep)
+        if keep is not None:
+            img = prediction_panel(clips, keep, spec, enc.regions)
+            if not shown.exited():
+                shown.update(img, "prediction")
+        # local wake (--local-wake): the wake gradient on each fired neuron's own fc1 only, energy's like the rest
+        local = (enc.energy.local_wake_grads(params) if enc.energy is not None and enc.energy.wake_local
+                 else [None] * len(params))
         opt.zero_grad(set_to_none=True)
         if a.energy_sgd > 0 and enc.energy is not None and a.energy_backward == "paired":
             task, e_grads = paired_backward(loss, enc.energy, params)
+            e_grads = _add(e_grads, local)
             for p, g in zip(params, task):
                 p.grad = g
             gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
@@ -130,7 +171,7 @@ def main() -> None:
                 p.grad = None
             enc.energy.inject = True
             (loss * 0.0).backward()  # zero task gradient: only energy's injections (setpoint, KL, wake) flow
-            e_grads = [p.grad for p in params]
+            e_grads = _add([p.grad for p in params], local)
             for p, g in zip(params, task):
                 p.grad = g
             gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
@@ -141,7 +182,10 @@ def main() -> None:
                         p.add_(g, alpha=-a.energy_sgd)
         else:
             loss.backward()
-            gn = float(torch.nn.utils.clip_grad_norm_(enc.parameters(), 1.0))
+            for p, g in zip(params, local):
+                if g is not None:
+                    p.grad = g if p.grad is None else p.grad + g
+            gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
             opt.step()
         step += 1
         if step % a.log_every == 0 or step == 1:
@@ -166,10 +210,16 @@ def main() -> None:
             print(json.dumps(row), flush=True)
             if not np.isfinite(float(loss)):
                 break
+    if shown is not None:
+        shown.end()
     if a.save:
         torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member, "input_skip": a.input_skip,
                     "state": enc.model.state_dict(),
                     "step": step}, a.save)
+
+
+def _add(grads: list, more: list) -> list:
+    return [g if m is None else (m if g is None else g + m) for g, m in zip(grads, more)]
 
 
 if __name__ == "__main__":
