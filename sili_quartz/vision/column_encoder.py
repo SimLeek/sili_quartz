@@ -187,6 +187,21 @@ def one_call_attention_(model: nn.Module, tokens_per_image: int) -> None:
         blk.attn.forward = types.MethodType(_one_call_attention_forward, blk.attn)
 
 
+def _linear_patch_embed_forward(self, hidden_states: Tensor) -> Tensor:
+    """Qwen3_5VisionPatchEmbed.forward as a linear layer: the Conv3d's kernel equals its stride, so each token
+    (channels, frames, y, x flattened, the conv weight's order) is one dot product per output: the same weights."""
+    w = self.proj.weight
+    return F.linear(hidden_states.to(w.dtype).reshape(-1, w[0].numel()), w.reshape(w.shape[0], -1), self.proj.bias)
+
+
+def linear_patch_embed_(model: nn.Module) -> None:
+    """For older GPUs (e.g. the P40): cuDNN's weight gradient for the patch embedding's Conv3d (kernel =
+    stride) took 10.6 ms a step at batch 16, 20% of the GPU time; as a linear layer it is an ordinary matrix
+    multiply. Replaces the forward in place; weights and state_dict keys are unchanged. Elsewhere keep
+    transformers' version (patch_embed "conv")."""
+    model.patch_embed.forward = types.MethodType(_linear_patch_embed_forward, model.patch_embed)
+
+
 # --- tokens -------------------------------------------------------------------------------------------------
 
 
@@ -310,9 +325,11 @@ class ColumnEncoder(nn.Module):
     def __init__(self, spec: EncoderSpec, init: str, seed: int = 0, energy: bool = True, dose: float = 0.33,
                  stagger: bool = False, local_wake: bool = False, wake_resample: bool = True,
                  wake_per_token: bool = True, input_member: bool = True, input_skip: bool = False,
-                 attention: str = "per_image"):
+                 attention: str = "per_image", patch_embed: str = "conv"):
         """attention: "per_image" transformers' vision attention (the normal version); "one_call" one sdpa
-        call for every image, for GPUs without flash attention (one_call_attention_)."""
+        call for every image, for GPUs without flash attention (one_call_attention_). patch_embed: "conv"
+        transformers' Conv3d (the normal version); "linear" the same weights as a linear layer, for older GPUs
+        (linear_patch_embed_)."""
         super().__init__()
         self.spec, self.init, self.stagger, self._staggered = spec, init, stagger, False
         assert not (input_member and input_skip), "one way to add the input: input_skip needs input_member False"
@@ -322,6 +339,10 @@ class ColumnEncoder(nn.Module):
         self.attention = attention
         if attention == "one_call":
             one_call_attention_(self.model, spec.grid ** 2)
+        assert patch_embed in ("conv", "linear"), patch_embed
+        self.patch_embed = patch_embed
+        if patch_embed == "linear":
+            linear_patch_embed_(self.model)
         self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
                                      wake_per_token=wake_per_token) if energy else None)
         self.columns = DepthColumns(self.model.blocks, spec.chunk, spec.group)

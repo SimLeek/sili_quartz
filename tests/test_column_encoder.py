@@ -163,19 +163,22 @@ def test_input_skip_zero_init_predicts_copy():
     torch.testing.assert_close(cols[-1], patch_targets(cur, s, s.patch * s.merge))
 
 
-def test_one_call_attention_matches_per_image():
+def test_old_gpu_paths_match_transformers_versions():
+    # one_call attention and the linear patch embedding against transformers' per-image attention and Conv3d;
+    # float64, so a mismatch is not hidden in float32 summation-order roundoff (gradients reach ~300 here)
     s = EncoderSpec()
-    clips = torch.rand(2, 4, 3, s.frame, s.frame) * 2 - 1
+    clips = (torch.rand(2, 4, 3, s.frame, s.frame) * 2 - 1).double()
     outs = []
-    for attention in ("per_image", "one_call"):
-        enc = ColumnEncoder(s, "random", seed=3, energy=False, attention=attention)
+    for attention, patch_embed in (("per_image", "conv"), ("one_call", "linear")):
+        enc = ColumnEncoder(s, "random", seed=3, energy=False, attention=attention, patch_embed=patch_embed).double()
         merged, cols = enc(clips)
         (merged.pow(2).sum() + sum(c.pow(2).sum() for c in cols)).backward()
         outs.append((merged.detach(), [c.detach() for c in cols], enc.model.blocks[0].attn.qkv.weight.grad.clone(),
-                     sorted(enc.model.state_dict())))
-    (m0, c0, g0, k0), (m1, c1, g1, k1) = outs
-    torch.testing.assert_close(m1, m0, rtol=1e-4, atol=1e-5)
+                     sorted(enc.model.state_dict()), enc.model.patch_embed.proj.weight.grad.clone()))
+    (m0, c0, g0, k0, p0), (m1, c1, g1, k1, p1) = outs
+    torch.testing.assert_close(p1, p0, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(m1, m0, rtol=1e-10, atol=1e-10)
     for a, b in zip(c0, c1):
-        torch.testing.assert_close(b, a, rtol=1e-4, atol=1e-5)
-    torch.testing.assert_close(g1, g0, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(b, a, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(g1, g0, rtol=1e-10, atol=1e-10)
     assert k0 == k1  # same weights, same checkpoint keys

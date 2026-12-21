@@ -98,9 +98,10 @@ def main() -> None:
     ap.add_argument("--eval-clips", type=int, default=64, help="held-out clips per evaluation (in batches of --batch)")
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--attention", choices=("auto", "per_image", "one_call"), default="auto",
-                    help="per_image: transformers' vision attention (normal); one_call: one sdpa call for all "
-                         "images, for GPUs without flash attention; auto: one_call below compute capability 8.0")
+    ap.add_argument("--old-gpu", choices=("auto", "on", "off"), default="auto",
+                    help="on: the older-GPU paths (attention in one sdpa call for all images, the patch "
+                         "embedding as a linear layer); off: transformers' own versions (preferred on newer "
+                         "GPUs); auto: on below compute capability 8.0 (e.g. the P40)")
     ap.add_argument("--silent", action="store_true", help="no prediction window")
     ap.add_argument("--show-every", type=int, default=1, help="steps between window updates")
     a = ap.parse_args()
@@ -110,15 +111,16 @@ def main() -> None:
     assert a.steps or a.seconds, "--steps or --seconds"
     torch.manual_seed(a.seed)
     rng, eval_rng = np.random.default_rng(a.seed), np.random.default_rng(12345)
-    if a.attention == "auto":
+    if a.old_gpu == "auto":
         old = a.device.startswith("cuda") and torch.cuda.get_device_capability(a.device) < (8, 0)
-        a.attention = "one_call" if old else "per_image"
+        a.old_gpu = "on" if old else "off"
     spec = EncoderSpec(**json.loads(a.spec))
     spec.check()
     enc = ColumnEncoder(spec, a.init, a.seed, energy=not a.no_energy, dose=a.dose, stagger=a.stagger,
                        local_wake=a.local_wake, wake_resample=a.wake_resample,
                        wake_per_token=a.wake_per_token, input_member=a.input_member,
-                       input_skip=a.input_skip, attention=a.attention).to(a.device)
+                       input_skip=a.input_skip, attention="one_call" if a.old_gpu == "on" else "per_image",
+                       patch_embed="linear" if a.old_gpu == "on" else "conv").to(a.device)
     if enc.energy is not None and a.energy_sgd > 0 and a.energy_backward == "paired":
         enc.energy.record_injections = True
     if enc.energy is not None and a.energy_parts != "all":
