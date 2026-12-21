@@ -4,7 +4,15 @@ Open work first. Finished items keep a one-line entry here and their full
 record under [Done](#done) at the bottom; results live in `docs/results/`.
 
 ## 0. Working agreements
+- Intrinsic RL (track A: input prediction, energy, critics, controllers, evaluation)
+  has its own todo: [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md). Before merging PR #8:
+  [MERGE_PLAN.md](MERGE_PLAN.md).
 - `main` is branch-protected: work on branches, open PRs, the user merges.
+- Read [docs/UNUSUAL.md](docs/UNUSUAL.md) before proposing a mechanism, loss,
+  guard, probe or optimizer: it lists where this project departs from standard
+  practice and the old default each choice replaces. When an approach here is
+  validated or overturned, update it in the same PR. New approaches are easy
+  to drift away from back toward familiar older research.
 - Every model family and every implementation of it lives side by side in
   `sili_quartz/models/`, so the torch and sili versions sit next to each other:
 
@@ -109,7 +117,7 @@ even a small dose of neuron energy RL in the model that *generates* the data
 (per-neuron temperature, not token temperature) stops the collapse.
 Not stochastic annealing: that rescues the optimizer state in self-training.
 
-1. **Torch energy: done (PR #6, `sili_quartz/energy.py`, parity-tested).** Port sili's `EnergyDynamics` (sili__new `sili/energy.py`;
+1. **Torch energy: done (PR #6, `sili_quartz/energy/energy.py`, parity-tested).** Port sili's `EnergyDynamics` (sili__new `sili/energy.py`;
    the older torch version is behind it). Mostly a library rename sili → torch.
    The one real difference: sili's `abs` backward has slope 1 at exactly 0
    (`sili/cpu.py` `abs_backward`, so neurons can wake from zero), torch's has 0.
@@ -149,54 +157,16 @@ The generational pilot (`examples/model_collapse.py`) comes before the dialogue.
    n + k rounds (k a fixed budget) at some dose, structure kept. Seeds = same
    program run N times. Results to `docs/results/`, ledger row.
 
-## 2d. Minimal energy controller (before sleep, user 2026-11-22)
-A fixed energy dose is wrong most of the time: raise it to try new things and
-to learn new things, lower it to focus and get accurate output. Build the
-smallest controller that sets the dose, working before 3 and 4.
-- **Signals measured so far** ([energy vs loops](docs/results/2026-11-22-energy-vs-loops.md)):
-  - repetition / low surprise: energy switches off 2 to 13x more neurons on a
-    loop than on real text, a free "bored" signal → raise the dose;
-  - high surprise / incoherence → lower it;
-  - an external reward present → lower it (energy RL added nothing on
-    dense-reward MQAR);
-  - amortized health: dormant fraction, rank collapse, branching ratio
-    (`BranchingRatioTracker` can already set energy's density per call) →
-    raise it while learning.
-- **First test:** the loop test with a surprise-targeting dose, against fixed
-  doses and against Mirostat (Basu et al., ICLR 2021), which targets surprise
-  through token temperature: the strongest temperature-style baseline.
-- **Then:** the collapse loop (2c) with the controller in place of a fixed cost.
-- **Why a controller, from the collapse sweep (user, 2026-11-23,
-  [site sweep](docs/results/2026-11-23-collapse-site-sweep.md)):**
-  - With no outside data, greedy + MLP/attention energy at a fixed dose holds test
-    perplexity at 75 → 78.5 from g5 to g10 (4/4 seeds), against greedy's 2025
-    and matched noise's 2294. It does this with almost no tuning. The plateau
-    is the signal: energy is useful while awake, especially when outside
-    training data is not available.
-  - Its free-running output stays loopy (distinct-3 0.086). The reading: low
-    complexity is energy's "comfortable" phase before learning. That phase
-    should end *within one training run*, not over generations, and a fixed
-    dose cannot end it. That is what the controller is for.
-  - The training loss falls to 0.008 at a fixed dose, against greedy's 0.074.
-    Energy should keep a noise floor; lowering that floor once the model
-    predicts well enough should let it learn more.
-- **Scope:** a controller for practically all neurons, not just the MLP and
-  attention sites. Open: how much of it is a simple program and how much an
-  AI (learned, e.g. the actor-critic idea).
-- **Where it should matter most:**
-  - RL with very sparse rewards;
-  - stuck training even with next-input prediction. energy_rl was designed to
-    break stable attractors and zero-init deadlocks (all-zero RNN synapses with
-    all flow into one line trained once energy was on).
-- **Test within one run:** the controller should take free distinct-3 up
-  during a run while keeping the plateau, against the fixed dose.
-- **When this lands, check whether 6 (energy for RL task solving) belongs
-  inside it.** Note the two are different "energies": 2c/2d is sili's
-  per-neuron homeostatic energy; the Energy-Based Reasoners paper means a
-  learned scalar over reasoning states, minimized by looping. That scalar may
-  still be a useful signal for the controller (converged → focus).
+## 2d. Minimal energy controller (before sleep, user 2026-11-22) → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md)
 
 ## 3. Stochastic annealing + health pass: "sleep"
+- **Sleep re-normalizes the optimizer state, so it should let the policy,
+  prediction and energy terms share one optimizer again (user 2026-12-01).**
+  For now the predictor and energy's setpoint error get their own update
+  (`--lr-tether`: a second AdamW, or the policy Adam's second moment), because
+  with one Adam a well-trained term leaves the shared state unable to train the
+  others. A sleep pass that renormalizes that state removes the reason; test
+  folding the three back into one optimizer once sleep exists.
 - **Sleep window (≤ 8 h/day, once a day) = annealing + health passes that
   improve the optimizer state.** Sparse backprop runs during BOTH wake and
   sleep. fp4-fix is a separate, later thing (only once we are at fp4). So the
@@ -231,7 +201,7 @@ auxiliary-loss-free MoE load balancing (a per-expert bias, nudged by load).
   deferred. Plain top-k + penalty is still biased: each row learns at a rate
   set by how often it is picked, which the penalty only evens out.
 - **The same mechanism as energy:** it is EnergyDynamics' activation cost applied
-  to *being selected*. The torch port (`sili_quartz/energy.py`) may drive it as is.
+  to *being selected*. The torch port (`sili_quartz/energy/energy.py`) may drive it as is.
 
 **Test:** the e-BPTT credit sweep with two added arms, (1) |G| top-k + penalty
 and (2) penalty-shaped sampling divided by p, against noise p = .25, |G| top-k
@@ -241,7 +211,27 @@ small MQAR recurrent transformer models.
   more steps / seeds at gap 64; larger d for the wall-time saving; K-side
   Jacobian.
 
+## 3b. Catastrophic forgetting test (before or with the HDD work; user, 2026-12-08)
+The HEXACO probe showed the language head drifting under Minecraft training (digit answers in the
+game context 0.985 -> 0.02-0.10; docs/results/2026-12-08-hexaco-traits.md): most likely
+catastrophic forgetting. Nothing here prevents it yet; biology does, and sili's sparsity work
+(a step touches few rows) should help.
+- **Test (not on a pretrained base model):** train a network on task A for a while, turn
+  network solidification on (consolidation of what A uses), train task B, show competence at B,
+  then return to A. Pass = A degrades less than under standard training (same steps, no
+  solidification). Report A before / after B for both, and B's final level for both (the cost).
+- **Before building it:** look up the biology (synaptic consolidation, replay, complementary
+  learning systems) and pick the mechanism from it.
+
 ## 4. HDD hippocampus
+0. **Disk setup (user, 2026-12-01): no head parking.** The hippocampus
+   writes small bursts all day, which on a laptop drive's default APM 128
+   means a head unload/load per burst. Bee's ST2000LM007 hit 617,787 load
+   cycles (rated ~600k) and threw a device fault on a cache flush (root fs
+   went read-only, queue 26 lost a run). `sudo bash tools/setup/hdd/disk_no_park.sh`
+   sets APM 254 now and at every boot (udev rule); applied on Bee
+   2026-12-01 (load cycles 617,787 at 02:32 UTC: check it stays flat).
+   An SSD for `~/runs` is still the better fix when there is one.
 1. Port sili cpu so that forward can add contribution to one subset of input
    rows while backward adds gradient + optimizer updates to another subset.
 2. fp4 hadamard working in VRAM on an MQAR example.
@@ -328,11 +318,7 @@ headers or read from the call sites.
   `fp4_quantize_live`, so small rescales are lost or biased: check it before
   porting that pass.
 
-## 6. Energy for RL task solving
-Get energy working for RL task solving too. Reading: "Energy-Based Reasoners:
-Your Recurrent Reasoner Should Be an Energy-Based Model" (Chen, Gladstone, Li,
-Ji, Du; arXiv 2611.08977). Its "energy" is a learned scalar over latent
-reasoning states, not sili's neuron energy: see 2d, which may absorb this.
+## 6. Energy for RL task solving → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md#energy)
 
 ## Finale: train on new video games
 Test by training on video games the model hasn't seen: actual games, not
@@ -467,3 +453,62 @@ Cost axis: steps to 0.95 vs full BPTT ×5–10 at gap 16; at gap 64 BPTT 3/3
 by 250, e-BPTT 1/3 by 750 and 2/3 stuck ~0.4 (cost grows with gap).
 Open: clean in-window test (episode inside one chunk); more steps / seeds
 at gap 64; larger d for the wall-time saving.
+
+## Track A: intention carriers → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md#intention-carriers)
+
+## PR #8 review → [MERGE_PLAN.md](MERGE_PLAN.md) (before the merge), [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md) (after)
+
+## Input prediction → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md#input-prediction-for-curiosity)
+
+## Interoceptive cortex → [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md#critics-and-interoception)
+
+## Latency (last: after everything above)
+
+Measure the end-to-end loop with no model compute: GStreamer capture ->
+frame at the actor -> action out -> change visible on screen. Logged now:
+frame age at decision start median 16 ms (p90 31 ms); model 356 ms (prefill
+113, decode 242). If the no-model loop is low enough, a fast "supermimic"
+reflex add-on is viable; if not, a latency-reduction plan: better hardware,
+and FPGA accelerators with direct IO access (owned), which can also hold a
+large supermimic model (many trained fast responses). Size the supermimic
+model first.
+The supermimic replaces `PipelinedExecutor`'s action queue
+(`sili_quartz/streaming/gamescaling.py`), which stands in for it today.
+
+## Backlog (not blockers)
+
+- **Tell the actor about robonet outages (user 2026-12-01):** queue 26's
+  cSK run lost all input for 20+ min at 00:02 UTC (endpoint deadlock in
+  pyautogui's shared Xlib connection, fixed in robot_network PR #6, 4060033;
+  the run was redone). robonet now exits and restarts on a stalled loop
+  (endpoint ~1 s, brain ~12 s; times in Bee `~/robonet_logs/robonet_restarts.log`).
+  For now a restart is a time-skip blip the actor doesn't know about. Better:
+  the brain sends a bridge event on an endpoint restart or dropped input,
+  and the actor adds one line to its next turn ("input was lost for N s")
+  so it doesn't spend compute acting into nothing or learn from turns its
+  actions never reached; the trainer masks those turns.
+
+- **Sound input:** robot_network already takes mic and desktop audio; feed it
+  to the model. Useful in many games (footsteps, mobs, cues off screen).
+- **Varying energy dose = homeostasis:** sleep homeostasis, GPU-temperature
+  homeostasis, surprise/learning homeostasis. Pair it with the sleep-annealing
+  notes (sili_peridot: energy forced firing as stochastic annealing, with
+  WeightRenorm, reversed rank collapse) and look at annealing again there,
+  now that energy is also a working curiosity signal. Once the dose varies,
+  tell the model its level (a system-prompt line, only when it changes,
+  and/or an input neuron that follows it) so it can react; until then it
+  acts for its trained dose.
+- **Sound output:** speakers on most robots and the computer; TTS or straight
+  from the transformer's output. Worth doing once something outside the AI
+  actually reacts to sound.
+
+## Post-MVP
+
+- **Random / zero init that actually learns to act:** only energy pushes a
+  training signal into layers that start at zero or random, and the action
+  tokens get no matching signal. Add energy on every output token we want
+  the agent able to use (forced firing at the vocab head), so backprop sees
+  a signal that exactly matches the emitted token. The other route is
+  pretraining on a dataset. Online, this shows up as "twitching" (random
+  forced actions) until the policy takes over. Not needed now: we start
+  from the behaviour-cloned model.

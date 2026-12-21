@@ -49,6 +49,43 @@ no arm is ruled out, and all are being ported to sili. poly2 was dropped: with o
 stalls at full size and at rank 16, and rank 16 alone fails to start on 1 of 2
 seeds. `docs/results/` has the tables.
 
+## Entry points
+
+- **`examples/gamescaling_actor.py`** and **`examples/gamescaling_trainer.py`**: GameScaling-0.8B playing
+  through robonet while a trainer on another GPU trains LoRA adapters on its stream online. Their defaults
+  are the current setup (ENL33FN / EFX_ctl: energy, frustration and the effect reward,
+  [docs/results/2026-12-20-energy-actor-combos.md](docs/results/2026-12-20-energy-actor-combos.md)); every
+  other option is in `history/examples/*_2026-12-20.py`. Launching a session: see below.
+- **`tools/run_queue.py`**: the GPU job queue (order, GPUs, dependencies).
+- **`tools/health_card.py`**: one health card per run from its logs.
+- **`tools/report.py`**: evaluate a group of runs (every applicable probe in `tools/probes/` on
+  every checkpoint, the standard table with noise-floor marks, figures, time left).
+- **`examples/train_recall.py`**: the memory-family recall task.
+- Intrinsic RL work: [TODO_intrinsic_rl.md](TODO_intrinsic_rl.md); write-up in
+  [docs/energy-controller/](docs/energy-controller/README.md).
+- **`history/`** ([README](history/README.md)): retired code (Minecraft session control, the track A
+  lineage, MI arms, global tethers, empowerment, old probes). Check it, with the research, before building
+  a mechanism or starting a tournament: earlier versions of many ideas are there.
+
+## Launching a session (needs a new launcher)
+
+The Minecraft launcher (`history/tools/lineage/train_session3.sh`, with `history/tools/minecraft.py`) is
+retired and passes the old flags. A launcher for a new environment (3D grid world, other RL test games) has to:
+
+1. start the environment and a robonet endpoint that streams its screen and takes keys and mouse (or replace
+   `make_client()` in the actor with the environment's own client: it needs `frame`, `frame_time`,
+   `connect`, `run`, `set_want_control`, `stop`, `close`, and an executor that plays an `Action`);
+2. make RUN/ and start the actor on the small GPU (fp16): `--log RUN/actor.jsonl --replay-dir RUN/replay
+   --dose-file RUN/dose.json --energy-calibration CAL --energy-rates RATES [--seconds S]`;
+3. once RUN/actor.jsonl has rows, start the trainer on the P40 (fp32, under `tools/gpu_guard.sh`):
+   `--run RUN --energy-calibration CAL --energy-rates RATES [--seconds S]` (the same CAL and RATES, made
+   for the base model by `history/tools/energy_calibrate.py`);
+4. stop the trainer if the actor ends, and the actor if the trainer crashes; clear `/dev/shm/sq_lora_<RUN>`
+   before reusing a run name; delete `RUN/replay/stream_*.pt` afterwards (they only serve the live learner).
+
+Minecraft-only parts still in the code: the system prompt (`MINECRAFT_RULES`, `MINECRAFT_KEYS`), the chat-trap
+test (`--inject-key T`, with `tools/probes/menu_share.py`'s HUD test), and the key vocabulary.
+
 ## Layout
 
 ```
@@ -61,10 +98,19 @@ sili_quartz/models/
   common.py        shared Block + one segment mask
   *_sili.py        (planned) the same models on sili kernels, same tests
 sili_quartz/tasks/recall.py    key-value recall with a gap; honest baseline; leak check
+sili_quartz/energy/            per-neuron energy (dynamics, scan version, hooks), dose controllers
+sili_quartz/rl/                actor objectives (input prediction, rewards), critic, continual LoRA, sync, twitches
+sili_quartz/streaming/         the streaming GameScaling policy; replay of its stream; query slots
+sili_quartz/utils/             support libraries (fast decoding)
+history/                       retired code (README lists what each file was)
+tools/probes/                  checkpoint and run probes (prediction, energy, repertoire, recurrence, ...)
+tools/sims/, bend_proofs/      simulations and Bend proofs behind the energy and drive design
+tools/setup/, tools/gpu/, tools/agent_safety/   machine setup for a training box
 examples/                      train_recall.py --family …, capacity_sweep.py
 tools/run_batches.py           integration batches across the 3 GPUs under tools/gpu_guard.sh
 docs/PROPERTIES.md             what a working model must do, sourced, mapped to tests
 docs/ARCHITECTURES.md          why these four families and not more
+docs/UNUSUAL.md                where this project departs from standard practice (read first)
 tests/                         fast unit tests; `-m integration` trains for real
 ```
 
