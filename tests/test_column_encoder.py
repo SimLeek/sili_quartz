@@ -32,6 +32,7 @@ def test_column_averages_depth_then_groups_with_members():
     want = ((a + b) / 2).reshape(5, 2, 4).mean(-1)
     torch.testing.assert_close(column([a, b], 4), want)
     torch.testing.assert_close(column([a, b], 4, [m]), (want * 2 + m) / 3)
+    torch.testing.assert_close(column([a, b], 4, [m], per_neuron=True).mean(-1), (want * 2 + m) / 3)
 
 
 def test_merger_targets_follow_merge_groups():

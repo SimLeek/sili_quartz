@@ -346,6 +346,9 @@ class ColumnEncoder(nn.Module):
         self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
                                      wake_per_token=wake_per_token) if energy else None)
         self.columns = DepthColumns(self.model.blocks, spec.chunk, spec.group)
+        # keep_neurons: each forward also keeps its columns before the average over each value's group,
+        # detached, in self.neurons ((tokens, values, group) per column; e.g. to show single neurons)
+        self.keep_neurons, self.neurons = False, None
         # the region each column predicts: one patch per block column, the merger's 2 x 2 patches
         self.regions = [spec.patch] * (spec.depth // spec.chunk) + [spec.patch * spec.merge]
 
@@ -375,7 +378,11 @@ class ColumnEncoder(nn.Module):
         # input_member: the input is one more member of every column's average, on each of a value's neurons
         # (a column whose blocks output 0 predicts copy / (chunk + 1), the merger's copy / 2)
         mem, mem_merge = ([inp], [inp_merge]) if self.input_member else ((), ())
-        cols = self.columns(mem) + [column([merged], s.out // s.values, mem_merge)]
+        per = self.keep_neurons
+        cols = self.columns(mem, per_neuron=per) + [column([merged], s.out // s.values, mem_merge, per_neuron=per)]
+        if per:
+            self.neurons = [c.detach() for c in cols]
+            cols = [c.mean(-1) for c in cols]
         if self.input_skip:
             # the input added to every column's average: a silent column predicts copy exactly, so the
             # blocks only carry the change

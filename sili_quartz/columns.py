@@ -29,16 +29,17 @@ import torch
 from torch import Tensor, nn
 
 
-def column(outs: Sequence[Tensor], group: int, members: Sequence[Tensor] = ()) -> Tensor:
+def column(outs: Sequence[Tensor], group: int, members: Sequence[Tensor] = (), per_neuron: bool = False) -> Tensor:
     """One column at every token. outs: the depth members, each (tokens, width), averaged; then each `group`
     contiguous neurons averaged into one value, (tokens, width / group). members: more members of the depth
     average, already one entry per value, (tokens, width / group) each (e.g. the input itself, which is then
-    on each of the value's neurons)."""
+    on each of the value's neurons). per_neuron: skip the average over the group, (tokens, width / group,
+    group): each neuron's depth average (with the members); its mean over the last axis is the column."""
     avg = torch.stack(list(outs)).mean(0)
-    col = avg.reshape(avg.shape[0], -1, group).mean(-1)
+    col = avg.reshape(avg.shape[0], -1, group)
     if members:
-        col = (col * len(outs) + sum(members)) / (len(outs) + len(members))
-    return col
+        col = (col * len(outs) + sum(m[..., None] for m in members)) / (len(outs) + len(members))
+    return col if per_neuron else col.mean(-1)
 
 
 class DepthColumns:
@@ -57,11 +58,12 @@ class DepthColumns:
             self._outs[i] = out[0] if isinstance(out, tuple) else out
         return hook
 
-    def __call__(self, members: Sequence[Tensor] = ()) -> list[Tensor]:
+    def __call__(self, members: Sequence[Tensor] = (), per_neuron: bool = False) -> list[Tensor]:
         """The last forward's columns, chunk by chunk, each with `members` added (see column)."""
         assert all(o is not None for o in self._outs), "call once after each forward of the model"
         outs, self._outs = self._outs, [None] * len(self._outs)
-        return [column(outs[c:c + self.chunk], self.group, members) for c in range(0, len(outs), self.chunk)]
+        return [column(outs[c:c + self.chunk], self.group, members, per_neuron)
+                for c in range(0, len(outs), self.chunk)]
 
     def remove(self) -> None:
         for h in self._handles:

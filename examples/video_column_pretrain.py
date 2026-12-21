@@ -8,7 +8,12 @@ A displayarray window (moderngl branch: pip install "git+https://github.com/SimL
 streams every training prediction (StreamDisplay): each step's clips as a grid, one cell per clip, all
 playing their scored windows in frame order, spread evenly until the next step's arrive. Each cell, left to
 right: the current frame (copy's prediction), the actual next frame, the next frame pooled as the block
-columns predict it, then each column's prediction (block chunks, then the merger). --silent: no window (e.g. for timing). Closing the window keeps training.
+columns predict it, then each column's prediction (block chunks, then the merger). --silent: no window (e.g.
+for timing). Closing the window keeps training.
+
+The predictions are shown as single neurons (--show-averages: the averaged values): each value's 4 neurons
+as a 2 x 2 block where the value is, neuron 0 top left to 3 bottom right, each neuron averaged across the
+chunk's blocks with the input member, so each 2 x 2 block's mean is the averaged value.
 
 Every --log-every steps: train loss, per column the prediction error over copy's (below 1 = better than
 copy), energy's forced share, and the same on held-out clips (the test split, fixed sample). See
@@ -53,6 +58,18 @@ def grid_layout(n: int, cell_h: int, cell_w: int, aspect: float, gap: int = 2) -
     return best[1], best[2]
 
 
+def neuron_mosaic(neurons, spec: EncoderSpec, region: int) -> torch.Tensor:
+    """A column's single neurons as an image: (N * tokens, values, group) -> (N, 3, 2 h, 2 w), each value's 4
+    neurons as a 2 x 2 block (neuron 0 top left .. 3 bottom right) where the value's pixel is in the average
+    image (tokens_to_image), so zoomed out it reads as the average."""
+    g = neurons.shape[-1]
+    k = math.isqrt(g)
+    assert k * k == g, f"a square group is needed for the mosaic, got {g}"
+    imgs = torch.stack([tokens_to_image(neurons[..., i], spec, region) for i in range(g)], -1)  # (N, 3, h, w, g)
+    n, c, h, w = imgs.shape[:4]
+    return imgs.reshape(n, c, h, w, k, k).permute(0, 1, 2, 4, 3, 5).reshape(n, c, h * k, w * k)
+
+
 def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int], aspect: float = 16 / 9) -> np.ndarray:
     """The step's scored windows in frame order, one grid image each: every clip trained on in the step is one
     cell (a row of tiles, see the module docstring), all clips playing together. (scored windows, height,
@@ -64,7 +81,10 @@ def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int], aspect
     cur = clips[:, s.temporal - 1:s.temporal - 1 + n].reshape(b * n, 3, s.frame, s.frame)
     nxt = clips[:, s.temporal:s.temporal + n].reshape(b * n, 3, s.frame, s.frame)
     tiles = [cur, nxt, tokens_to_image(patch_targets(nxt, s, s.patch), s, s.patch)]
-    tiles += [tokens_to_image(k.reshape(-1, s.values), s, r) for k, r in zip(keep, regions)]
+    if keep[0].dim() == 5:  # single neurons (tokens per window, values, group): the 2 x 2 mosaic per value
+        tiles += [neuron_mosaic(k.reshape(-1, s.values, k.shape[-1]), s, r) for k, r in zip(keep, regions)]
+    else:
+        tiles += [tokens_to_image(k.reshape(-1, s.values), s, r) for k, r in zip(keep, regions)]
     gap = torch.zeros(b * n, 3, s.frame, 2, device=clips.device)
     row = []
     for t in tiles:
@@ -138,6 +158,9 @@ def main() -> None:
                          "GPUs); auto: on below compute capability 8.0 (e.g. the P40)")
     ap.add_argument("--silent", action="store_true", help="no prediction window")
     ap.add_argument("--show-every", type=int, default=1, help="steps between batches sent to the window")
+    ap.add_argument("--show-averages", action="store_true",
+                    help="the window shows each column's averaged values (default: its single neurons, each "
+                         "value's 4 as a 2 x 2 block where the value is, so zoomed out they read as the average)")
     ap.add_argument("--show-aspect", type=float, default=16 / 9,
                     help="width / height the streamed grid's layout (clips per row) aims for; always native size")
     a = ap.parse_args()
@@ -188,8 +211,13 @@ def main() -> None:
         clips = draw(rng, a.batch)
         clear_energy_logs(enc.energy)
         keep = [] if not a.silent and step % a.show_every == 0 else None
+        enc.keep_neurons = keep is not None and not a.show_averages
         loss, stats = column_loss(enc, clips, floor=a.floor, weight_from=a.weight_from, keep=keep)
         if keep is not None and not shown.exited():
+            if not a.show_averages:  # the same windows' single neurons (enc.keep_neurons)
+                n_used = keep[0].shape[1]
+                keep = [nr.reshape(k.shape[0], n_used + 1, k.shape[2], *nr.shape[1:])[:, :n_used]
+                        for nr, k in zip(enc.neurons, keep)]
             shown.send(prediction_panels(clips, keep, spec, enc.regions, aspect=a.show_aspect))
         # local wake (--local-wake): the wake gradient on each fired neuron's own fc1 only, energy's like the rest
         local = (enc.energy.local_wake_grads(params) if enc.energy is not None and enc.energy.wake_local
