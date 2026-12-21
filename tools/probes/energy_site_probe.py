@@ -38,7 +38,7 @@ from behavior_stats import frame_class  # noqa: E402
 from gamescaling_trainer import assistant_content, read_rows  # noqa: E402
 
 from sili_quartz.rl.actor_objective import (  # noqa: E402
-    energy_drive, image_runs, make_energy, measure_io_means, setpoint_site_weights, turn_positions,
+    energy_drive, image_runs, make_energy, measure_io_means, energy_reward_layer_weights, turn_positions,
 )
 from sili_quartz.rl.continual import load_checkpoint  # noqa: E402
 from sili_quartz.streaming.gamescaling import MINECRAFT_KEYS, MINECRAFT_RULES, USER_TEXT, build_system_prompt  # noqa: E402
@@ -103,7 +103,7 @@ def main() -> None:
         energy.trace_mode = "setpoint"
         n_sites = len(energy.sites)
         energy.trace_sites = set(range(n_sites))
-        site_w = setpoint_site_weights(n_layers, "middle")
+        site_w = energy_reward_layer_weights(n_layers, "middle")
         merger = 2 * n_layers + 1 if n_sites > 2 * n_layers + 1 else None  # flat over image tokens only
         for cls, starts in picked.items():
             acc = {k: [0.0] * n_sites for k in ("img_dist", "img_gap", "act_dist", "act_gap")}

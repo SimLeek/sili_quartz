@@ -47,7 +47,7 @@ from sili_quartz.energy.controllers import ProgressMeter
 from sili_quartz.energy.energy import PRECISION_DEFAULT, REACTIVITY_DEFAULT, REACTIVITY_MAX
 from sili_quartz.rl.actor_objective import (
     Dual, EpisodicNovelty, PerTokenTether, RewardMix, SelfPredictor, apply_calibration, apply_rates, energy_drive,
-    image_runs, make_energy, participation_ratio, setpoint_site_weights,
+    image_runs, make_energy, participation_ratio, energy_reward_layer_weights,
 )
 from sili_quartz.rl.continual import (
     ContinualLoRA, direct_params, held_graph, load_checkpoint, reset_adam_state, sync_tensors, target_linears,
@@ -284,7 +284,7 @@ def main() -> None:
     site_w = None  # per-site weights of the setpoint-distance reward
     if "energy" in drives_set:
         energy.trace_mode = "setpoint"
-        site_w = setpoint_site_weights(len(mlp_means), "middle")
+        site_w = energy_reward_layer_weights(len(mlp_means), "middle")
         energy.trace_sites = set(site_w)
     step, t_start = 0, time.time()
     last_ckpt = t_start

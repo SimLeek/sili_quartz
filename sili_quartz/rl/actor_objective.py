@@ -3,7 +3,7 @@
 - Energy on the model: site means (measure_site_means, measure_io_means), the per-site calibration and
   per-neuron rates (apply_calibration, apply_rates), make_energy, and the decoder hook for the actor.
 - The next-input predictor (PerTokenTether): 1x1 x depth columns, read at the query slots.
-- Rewards: the energy setpoint distance (energy_drive, setpoint_site_weights), episodic novelty
+- Rewards: the energy setpoint distance (energy_drive, energy_reward_layer_weights), episodic novelty
   (EpisodicNovelty), learning progress of a self-predictor (SelfPredictor), and their running
   standardization and sum (RewardMix).
 - Health: the participation ratio of the centre block and the dual that holds it above a floor (Dual).
@@ -433,9 +433,11 @@ def energy_drive(trace: dict, runs: list[tuple[int, int]], weights: dict | None 
     return [float(sum(w[k] * trace[k][a:b].mean() for k in sites) / total) for a, b in runs]
 
 
-def setpoint_site_weights(n_layers: int, mode: str = "middle") -> dict[int, float]:
-    """Weights for the MLP (index l) and attention (index n_layers + l) energy sites of layer l.
-    middle: a sine bump peaking at the middle layers (the most abstract, away from the input and
+def energy_reward_layer_weights(n_layers: int, mode: str = "middle") -> dict[int, float]:
+    """Per-site weights of the energy reward (energy_drive: the reduction of the neurons' distance from their
+    setpoints, summed over sites with these weights). Not a backprop weight: energy's own gradients
+    (setpoint error, KL) are unweighted. Keys: the MLP (l) and attention (n_layers + l) energy sites of
+    layer l. middle: a sine bump peaking at the middle layers (the most abstract, away from the input and
     the output); depth: rising with depth; uniform: equal."""
     import math as _m
 

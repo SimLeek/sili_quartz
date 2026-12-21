@@ -156,10 +156,10 @@ def test_setpoint_trace_is_the_mean_distance_from_the_setpoint():
     en.remove()
 
 
-def test_setpoint_site_weights_peak_in_the_middle():
-    from sili_quartz.rl.actor_objective import setpoint_site_weights
+def test_energy_reward_layer_weights_peak_in_the_middle():
+    from sili_quartz.rl.actor_objective import energy_reward_layer_weights
 
-    w = setpoint_site_weights(24, "middle")
+    w = energy_reward_layer_weights(24, "middle")
     assert len(w) == 48 and w[11] > w[0] and w[11] > w[23] and w[11] == w[24 + 11]
 
 

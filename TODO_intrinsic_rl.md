@@ -725,6 +725,16 @@ as much about the world as possible (often the same as becoming as competent as 
   Not a projection trained on the prediction error: it can shrink the target, and the falling error
   reads as learning progress (paid reward for collapse). Bend: extend `bend_proofs/learning_progress` to a
   moving target to check which arms can be farmed.
+- **Retry full empowerment with the action-aware predictor (user, 2026-12-20):** the effect reward
+  (`noop_dev`, in the winning setup) is the per-action effect term of `bend_proofs/empowered_escape`, not
+  channel capacity. True state empowerment (`history/sili_quartz/rl/empowerment.py`: K probe actions from a
+  state, the spread of the predicted next frames against the predictor's own error) failed as arm A2 in
+  November only because its predictor (the chunk tether) could not tell actions apart (every screen
+  150-170 nats). The query-slot predictor now ranks a trap's effective actions above chance
+  (docs/results/2026-12-15-trap-ranking.md, g 1.4-2.1 of 2.6). Arm: empowerment through the slot predictor
+  against `noop_dev` (and both together). Keep K small even though the small models make probes cheap,
+  so the method carries over to large models without much cost; K is an arm (e.g. 2 / 4 / 8), reported
+  with its cost per decision.
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
