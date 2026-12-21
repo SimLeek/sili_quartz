@@ -770,6 +770,17 @@ as much about the world as possible (often the same as becoming as competent as 
   so the method carries over to large models without much cost; K is an arm (e.g. 2 / 4 / 8), reported
   with its cost per decision.
 
+## Later: sparser column neurons (user, 2026-12-21: record, explore later)
+
+The column encoder's single neurons are always on: on the batch-4 checkpoint a group's 4 neurons are
+anti-correlated (-0.21 to -0.30), 3-5x the target's scale, and cancel into the average; only 6-12% of block
+outputs or MLP hidden units are near zero (docs/results/2026-12-21-column-encoder.md section 7). Levers, one
+arm each:
+
+- [ ] energy's KL density lower (0.1-0.2) instead of DENSITY_RANGE's ceiling 0.8 (no reference model)
+- [ ] columns read from the MLP hidden units (which energy gates) instead of the residual stream, as
+      PerTokenTether's `model=` option does
+
 ## Later, in sili: energy step speed (user, 2026-12-20)
 
 - [ ] Profile and speed up energy's step in sili's CUDA engine, not in torch (sili is the repo made for

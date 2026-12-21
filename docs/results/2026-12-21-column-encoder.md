@@ -182,6 +182,23 @@ to real time in the prediction window. Uniform now beats copy on all tokens (0.8
 (target weighting, floor 1000) to the third decimal (col 0: .9856 / .9858), and that run reached 1,100 steps
 in its 20 min (four runs sharing the P40, before the older-GPU paths) against 4,700 here.
 
+## 7. Single neurons are always on
+
+The prediction window can show each value's 4 neurons as separate images. They look always on, averaging
+to the right thing. Batch-4 checkpoint, 16 held-out clips:
+
+| block column | input member's share of a neuron (median) | blocks' own part, mean abs | a group's 4 neurons, mean pairwise correlation (lowest) |
+|---|---|---|---|
+| 0 | 0.20 | 1.36 | -0.21 (-0.27) |
+| 1 | 0.13 | 2.44 | -0.30 (-0.40) |
+| 2 | 0.16 | 2.45 | -0.30 (-0.50) |
+
+(The current frame, pooled: mean abs 0.51.) Entries below 0.1 x the layer's mean abs: block outputs (the
+residual stream the columns average) 6.7% (block 0) to 12.1% (block 5), MLP hidden units (what energy gates)
+5.9% to 9.3%. The column loss only constrains a group's mean, the residual stream has no gate, energy's KL
+density sits at 0.8 without a reference model, and GELU is nonzero below 0. Levers for later (TODO "sparser
+column neurons"): a lower KL density; columns from the MLP hidden units.
+
 ## Open
 
 - Readout is single runs; 1-2 points between settings is within plausible noise.
