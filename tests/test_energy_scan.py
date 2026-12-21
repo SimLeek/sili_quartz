@@ -837,3 +837,21 @@ def test_rate_source_blend_runs_from_out_to_mixed():
                 site.module(torch.ones(1, 5, 4))
         en.remove()
         assert torch.allclose(site.rate, ref)
+
+
+def test_wake_resample_draws_signs_per_fired_entry():
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = ScanSite(nn.Identity(), mean=1.0, cost=0.5)
+    en = ScanEnergy([site])
+    en.wake_resample, en.reactivity, en.precision, en.unit_precision = True, 0.0, 0.0, 0.0
+    en.set_dose(drive_scale=200.0, noise_scale=0.0)  # every neuron fires on the first token
+    x = torch.full((1, 1, 64), 0.01, requires_grad=True)
+    site.module(x).sum().backward()
+    g = x.grad[0, 0]
+    wake = g[(g.abs() > 0) & (g.abs() < 0.5)]  # fired entries: no task gradient, only the wake's 1e-2
+    assert wake.numel() > 32 and bool((wake > 0).any()) and bool((wake < 0).any())  # both signs among the fires
+    en.remove()

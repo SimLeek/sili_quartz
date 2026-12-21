@@ -176,6 +176,7 @@ class _PositionRows(nn.Module):
         self.shape: tuple[int, int] | None = None  # (B, L), set before each forward
         self.fc: nn.Linear | None = None
         self.wake, self.signs, self.fc_in = 0.0, None, None
+        self.resample = False  # a fresh random sign per fired entry instead of a fixed one per neuron
         self.wake_terms: list[Tensor] = []
 
     def forward(self, x: Tensor) -> Tensor:
@@ -190,10 +191,14 @@ class _PositionRows(nn.Module):
             # self-set setpoints' divide and multiply leave roundoff on every entry
             fired = z > y + 1e-3
             if bool(fired.any()):
-                if self.signs is None or self.signs.numel() != n:
-                    g = torch.Generator(device="cpu").manual_seed(777 + n)
-                    self.signs = (torch.randint(0, 2, (n,), generator=g) * 2 - 1).float().to(z.device)
-                push = (fired.float() * self.signs * self.wake).reshape(b, self.per_frame, l, n).transpose(1, 2)
+                if self.resample:
+                    signs = torch.randint(0, 2, fired.shape, device=z.device).float() * 2 - 1
+                else:
+                    if self.signs is None or self.signs.numel() != n:
+                        g = torch.Generator(device="cpu").manual_seed(777 + n)
+                        self.signs = (torch.randint(0, 2, (n,), generator=g) * 2 - 1).float().to(z.device)
+                    signs = self.signs
+                push = (fired.float() * signs * self.wake).reshape(b, self.per_frame, l, n).transpose(1, 2)
                 local = self.act(F.linear(self.fc_in.detach(), self.fc.weight, self.fc.bias))
                 self.wake_terms.append((local * push.reshape(-1, n)).sum())
         return z.reshape(b, self.per_frame, l, n).transpose(1, 2).reshape(-1, n)
@@ -209,7 +214,7 @@ def activation_mean_gelu_tanh() -> float:
 
 
 def attach_energy(model: nn.Module, spec: EncoderSpec, dose: float = 0.33, rate_tau: float = 1e3,
-                  local_wake: bool = False) -> ScanEnergy:
+                  local_wake: bool = False, wake_resample: bool = False, wake_per_token: bool = False) -> ScanEnergy:
     """ScanEnergy on every block's MLP activation and on the merger's, per spatial position across frames.
     local_wake: ScanEnergy's own wake gradient off, the local one (_PositionRows) on instead."""
     mean = activation_mean_gelu_tanh()
@@ -224,6 +229,7 @@ def attach_energy(model: nn.Module, spec: EncoderSpec, dose: float = 0.33, rate_
     sites = [ScanSite(w.site, mean=mean, density=DENSITY_RANGE[1]) for w in wrappers]
     for w, st in zip(wrappers, sites):
         w.site_ref = st
+        w.resample = wake_resample
         if local_wake:
             w.wake = WAKE_GRADIENT
             w.fc.register_forward_pre_hook(lambda _m, inp, w=w: setattr(w, "fc_in", inp[0]))
@@ -232,6 +238,7 @@ def attach_energy(model: nn.Module, spec: EncoderSpec, dose: float = 0.33, rate_
         s.drive_mult = energy.decay_div / (energy.decay_div - 1)
         s.rate_tau, s.rate_floor, s.rate_ceiling, s.rate_source = rate_tau, 0.1, 10.0, "mixed"
     energy.set_dose(cost_scale=dose, noise_scale=dose)
+    energy.wake_resample, energy.wake_per_token = wake_resample, wake_per_token
     if local_wake:
         energy.inject_parts = {"sp", "kl"}
     energy.wrappers = wrappers
@@ -268,11 +275,13 @@ class ColumnEncoder(nn.Module):
     """The vision tower and its column readouts. forward(frames) -> (merged tokens, [column predictions])."""
 
     def __init__(self, spec: EncoderSpec, init: str, seed: int = 0, energy: bool = True, dose: float = 0.33,
-                 stagger: bool = False, local_wake: bool = False):
+                 stagger: bool = False, local_wake: bool = False, wake_resample: bool = False,
+                 wake_per_token: bool = False):
         super().__init__()
         self.spec, self.init, self.stagger, self._staggered = spec, init, stagger, False
         self.model = build_encoder(spec, init, seed)
-        self.energy = attach_energy(self.model, spec, dose, local_wake=local_wake) if energy else None
+        self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
+                                     wake_per_token=wake_per_token) if energy else None)
         self._outs: list[Tensor] = []
         for blk in self.model.blocks:
             blk.register_forward_hook(lambda _m, _i, out: self._outs.append(out[0] if isinstance(out, tuple) else out))

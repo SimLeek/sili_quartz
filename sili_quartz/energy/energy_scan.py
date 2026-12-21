@@ -287,6 +287,13 @@ class ScanEnergy:
         # backward (0 = off). Signs are per (site, neuron), fixed by wake_seed.
         self.wake_gradient = WAKE_GRADIENT
         self.wake_seed = 0
+        # wake_resample: a fresh random sign for every fired entry (mean zero across fires: Adam, which rescales a
+        # consistent push to a full step, averages it out instead of drifting) instead of a fixed sign per neuron
+        self.wake_resample = False
+        # wake_per_token: the wake gradient divided by the call's token count (t, or t x rows when rows are samples
+        # of one model), as the setpoint error is. Per entry (False, the original) its strength relative to a
+        # mean task loss grows with the batch: with many rows (e.g. one per image position) it swamps the task.
+        self.wake_per_token = False
         self.wake_signs: list[Tensor | None] = [None] * len(sites)
         self.aux_terms: list[Tensor] = []
         # share_stats[site]: the setpoint's share |sp| / (|sp| + |g|) of the gradient at the site in this
@@ -485,7 +492,12 @@ class ScanEnergy:
                 if self.wake_signs[i] is None or self.wake_signs[i].numel() != b * n:
                     gen = torch.Generator().manual_seed(self.wake_seed * 1_000_003 + i)
                     self.wake_signs[i] = (torch.randint(0, 2, (b * n,), generator=gen) * 2 - 1).float().to(x.device)
-                wake_g = self.wake_gradient * fired.float() * self.wake_signs[i]
+                w_size = self.wake_gradient / ((t if self.rows_independent else t * b) if self.wake_per_token else 1)
+                if self.wake_resample:
+                    signs = torch.randint(0, 2, fired.shape, device=x.device).float() * 2 - 1
+                    wake_g = w_size * fired.float() * signs
+                else:
+                    wake_g = w_size * fired.float() * self.wake_signs[i]
             if sp_g.numel() or wake_g.numel():
                 x = _AddGrad.apply(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), self, i)
         else:

@@ -33,6 +33,9 @@ def main() -> None:
     ap.add_argument("--no-energy", action="store_true")
     ap.add_argument("--dose", type=float, default=0.33)
     ap.add_argument("--stagger", action="store_true", help="energy states start uniform in [0, 2)")
+    ap.add_argument("--wake-resample", action="store_true", help="a fresh random wake sign at every fire")
+    ap.add_argument("--wake-per-token", action="store_true",
+                    help="the wake gradient divided by the call's token count, as the setpoint error is")
     ap.add_argument("--local-wake", action="store_true",
                     help="the wake gradient on the fired neuron's own input weights only (not backpropagated)")
     ap.add_argument("--energy-parts", default="all",
@@ -56,7 +59,8 @@ def main() -> None:
     rng, eval_rng = np.random.default_rng(a.seed), np.random.default_rng(12345)
     spec = EncoderSpec()
     enc = ColumnEncoder(spec, a.init, a.seed, energy=not a.no_energy, dose=a.dose, stagger=a.stagger,
-                       local_wake=a.local_wake).to(a.device)
+                       local_wake=a.local_wake, wake_resample=a.wake_resample,
+                       wake_per_token=a.wake_per_token).to(a.device)
     if enc.energy is not None and a.energy_parts != "all":
         enc.energy.inject_parts = set() if a.energy_parts == "none" else set(a.energy_parts.split(","))
         assert enc.energy.inject_parts <= {"sp", "wake", "kl"}, a.energy_parts
