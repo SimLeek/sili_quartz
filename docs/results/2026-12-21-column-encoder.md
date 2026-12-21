@@ -145,9 +145,47 @@ Adam with two backwards 266, with the paired backward 283. Energy's own work is 
 ~68 ms; the paired backward is not faster in torch. Speeding up energy's step (its per-site small ops, a
 fused two-channel backward) goes to sili's CUDA engine (TODO "Later, in sili: energy step speed").
 
+## 6. Step time on the P40, and 4 clips per step (`ucf_batch`)
+
+transformers' Qwen3.5 vision tower is slow on the P40 for two reasons: without flash attention it runs
+attention once per image (480 calls a step at 16 clips x 5 windows x 6 blocks), and cuDNN's weight gradient
+for the patch embedding's Conv3d (kernel = stride) took 10.6 ms a step (20% of the GPU time). Both have an
+older-GPU version beside transformers' own (`ColumnEncoder(attention="one_call", patch_embed="linear")`,
+the example's `--old-gpu auto`; same weights, a float64 test checks they match). ms per step, 16 clips x 6
+frames:
+
+| paths | no energy | energy outside Adam |
+|---|---|---|
+| transformers' | 105 | 274 |
+| + one-call attention | 65 | 200 |
+| + linear patch embedding | 50 | 172 |
+
+The RTX 2060 is no faster (72 / 193 with one-call attention), the CPU is 6-10x slower (401 / 2,039), and a
+batch is 0.5 ms over PCIe. At 50 ms the P40 is busy ~85% of the step and time grows with the batch (16 -> 64
+clips: 62 -> 231 ms); a step has a fixed cost of ~12 ms (no energy) / ~36 ms (energy), so fewer clips per
+step cost more per image (energy: 2.16 ms an image at 16 clips, 2.84 at 4, 7.7 at 1).
+
+4 against 16 clips per step, 20 min each on the P40 together (random init, uniform + input member, energy
+outside Adam 3e-3):
+
+| | 16 clips | 4 clips |
+|---|---|---|
+| steps / clips trained on | 4,700 / 75,200 | 6,400 / 25,600 |
+| readout | 13.9% | 14.8% |
+| plain error / copy's at the end (block columns, merger) | .84 / .84 / .85, .86 | .84 / .85 / .86, .95 |
+| all tokens / copy's (col 0); still half; most-changed 10% | 0.85; 0.00088; 0.77 | 0.86; 0.00105; 0.79 |
+| OSI > 0.3 | 1.6% | 1.4% |
+
+About the same (readout within single-run noise); 4 clips per step is the example's default since, closer
+to real time in the prediction window. Uniform now beats copy on all tokens (0.85 against 0.99 in section
+4) with more steps in the same time: at step 1,000 this 16-clip run matches the section-4 near-uniform run
+(target weighting, floor 1000) to the third decimal (col 0: .9856 / .9858), and that run reached 1,100 steps
+in its 20 min (four runs sharing the P40, before the older-GPU paths) against 4,700 here.
+
 ## Open
 
 - Readout is single runs; 1-2 points between settings is within plausible noise.
 - No arm in this document ran with the chosen default (uniform + member) for more than 20 minutes.
+- 4 vs 16 clips per step: one run each, run together; not repeated or run alone.
 - The simultaneous eval spikes (shared batch order) were not investigated.
 - EnergyWrapper does not have `wake_per_token`, `wake_resample` or `record_injections` yet.
