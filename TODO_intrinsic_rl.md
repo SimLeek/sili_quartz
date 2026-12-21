@@ -615,11 +615,17 @@ Order (user, 2026-12-20, PR start; branch `research/small-models-new-world`):
   - [x] Bend: column-average input prediction on the image tokenizer (`bend_proofs/column_input_prediction`:
         raw-input target has no trivial minimiser, several neurons per predicted value, alpha ~1 / beta ~0
         gradient mix, change weighting, stages agree).
-  - [ ] Small random-init and zero-init Qwen3.5-style models, several per GPU, training and acting in
-        parallel; only the embedding / input-predicting part for now.
-  - [ ] Download a dataset of small videos for next-input prediction.
-  - [ ] Verify it predicts well (against copy) and gives useful information to later parts of the model
-        (edge-orientation detectors in the first layers, "object" columns deep; probe readouts).
+  - [x] Small random-init and zero-init Qwen3.5-style models, several per GPU, training in parallel; only
+        the embedding / input-predicting part (`sili_quartz/vision/column_encoder.py`, 4 runs per P40).
+        Acting comes with Part 2's full models.
+  - [x] Download a dataset of small videos for next-input prediction (UCF-101, 64 x 64 at 10 fps,
+        `tools/data/ucf101_prep.py`).
+  - [x] Verify it predicts well (against copy) and gives useful information to later parts of the model
+        (docs/results/2026-12-21-column-encoder.md: default uniform loss + input member ties copy, readout
+        13% vs pixels' 11.5%; opt-in target weighting reaches 16.5%; orientation-selective neurons appear;
+        energy's gradient kept out of Adam; zero init learns). Not checked: "object" columns deep.
+  - Later parts of the series go on their own PRs based on this branch (user, 2026-12-21); this branch
+    merges into main when the series is done.
 - Part 2, the RL system:
   - [ ] The full small models (same two inits), several per GPU, training and acting in parallel.
   - [ ] Energy settings that need no healthy reference model (items below).
