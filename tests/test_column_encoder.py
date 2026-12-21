@@ -29,7 +29,7 @@ def test_merger_targets_follow_merge_groups():
 
 def test_zero_init_without_energy_is_silent():
     s = EncoderSpec()
-    enc = ColumnEncoder(s, "zero", energy=False)
+    enc = ColumnEncoder(s, "zero", energy=False, input_member=False)
     clips = torch.rand(1, 4, 3, s.frame, s.frame) * 2 - 1
     merged, cols = enc(clips)
     assert float(merged.detach().abs().max()) == 0.0 and all(float(c.detach().abs().max()) == 0.0 for c in cols)
@@ -131,7 +131,7 @@ def test_input_member_zero_init_predicts_copy_over_k():
 
 def test_input_skip_zero_init_predicts_copy():
     s = EncoderSpec()
-    enc = ColumnEncoder(s, "zero", energy=False, input_skip=True)
+    enc = ColumnEncoder(s, "zero", energy=False, input_member=False, input_skip=True)
     clips = torch.rand(1, 3, 3, s.frame, s.frame) * 2 - 1
     _, cols = enc(clips)
     wins = 3 - s.temporal + 1

@@ -44,16 +44,19 @@ def main() -> None:
                          "SGD at this lr (two backwards: task alone, then energy alone); 0: all through Adam")
     ap.add_argument("--energy-backward", choices=("two", "paired"), default="two",
                     help="with --energy-sgd: two backwards (task, then energy) or one with both cotangents")
-    ap.add_argument("--input-member", action="store_true",
-                    help="the current frame counts as one more member of every column's average")
+    ap.add_argument("--no-input-member", dest="input_member", action="store_false",
+                    help="the columns are the blocks alone (default: the current frame is one more member of "
+                         "every column's average)")
     ap.add_argument("--input-skip", action="store_true",
-                    help="the current frame is added to every column's average (prediction = copy + average)")
+                    help="the current frame added to every column's average (prediction = copy + average); "
+                         "turns the input member off")
     ap.add_argument("--spec", default="{}", help="EncoderSpec overrides, JSON (e.g. a wider model, larger groups)")
     ap.add_argument("--floor", type=float, default=0.1,
-                    help="training loss weight per token = its change over the mean change + floor (eval "
-                         "stats keep 0.1, so runs with different floors stay comparable)")
-    ap.add_argument("--weight-from", choices=("target", "input"), default="target",
-                    help="loss weight from the change t -> t+1 (reads the target, biased) or t-1 -> t (input)")
+                    help="with --weight-from target|input: weight per token = its change over the mean change "
+                         "+ floor (eval stats keep 0.1, so runs stay comparable)")
+    ap.add_argument("--weight-from", choices=("uniform", "target", "input"), default="uniform",
+                    help="uniform: plain squared error (default); target: weight by the change t -> t+1 "
+                         "(biased toward change, better readout); input: by the change t-1 -> t")
     ap.add_argument("--energy-parts", default="all",
                     help="energy gradients added in the backward: all, none, or a comma list of sp, wake, kl")
     ap.add_argument("--data", type=Path, default=None)
@@ -70,6 +73,8 @@ def main() -> None:
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--device", default="cuda:0")
     a = ap.parse_args()
+    if a.input_skip:
+        a.input_member = False
     assert a.synthetic != (a.data is not None), "--data or --synthetic"
     assert a.steps or a.seconds, "--steps or --seconds"
     torch.manual_seed(a.seed)

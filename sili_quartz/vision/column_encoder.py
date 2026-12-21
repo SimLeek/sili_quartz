@@ -10,11 +10,30 @@ average-pooled to `out_px` x `out_px`, values ordered channel-major (R block, G 
 sit on contiguous neuron ranges. The merger's output is one more column, predicting its 2 x 2-patch region
 pooled to the same `out_px`. The target is the raw next frame, never the encoder's own output (law 1: that
 has a trivial minimiser), and several neurons carry each value (laws 3-5: one neuron per value becomes a
-copy neuron). The loss is weighted by how much each token changed between the frames (laws 9-10), plus a
-floor. Copy (the current frame, pooled the same way) is the baseline. input_member: that current frame,
-pooled the same way, counts as one more member of every column's average, beside the chunk's blocks (the
-merger column: beside the merger). input_skip: that frame is added to every column's average instead (a
-skip: prediction = copy + average).
+copy neuron). Copy (the current frame, pooled the same way) is the baseline.
+
+Defaults (UCF101, 20-min runs, 2026-12-21, docs/results/2026-12-21-column-encoder.md): the loss is plain
+squared error, every token weighted the same (column_loss weight_from "uniform"), and the input (that
+current frame, pooled the same way) is one more member of every column's average, beside the chunk's blocks
+(the merger column: beside the merger) (input_member). Uniform needs nothing but the frames, so it works in
+every setup, and it is the only setting that ties copy on all tokens (error 0.99 x copy's; on still tokens
+0.002 against copy's 0.0001). It is not the best readout. Opt-in alternatives, kept for when the readout
+(the action class read linearly from the merged tokens, what later models get) has to be pushed; each
+raised the readout while the prediction eval got worse:
+
+- weight_from "target", floor 1.0 (weight = copy's error against the next frame over its mean + floor):
+  readout 16.5% against uniform's 13.0%, but all-token error 1.6 x copy's (still tokens 0.012). The weight
+  reads the target, so its optimum is biased toward "it changed" at every floor (bend_proofs/
+  column_input_prediction laws 12-14); and the target's change is not available in every setup. Floor
+  0.1: readout 15.2%, error 2.8 x copy's (still tokens 0.034).
+- weight_from "input" (the change t - 1 -> t, known before the target, unbiased: law 15): readout 14.1%
+  (floor 0.1) / 13.8% (floor 1.0), error 1.28 / 1.11 x copy's.
+- input_member False: the columns are the blocks alone (readout 14.3% with target weighting floor 0.1).
+- input_skip (input_member off): the input added to the average, prediction = copy + average. Better
+  plain prediction than the member (merger 1.28 against 1.76 x copy's at the same step) but readout 12.0%
+  against 15.2% (target weighting floor 0.1): the blocks only carry the change.
+- EncoderSpec width 384, group 8 (8 neurons per value): readout 15.9% vs 15.2%, at twice the width and two
+  thirds the steps; not worth it.
 
 Token order follows the Qwen processor: (t, h / merge, w / merge, merge, merge), so the merger's 2 x 2 groups
 are 4 consecutive tokens and the model's position ids and interpolation apply unchanged.
@@ -279,10 +298,10 @@ class ColumnEncoder(nn.Module):
 
     def __init__(self, spec: EncoderSpec, init: str, seed: int = 0, energy: bool = True, dose: float = 0.33,
                  stagger: bool = False, local_wake: bool = False, wake_resample: bool = False,
-                 wake_per_token: bool = False, input_member: bool = False, input_skip: bool = False):
+                 wake_per_token: bool = False, input_member: bool = True, input_skip: bool = False):
         super().__init__()
         self.spec, self.init, self.stagger, self._staggered = spec, init, stagger, False
-        assert not (input_member and input_skip), "one way to add the input"
+        assert not (input_member and input_skip), "one way to add the input: input_skip needs input_member False"
         self.input_member, self.input_skip = input_member, input_skip
         self.model = build_encoder(spec, init, seed)
         self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
@@ -335,15 +354,18 @@ class ColumnEncoder(nn.Module):
         return merged, cols
 
 
-def column_loss(enc: ColumnEncoder, clips: Tensor, floor: float = 0.1, weight_from: str = "target") -> tuple[Tensor, dict]:
+def column_loss(enc: ColumnEncoder, clips: Tensor, floor: float = 0.1,
+                weight_from: str = "uniform") -> tuple[Tensor, dict]:
     """Next-frame prediction from every window but the last: window ending at frame t predicts frame t + 1.
-    Squared error per token, weighted by the token's change over its mean + floor. weight_from "target":
+    Squared error per token. weight_from "uniform" (default): every token weighs the same (floor unused).
+    Otherwise weighted by the token's change over its mean + floor (see the module docstring for what each
+    did to readout and prediction). weight_from "target":
     the change t -> t + 1 (copy's error), which reads the target and biases the optimum toward change
     (bend_proofs/column_input_prediction laws 12-14); "input": the change t - 1 -> t, known before the
     target (law 15: unbiased). Returns (loss, stats): per column the unweighted prediction error over
     copy's (below 1 = better than copy) and the error weighted by the target's change (floor 0.1 in stats
     whatever the training weight, so runs stay comparable)."""
-    assert weight_from in ("target", "input")
+    assert weight_from in ("uniform", "target", "input")
     s = enc.spec
     b, l = clips.shape[:2]
     wins = l - s.temporal + 1
@@ -361,13 +383,16 @@ def column_loss(enc: ColumnEncoder, clips: Tensor, floor: float = 0.1, weight_fr
         cp = patch_targets(cur.reshape(-1, 3, s.frame, s.frame), s, region)
         err = (pred - tgt).pow(2).mean(-1)
         copy_err = (cp - tgt).pow(2).mean(-1)
-        if weight_from == "input":
-            pv = patch_targets(prev.reshape(-1, 3, s.frame, s.frame), s, region)
-            change = (cp - pv).pow(2).mean(-1)
+        if weight_from == "uniform":
+            total = total + err.mean()
         else:
-            change = copy_err
-        w = change / (change.mean() + 1e-8) + floor
-        total = total + (w * err).sum() / w.sum()
+            if weight_from == "input":
+                pv = patch_targets(prev.reshape(-1, 3, s.frame, s.frame), s, region)
+                change = (cp - pv).pow(2).mean(-1)
+            else:
+                change = copy_err
+            w = change / (change.mean() + 1e-8) + floor
+            total = total + (w * err).sum() / w.sum()
         w_stat = copy_err / (copy_err.mean() + 1e-8) + 0.1
         stats[f"col{i}_vs_copy"] = float(err.mean().detach() / (copy_err.mean() + 1e-8))
         stats[f"col{i}_w_vs_copy"] = float((w_stat * err).sum().detach() / ((w_stat * copy_err).sum() + 1e-8))
