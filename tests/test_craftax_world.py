@@ -39,3 +39,26 @@ def test_worlds_step_respawn_and_effect():
     assert (np.asarray(w.state.player_position)[1] == w.spawn[1]).all()
     rep = w.report()
     assert rep["worlds"][1]["deaths"] == 1 and 0 < rep["mean"]["seen"] < 1
+
+
+def test_dig_up_a_sapling():
+    import jax.numpy as jnp
+    from craftax.craftax_classic.constants import Action, BlockType
+
+    from sili_quartz.worlds.craftax import CraftaxWorlds
+
+    w = CraftaxWorlds(1, seed=3)
+    st = w.state
+    y, x = (int(v) for v in np.asarray(st.player_position)[0])
+    # face up (direction UP), put a planted sapling there, tracked as growing
+    m = st.map.at[0, y - 1, x].set(BlockType.PLANT.value)
+    st = st.replace(map=m, player_direction=st.player_direction.at[0].set(Action.UP.value),
+                    growing_plants_positions=st.growing_plants_positions.at[0, 0].set(jnp.array([y - 1, x])),
+                    growing_plants_mask=st.growing_plants_mask.at[0, 0].set(True))
+    w.state = st
+    sap0 = int(np.asarray(st.inventory.sapling)[0])
+    out = w.step(np.array([Action.DO.value]))
+    assert out["dug"][0] and out["effective"][0]
+    assert int(np.asarray(w.state.map)[0, y - 1, x]) == BlockType.GRASS.value
+    assert int(np.asarray(w.state.inventory.sapling)[0]) == min(9, sap0 + 1)
+    assert not bool(np.asarray(w.state.growing_plants_mask)[0, 0])

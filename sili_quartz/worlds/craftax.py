@@ -10,6 +10,12 @@ No extrinsic reward is used (the env's reward is dropped) and nothing resets: th
 death (health 0 or lava) respawns the player at the world's spawn point with fresh vitals, keeping the
 world (map, mobs, plants) and the inventory. Every world steps once per decision.
 
+One change to the game (dig_saplings, on by default): DO on an unripe plant (a placed sapling) digs it up,
+back into the inventory, leaving grass, as breaking a sapling does in Minecraft. In Craftax a planted sapling
+is solid and permanent (DO on a ripe plant eats it back to a sapling), so an agent that plants around itself
+is walled in until it dies: a uniform-random agent had 1 of 8 worlds fully boxed in by 6,000 steps and 1-3
+saplings beside the player in the rest (2026-12-22).
+
 Coverage (how much of the world the agent learned about; `Coverage`, per world):
 - levels: levels reached / levels in the world (Craftax-Classic has one);
 - seen: map tiles ever in view / all map tiles;
@@ -100,10 +106,10 @@ class Coverage:
 class CraftaxWorlds:
     """n persistent Craftax-Classic worlds stepped together on the CPU (JAX). frames are uint8 (n, 64, 64, 3)."""
 
-    def __init__(self, n: int, seed: int = 0, name: str = CLASSIC):
+    def __init__(self, n: int, seed: int = 0, name: str = CLASSIC, dig_saplings: bool = True):
         import jax
         import jax.numpy as jnp
-        from craftax.craftax_classic.constants import OBS_DIM, Achievement, Action
+        from craftax.craftax_classic.constants import DIRECTIONS, OBS_DIM, Achievement, Action, BlockType
         from craftax.craftax_classic.game_logic import craftax_step
         from craftax.craftax_env import make_craftax_env_from_name
 
@@ -122,12 +128,28 @@ class CraftaxWorlds:
             obs, st = env.reset(key, params)
             return obs, st
 
-        def step_one(key, st, a):
+        def dig(st, a):
+            """DO facing an unripe plant: the sapling back into the inventory, grass in its place, its growth
+            slot freed; the action then counts as NOOP for the game (no second effect)."""
+            pos = st.player_position + DIRECTIONS[st.player_direction]
+            h, w = st.map.shape
+            inb = (pos[0] >= 0) & (pos[0] < h) & (pos[1] >= 0) & (pos[1] < w)
+            p0, p1 = jnp.clip(pos[0], 0, h - 1), jnp.clip(pos[1], 0, w - 1)
+            hit = (a == Action.DO.value) & inb & (st.map[p0, p1] == BlockType.PLANT.value)
+            new_map = st.map.at[p0, p1].set(jnp.where(hit, BlockType.GRASS.value, st.map[p0, p1]))
+            inv = st.inventory.replace(sapling=jnp.minimum(9, st.inventory.sapling + hit.astype(jnp.int32)))
+            here = jnp.all(st.growing_plants_positions == jnp.stack([p0, p1]), axis=-1) & st.growing_plants_mask
+            mask = jnp.where(hit & here, False, st.growing_plants_mask)
+            st = st.replace(map=new_map, inventory=inv, growing_plants_mask=mask)
+            return st, jnp.where(hit, Action.NOOP.value, a), hit
+
+        def step_one(key, st0, a):
+            st, a, dug = dig(st0, a) if dig_saplings else (st0, a, jnp.bool_(False))
             obs, st2, _r, done, _info = env.step_env(key, st, a, params)
-            st_noop, _ = craftax_step(key, st, jnp.int32(self.noop), params, static)
+            st_noop, _ = craftax_step(key, st0, jnp.int32(self.noop), params, static)
             diff = jax.tree_util.tree_map(lambda x, y: jnp.any(x != y), st2, st_noop)
             effective = jnp.any(jnp.stack(jax.tree_util.tree_leaves(diff)))
-            return obs, st2, done, effective
+            return obs, st2, done, effective, dug
 
         self._reset = jax.jit(jax.vmap(reset_one))
         self._step = jax.jit(jax.vmap(step_one))
@@ -170,12 +192,12 @@ class CraftaxWorlds:
 
     def step(self, actions: np.ndarray) -> dict:
         """One step of every world. actions (n,) int. Returns {"frames": (n, 64, 64, 3) uint8, "died": (n,) bool,
-        "effective": (n,) bool (the action's outcome differed from NOOP's)}."""
+        "effective": (n,) bool (the action's outcome differed from NOOP's), "dug": (n,) bool (a sapling dug up)}."""
         jax = self.jax
         self.key, k = jax.random.split(self.key)
-        obs, st, done, eff = self._step(jax.random.split(k, self.n), self.state, self.jnp.asarray(actions, self.jnp.int32))
+        obs, st, done, eff, dug = self._step(jax.random.split(k, self.n), self.state, self.jnp.asarray(actions, self.jnp.int32))
         self.state = st
-        died, eff = np.asarray(done), np.asarray(eff)
+        died, eff, dug = np.asarray(done), np.asarray(eff), np.asarray(dug)
         pos, ach = np.asarray(st.player_position), np.asarray(st.achievements)
         for i, c in enumerate(self.coverage):
             c.steps += 1
@@ -189,7 +211,7 @@ class CraftaxWorlds:
             obs = self._render()  # the respawned view
         frames = self._frames(obs)
         self.frames = frames
-        return {"frames": frames, "died": died, "effective": eff}
+        return {"frames": frames, "died": died, "effective": eff, "dug": dug}
 
     def _render(self):
         if not hasattr(self, "_render_fn"):

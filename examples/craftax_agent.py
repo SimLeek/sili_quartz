@@ -77,6 +77,10 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=3e-4, help="decoder and heads (Adam)")
     ap.add_argument("--enc-lr", type=float, default=3e-4, help="encoder blocks and merger (Adam)")
     ap.add_argument("--energy-sgd", type=float, default=3e-3, help="the encoder's energy gradient, plain SGD")
+    ap.add_argument("--enc-worlds", type=int, default=4,
+                    help="worlds whose segment clips train the encoder each segment (random each time; all 16 "
+                         "with the encoder's energy took ~11 GB, two runs ran the P40 out of memory)")
+    ap.add_argument("--no-dig", action="store_true", help="the unchanged game: planted saplings are permanent")
     ap.add_argument("--dose", type=float, default=0.33, help="the learner's decoder energy dose")
     ap.add_argument("--actor-dose", type=float, default=1.0)
     ap.add_argument("--wake-base", type=float, default=0.002,
@@ -106,7 +110,7 @@ def main() -> None:
     log = open(a.out / "log.jsonl", "a")
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}}) + "\n")
 
-    worlds = CraftaxWorlds(a.worlds, seed=a.seed)
+    worlds = CraftaxWorlds(a.worlds, seed=a.seed, dig_saplings=not a.no_dig)
     B, T = a.worlds, a.segment
     enc_spec, spec = EncoderSpec(), AgentSpec(n_actions=worlds.n_actions, noop=worlds.noop)
     agent = Agent(enc_spec, spec, a.init, a.seed, old_gpu=old).to(dev)
@@ -164,7 +168,7 @@ def main() -> None:
         clip = [prev_frame, cur_frame]
         Z, PA, ACT, LOGP = [], [], [], []
         forced = blocked = 0
-        n_eff = n_died = 0
+        n_eff = n_died = n_dug = 0
         for t in range(T):
             Z.append(agent.encode_now(clip[-2], clip[-1]))
             PA.append(prev_action)
@@ -188,6 +192,7 @@ def main() -> None:
             res = worlds.step(acts.numpy())
             n_eff += int(res["effective"].sum())
             n_died += int(res["died"].sum())
+            n_dug += int(res["dug"].sum())
             clip.append(to_tensor(res["frames"], dev))
             prev_action = acts.to(dev)
             decisions += 1
@@ -302,7 +307,8 @@ def main() -> None:
         # ---- learning: encoder (columns + energy outside Adam; merger JEPA + VICReg) ---------------------
         enc_e = agent.encoder.energy
         clear_energy_logs(enc_e)
-        col_loss, merger_loss, enc_stats = agent.encoder_losses(frames)
+        pick = torch.from_numpy(rng.choice(B, size=min(a.enc_worlds, B), replace=False)).to(dev)
+        col_loss, merger_loss, enc_stats = agent.encoder_losses(frames[pick])
         opt_enc.zero_grad(set_to_none=True)
         enc_e.inject = False
         (col_loss + merger_loss).backward(retain_graph=True)
@@ -325,7 +331,7 @@ def main() -> None:
         seg += 1
         row = {"seg": seg, "decisions": decisions, "t": round(time.time() - t0, 1),
                "act_s": round(t_act, 2), "learn_s": round(time.time() - t_seg - t_act, 2),
-               "effective": round(n_eff / (B * T), 4), "died": n_died, "forced": forced, "blocked": blocked,
+               "effective": round(n_eff / (B * T), 4), "died": n_died, "dug": n_dug, "forced": forced, "blocked": blocked,
                "loss_pg": round(float(loss_pg), 4), "loss_pred": round(float(loss_pred), 5),
                "pr": round(float(pr), 3), "dec_step_skipped": skipped, "lam": round(dual.lam, 4), "gn_dec": round(gn_dec, 3),
                "gn_enc": round(gn_enc, 3), "col_loss": round(float(col_loss), 5),
@@ -336,6 +342,7 @@ def main() -> None:
                "energy_forced": round(forced_share, 5),
                "energy_aux": None if e_aux is None else round(float(e_aux), 4),
                "energy_kl": None if e_kl is None else round(float(e_kl), 4),
+               "gpu_gib": round(torch.cuda.max_memory_allocated(dev) / 2**30, 2) if dev.type == "cuda" else 0,
                "frustrated": frustrated, "frust_level": round(float(frust_level.mean()), 4), "beta": round(beta, 4),
                **{f"reward_{k}": round(float(v.mean()), 4) for k, v in per_drive.items()},
                **{f"critic_{k}": v for k, v in critic_info.get("energy", {}).items()}}
