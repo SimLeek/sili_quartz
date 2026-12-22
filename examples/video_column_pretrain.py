@@ -126,6 +126,9 @@ def main() -> None:
     ap.add_argument("--input-skip", action="store_true",
                     help="the current frame added to every column's average (prediction = copy + average); "
                          "turns the input member off")
+    ap.add_argument("--column-from", choices=("blocks", "mlp"), default="blocks",
+                    help="block columns average the block outputs (residual stream) or the MLP hidden units "
+                         "after the GELU")
     ap.add_argument("--spec", default="{}", help="EncoderSpec overrides, JSON (e.g. a wider model, larger groups)")
     ap.add_argument("--floor", type=float, default=0.1,
                     help="with --weight-from target|input: weight per token = its change over the mean change "
@@ -179,7 +182,8 @@ def main() -> None:
                        local_wake=a.local_wake, wake_resample=a.wake_resample,
                        wake_per_token=a.wake_per_token, input_member=a.input_member,
                        input_skip=a.input_skip, attention="one_call" if a.old_gpu == "on" else "per_image",
-                       patch_embed="linear" if a.old_gpu == "on" else "conv").to(a.device)
+                       patch_embed="linear" if a.old_gpu == "on" else "conv",
+                       column_from=a.column_from).to(a.device)
     if enc.energy is not None and a.energy_sgd > 0 and a.energy_backward == "paired":
         enc.energy.record_injections = True
     if enc.energy is not None and a.energy_parts != "all":
@@ -285,7 +289,7 @@ def main() -> None:
         shown.end()
     if a.save:
         torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member, "input_skip": a.input_skip,
-                    "state": enc.model.state_dict(),
+                    "column_from": a.column_from, "state": enc.model.state_dict(),
                     "step": step}, a.save)
 
 

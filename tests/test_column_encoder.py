@@ -183,3 +183,26 @@ def test_old_gpu_paths_match_transformers_versions():
         torch.testing.assert_close(b, a, rtol=1e-10, atol=1e-10)
     torch.testing.assert_close(g1, g0, rtol=1e-10, atol=1e-10)
     assert k0 == k1  # same weights, same checkpoint keys
+
+
+def test_mlp_columns_average_the_hidden_units_after_energy():
+    s = EncoderSpec()
+    enc = ColumnEncoder(s, "random", seed=3, energy=True, input_member=True, column_from="mlp")
+    seen = []
+    hooks = [blk.mlp.act_fn.register_forward_hook(lambda _m, _a, out: seen.append(out))
+             for blk in enc.model.blocks]
+    enc.keep_neurons = True
+    clips = torch.rand(1, 3, 3, s.frame, s.frame) * 2 - 1
+    _, cols = enc(clips)
+    for h in hooks:
+        h.remove()
+    wins = 3 - s.temporal + 1
+    cur = torch.stack([clips[:, i + s.temporal - 1] for i in range(wins)], 1).reshape(-1, 3, s.frame, s.frame)
+    inp = patch_targets(cur, s, s.patch)
+    g = s.mlp // s.values
+    for c in range(s.depth // s.chunk):
+        avg = torch.stack(seen[c * s.chunk:(c + 1) * s.chunk]).mean(0).reshape(-1, s.values, g)
+        want = (avg * s.chunk + inp[..., None]) / (s.chunk + 1)
+        torch.testing.assert_close(enc.neurons[c], want.detach())
+        torch.testing.assert_close(cols[c], want.mean(-1))
+    assert enc.neurons[0].shape[-1] == g and enc.neurons[-1].shape[-1] == s.out // s.values

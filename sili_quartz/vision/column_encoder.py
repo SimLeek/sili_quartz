@@ -325,8 +325,11 @@ class ColumnEncoder(nn.Module):
     def __init__(self, spec: EncoderSpec, init: str, seed: int = 0, energy: bool = True, dose: float = 0.33,
                  stagger: bool = False, local_wake: bool = False, wake_resample: bool = True,
                  wake_per_token: bool = True, input_member: bool = True, input_skip: bool = False,
-                 attention: str = "per_image", patch_embed: str = "conv"):
-        """attention: "per_image" transformers' vision attention (the normal version); "one_call" one sdpa
+                 attention: str = "per_image", patch_embed: str = "conv", column_from: str = "blocks"):
+        """column_from: what the block columns average. "blocks" (default) each block's output, the residual
+        stream (signed, dense: never off); "mlp" each block's MLP hidden units after the GELU (and after energy,
+        what fc2 reads): mostly positive like firing rates, spec.mlp / values neurons per value. The merger
+        column reads the merged tokens either way. attention: "per_image" transformers' vision attention (the normal version); "one_call" one sdpa
         call for every image, for GPUs without flash attention (one_call_attention_). patch_embed: "conv"
         transformers' Conv3d (the normal version); "linear" the same weights as a linear layer, for older GPUs
         (linear_patch_embed_)."""
@@ -345,7 +348,14 @@ class ColumnEncoder(nn.Module):
             linear_patch_embed_(self.model)
         self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
                                      wake_per_token=wake_per_token) if energy else None)
-        self.columns = DepthColumns(self.model.blocks, spec.chunk, spec.group)
+        assert column_from in ("blocks", "mlp"), column_from
+        self.column_from = column_from
+        if column_from == "blocks":
+            self.columns = DepthColumns(self.model.blocks, spec.chunk, spec.group)
+        else:
+            assert spec.mlp % spec.values == 0 and spec.mlp // spec.values >= 2, (spec.mlp, spec.values)
+            self.columns = DepthColumns([blk.mlp.act_fn for blk in self.model.blocks], spec.chunk,
+                                        spec.mlp // spec.values)
         # keep_neurons: each forward also keeps its columns before the average over each value's group,
         # detached, in self.neurons ((tokens, values, group) per column; e.g. to show single neurons)
         self.keep_neurons, self.neurons = False, None
