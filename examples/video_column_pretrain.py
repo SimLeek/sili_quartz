@@ -139,8 +139,9 @@ def main() -> None:
                          "value's current input (copy), or pays for its firing when the next input arrives "
                          "(predict); none: the usual self-set setpoints")
     ap.add_argument("--no-task-loss", action="store_true",
-                    help="train on energy alone (its setpoint, wake and KL gradients, through Adam): no "
-                         "prediction backprop. The column loss is still measured")
+                    help="train on energy alone (its setpoint, wake and KL gradients): no prediction backprop. "
+                         "With --energy-sgd > 0 they step outside Adam at that rate (as with the task), else "
+                         "through Adam. The column loss is still measured")
     ap.add_argument("--pixels", choices=("signed", "unit"), default="signed",
                     help="pixel values in [-1, 1] or [0, 1] (input, targets and copy alike)")
     ap.add_argument("--spec", default="{}", help="EncoderSpec overrides, JSON (e.g. a wider model, larger groups)")
@@ -258,12 +259,20 @@ def main() -> None:
                  else [None] * len(params))
         opt.zero_grad(set_to_none=True)
         if a.no_task_loss:
-            (loss * 0.0).backward()  # energy's injections alone (setpoint, wake, KL), through Adam
+            (loss * 0.0).backward()  # energy's injections alone (setpoint, wake, KL)
             for p, g in zip(params, local):
                 if g is not None:
                     p.grad = g if p.grad is None else p.grad + g
-            gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
-            opt.step()
+            if a.energy_sgd > 0:  # plain steps outside Adam, as energy's part of the other paths
+                gn = float(torch.linalg.vector_norm(torch.stack(
+                    [p.grad.norm() for p in params if p.grad is not None])))
+                with torch.no_grad():
+                    for p in params:
+                        if p.grad is not None:
+                            p.add_(p.grad, alpha=-a.energy_sgd)
+            else:
+                gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
+                opt.step()
         elif a.energy_sgd > 0 and enc.energy is not None and a.energy_backward == "paired":
             task, e_grads = paired_backward(loss, enc.energy, params)
             e_grads = _add(e_grads, local)
