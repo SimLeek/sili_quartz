@@ -12,12 +12,16 @@ columns predict it, then each column's prediction (block chunks, then the merger
 for timing). Closing the window keeps training.
 
 The predictions are shown as single neurons (--show-averages: the averaged values): each column's tile is a
-2 x 2 grid of full images, one per neuron of each value's group (neuron 0 top left to 3 bottom right), each
+2 x 2 grid of full images (4 x 4 with --column-from mlp), one per neuron of each value's group (neuron 0
+top left, then row by row), each
 neuron averaged across the chunk's blocks with the input member; the four images' mean is the average.
 
 Every --log-every steps: train loss, per column the prediction error over copy's (below 1 = better than
 copy), energy's forced share, and the same on held-out clips (the test split, fixed sample). See
 sili_quartz/vision/column_encoder.py and bend_proofs/column_input_prediction.
+
+--pixels unit: pixel values in [0, 1] (light, never negative) instead of [-1, 1], for the input, the targets
+and copy alike (e.g. with --column-from mlp, whose GELU units can't go much below 0).
 """
 
 from __future__ import annotations
@@ -70,7 +74,8 @@ def neuron_mosaic(neurons, spec: EncoderSpec, region: int) -> torch.Tensor:
     return imgs.reshape(n, c, h, w, k, k).permute(0, 1, 4, 2, 5, 3).reshape(n, c, k * h, k * w)
 
 
-def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int], aspect: float = 16 / 9) -> np.ndarray:
+def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int], aspect: float = 16 / 9,
+                      unit: bool = False) -> np.ndarray:
     """The step's scored windows in frame order, one grid image each: every clip trained on in the step is one
     cell (a row of tiles, see the module docstring), all clips playing together. (scored windows, height,
     width, 3) uint8 BGR (OpenCV's order, which displayarray shows); each tile frame x frame (pooled predictions
@@ -97,7 +102,7 @@ def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int], aspect
     cells = torch.cat([cells, cells.new_zeros(rows * cols - b, *cells.shape[1:])])
     grid = cells.reshape(rows, cols, n, 3, h + 2, w + 2).permute(2, 3, 0, 4, 1, 5)
     grid = grid.reshape(n, 3, rows * (h + 2), cols * (w + 2))[:, :, :-2, :-2]
-    img = ((grid.clamp(-1, 1) + 1) * 127.5).round().byte()
+    img = (grid.clamp(0, 1) * 255 if unit else (grid.clamp(-1, 1) + 1) * 127.5).round().byte()
     return img.flip(1).permute(0, 2, 3, 1).contiguous().cpu().numpy()
 
 
@@ -129,6 +134,8 @@ def main() -> None:
     ap.add_argument("--column-from", choices=("blocks", "mlp"), default="blocks",
                     help="block columns average the block outputs (residual stream) or the MLP hidden units "
                          "after the GELU")
+    ap.add_argument("--pixels", choices=("signed", "unit"), default="signed",
+                    help="pixel values in [-1, 1] or [0, 1] (input, targets and copy alike)")
     ap.add_argument("--spec", default="{}", help="EncoderSpec overrides, JSON (e.g. a wider model, larger groups)")
     ap.add_argument("--floor", type=float, default=0.1,
                     help="with --weight-from target|input: weight per token = its change over the mean change "
@@ -191,17 +198,19 @@ def main() -> None:
         assert enc.energy.inject_parts <= {"sp", "wake", "kl"}, a.energy_parts
     params = list(enc.parameters())
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
+    def px(x):  # the data comes in [-1, 1]
+        return (x + 1) / 2 if a.pixels == "unit" else x
     if a.synthetic:
         def draw(r, n):
-            return moving_squares(n, a.length, spec.frame, r, a.device)
+            return px(moving_squares(n, a.length, spec.frame, r, a.device))
         eval_sets = [draw(eval_rng, EVAL_BATCH) for _ in range(max(1, a.eval_clips // EVAL_BATCH))]
     else:
         train = VideoSplit(a.data / f"train{a.split}.u8", a.data / f"train{a.split}.json")
         test = VideoSplit(a.data / f"test{a.split}.u8", a.data / f"test{a.split}.json")
 
         def draw(r, n):
-            return train.sample(n, a.length, r, a.device)
-        eval_sets = [test.sample(EVAL_BATCH, a.length, eval_rng, a.device)
+            return px(train.sample(n, a.length, r, a.device))
+        eval_sets = [px(test.sample(EVAL_BATCH, a.length, eval_rng, a.device))
                      for _ in range(max(1, a.eval_clips // EVAL_BATCH))]
     log = open(a.out, "w")
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "spec": vars(spec),
@@ -222,7 +231,8 @@ def main() -> None:
                 n_used = keep[0].shape[1]
                 keep = [nr.reshape(k.shape[0], n_used + 1, k.shape[2], *nr.shape[1:])[:, :n_used]
                         for nr, k in zip(enc.neurons, keep)]
-            shown.send(prediction_panels(clips, keep, spec, enc.regions, aspect=a.show_aspect))
+            shown.send(prediction_panels(clips, keep, spec, enc.regions, aspect=a.show_aspect,
+                                             unit=a.pixels == "unit"))
         # local wake (--local-wake): the wake gradient on each fired neuron's own fc1 only, energy's like the rest
         local = (enc.energy.local_wake_grads(params) if enc.energy is not None and enc.energy.wake_local
                  else [None] * len(params))
@@ -289,7 +299,7 @@ def main() -> None:
         shown.end()
     if a.save:
         torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member, "input_skip": a.input_skip,
-                    "column_from": a.column_from, "state": enc.model.state_dict(),
+                    "column_from": a.column_from, "pixels": a.pixels, "state": enc.model.state_dict(),
                     "step": step}, a.save)
 
 

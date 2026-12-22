@@ -206,7 +206,7 @@ def linear_patch_embed_(model: nn.Module) -> None:
 
 
 def patchify(frames: Tensor, spec: EncoderSpec) -> Tensor:
-    """frames (N, temporal, 3, H, W) in [-1, 1] -> tokens (N * grid^2, 3 * temporal * patch^2), in the Qwen
+    """frames (N, temporal, 3, H, W) in [-1, 1] (or [0, 1]) -> tokens (N * grid^2, 3 * temporal * patch^2), in the Qwen
     processor's order per sample: (h / m, w / m, m, m), each token's vector (c, t, py, px)."""
     n, tp, c, h, w = frames.shape
     p, m = spec.patch, spec.merge
@@ -371,7 +371,7 @@ class ColumnEncoder(nn.Module):
             self._staggered = True
 
     def forward(self, clips: Tensor) -> tuple[Tensor, list[Tensor]]:
-        """clips (B, L, 3, H, W) in [-1, 1]. Each of the L - temporal + 1 windows of `temporal` frames is one
+        """clips (B, L, 3, H, W) in [-1, 1] (or [0, 1]). Each of the L - temporal + 1 windows of `temporal` frames is one
         image (grid (1, g, g)). Returns the merged tokens (B * windows * (g / m)^2, out) and per column
         (chunks, then the merger) its predicted values (tokens, values)."""
         s = self.spec

@@ -42,6 +42,7 @@ def load(ckpt: Path | None, init: str, device) -> ColumnEncoder:
         enc = ColumnEncoder(EncoderSpec(**c["spec"]), c["init"], energy=False)
         state = {k: v for k, v in c["state"].items() if ".act_fn.fc." not in k}  # older checkpoints duplicated fc1
         enc.model.load_state_dict(state)
+    enc.pixels = "signed" if ckpt is None else c.get("pixels", "signed")  # what it was trained on
     return enc.to(device).eval()
 
 
@@ -61,7 +62,8 @@ def features(enc: ColumnEncoder, frames: np.ndarray, device, batch: int = 32) ->
     s = enc.spec
     feats = []
     for i in range(0, len(frames), batch):
-        x = torch.from_numpy(frames[i:i + batch]).to(device).permute(0, 1, 4, 2, 3).float() / 127.5 - 1.0
+        x = torch.from_numpy(frames[i:i + batch]).to(device).permute(0, 1, 4, 2, 3).float()
+        x = x / 255 if enc.pixels == "unit" else x / 127.5 - 1.0
         merged, _ = enc(x)
         feats.append(merged.reshape(x.shape[0], -1, merged.shape[-1]).mean(1).cpu())
     return torch.cat(feats)
