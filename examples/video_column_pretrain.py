@@ -2,7 +2,11 @@
 
     python examples/video_column_pretrain.py --out RUN.jsonl --init zero|random [--no-energy]
         [--data ~/datasets/ucf101/prep_64_10fps --split 1 | --synthetic] [--steps N] [--seconds S]
-        [--batch 4] [--length 6] [--lr 1e-3] [--seed 0] [--save RUN.pt] [--silent]
+        [--batch 4] [--length 6] [--lr 3e-4] [--seed 0] [--save RUN.pt] [--silent]
+
+Defaults are the chosen recipe (user, 2026-12-22; docs/results/2026-12-22-merged-token-information.md):
+block columns + input member, uniform loss, energy target "predict" outside Adam (--energy-sgd 3e-3),
+pixels in [0, 1], lr 3e-4; then examples/merger_pretrain.py (JEPA + VICReg merger) on the checkpoint.
 
 A displayarray window (moderngl branch: pip install "git+https://github.com/SimLeek/displayarray@moderngl")
 streams every training prediction (StreamDisplay): each step's clips as a grid, one cell per clip, all
@@ -122,7 +126,7 @@ def main() -> None:
                          "setpoint error is)")
     ap.add_argument("--local-wake", action="store_true",
                     help="the wake gradient on the fired neuron's own input weights only (not backpropagated)")
-    ap.add_argument("--energy-sgd", type=float, default=0.0,
+    ap.add_argument("--energy-sgd", type=float, default=3e-3,
                     help="> 0: energy's gradients kept out of Adam's moments and applied after its step as plain "
                          "SGD at this lr (two backwards: task alone, then energy alone); 0: all through Adam")
     ap.add_argument("--energy-backward", choices=("two", "paired"), default="two",
@@ -136,15 +140,15 @@ def main() -> None:
     ap.add_argument("--column-from", choices=("blocks", "mlp"), default="blocks",
                     help="block columns average the block outputs (residual stream) or the MLP hidden units "
                          "after the GELU")
-    ap.add_argument("--energy-target", choices=("none", "copy", "predict"), default="none",
-                    help="with --pixels unit: energy drives each block MLP neuron toward its "
+    ap.add_argument("--energy-target", choices=("none", "copy", "predict"), default="predict",
+                    help="with --pixels unit (default predict; none with --no-energy): energy drives each block MLP neuron toward its "
                          "value's current input (copy), or pays for its firing when the next input arrives "
                          "(predict); none: the usual self-set setpoints")
     ap.add_argument("--no-task-loss", action="store_true",
                     help="train on energy alone (its setpoint, wake and KL gradients): no prediction backprop. "
                          "With --energy-sgd > 0 they step outside Adam at that rate (as with the task), else "
                          "through Adam. The column loss is still measured")
-    ap.add_argument("--pixels", choices=("signed", "unit"), default="signed",
+    ap.add_argument("--pixels", choices=("signed", "unit"), default="unit",
                     help="pixel values in [-1, 1] or [0, 1] (input, targets and copy alike)")
     ap.add_argument("--spec", default="{}", help="EncoderSpec overrides, JSON (e.g. a wider model, larger groups)")
     ap.add_argument("--floor", type=float, default=0.1,
@@ -164,7 +168,7 @@ def main() -> None:
                     help="clips per step (4: about the readout of 16 at the same wall time, closer to real time; "
                          "docs/results/2026-12-21-column-encoder.md)")
     ap.add_argument("--length", type=int, default=6, help="frames per clip (temporal - 1 + windows)")
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--eval-clips", type=int, default=64,
@@ -200,7 +204,10 @@ def main() -> None:
         a.old_gpu = "on" if old else "off"
     spec = EncoderSpec(**json.loads(a.spec))
     spec.check()
-    assert a.energy_target == "none" or a.pixels == "unit", "--energy-target asks for activity = pixel: --pixels unit"
+    if a.no_energy:
+        a.energy_target = "none"
+    assert a.energy_target == "none" or a.pixels == "unit", \
+        "--energy-target asks for activity = pixel: --pixels unit, or --energy-target none"
     assert not a.no_task_loss or not a.no_energy, "--no-task-loss trains on energy alone"
     enc = ColumnEncoder(spec, a.init, a.seed, energy=not a.no_energy, dose=a.dose, stagger=a.stagger,
                        local_wake=a.local_wake, wake_resample=a.wake_resample,

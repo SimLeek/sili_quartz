@@ -1,6 +1,6 @@
 """Train only the merger (the down-projection to merged tokens) of a column-encoder checkpoint, blocks frozen.
 
-    python examples/merger_pretrain.py --base RUN.pt --objective none|jepa|vicreg|jepa_vicreg|vae --out M.jsonl
+    python examples/merger_pretrain.py --base RUN.pt [--objective jepa_vicreg|none|jepa|vicreg|vae] --out M.jsonl
         --save M.pt --data ~/datasets/ucf101/prep_64_10fps [--merger-input residual|mlp] [--steps 10000]
         [--batch 16] [--lr 3e-4] [--readout-clips 3000]
 
@@ -98,7 +98,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", type=Path, required=True, help="column-encoder checkpoint (blocks kept frozen)")
     ap.add_argument("--objective", choices=("none", "jepa", "vicreg", "jepa_vicreg", "vae"),
-                    required=True)
+                    default="jepa_vicreg",
+                    help="default jepa_vicreg: keeps the most motion (docs/results/2026-12-22-merged-token-information.md)")
     ap.add_argument("--merger-input", choices=("residual", "mlp"), default="residual")
     ap.add_argument("--readout-clips", type=int, default=3000, help="0: no readout at the end")
     ap.add_argument("--out", type=Path, required=True)

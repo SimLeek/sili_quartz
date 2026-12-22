@@ -60,3 +60,14 @@ merger input −0.16.
 
 - One run per setting; steps differ across runs (the 20-minute batches stopped near 1,100 steps).
 - A linear map gives a lower bound on what is kept; a nonlinear decoder could find more.
+
+## Chosen default (user, 2026-12-22)
+
+Blocks + predictive energy with a JEPA+VICReg merger: the two settings that stood out on change kept, and
+enough for the AI's input side. `examples/video_column_pretrain.py` now defaults to:
+- block columns with the input member and the uniform loss;
+- energy target "predict", outside Adam (`--energy-sgd 3e-3`);
+- pixels in [0, 1] and lr 3e-4.
+
+`--init` is still required. `--no-energy` switches the energy target to none. `examples/merger_pretrain.py`
+now defaults to `--objective jepa_vicreg`.
