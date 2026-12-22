@@ -62,3 +62,25 @@ def test_dig_up_a_sapling():
     assert int(np.asarray(w.state.map)[0, y - 1, x]) == BlockType.GRASS.value
     assert int(np.asarray(w.state.inventory.sapling)[0]) == min(9, sap0 + 1)
     assert not bool(np.asarray(w.state.growing_plants_mask)[0, 0])
+
+
+def test_respawn_clears_hostile_mobs_only_in_the_dead_world():
+    import jax.numpy as jnp
+
+    from sili_quartz.worlds.craftax import CraftaxWorlds
+
+    w = CraftaxWorlds(2, seed=4)
+    st = w.state
+    sp = jnp.asarray(w.spawn)
+    z = st.zombies
+    # a zombie right beside the spawn in both worlds, one far away in world 0
+    pos = z.position.at[:, 0].set(sp + jnp.array([0, 1])).at[0, 1].set(sp[0] + jnp.array([20, 20]))
+    mask = z.mask.at[:, 0].set(True).at[0, 1].set(True)
+    mm = st.mob_map.at[jnp.arange(2), pos[:, 0, 0], pos[:, 0, 1]].set(True)
+    w.state = st.replace(zombies=z.replace(position=pos, mask=mask, health=z.health.at[:, :2].set(5)),
+                         mob_map=mm, player_health=st.player_health.at[0].set(0))
+    w._respawn(np.array([True, False]))
+    zm = np.asarray(w.state.zombies.mask)
+    y, x = (int(v) for v in np.asarray(pos)[0, 0])
+    assert not zm[0, 0] and not zm[0, 1] and zm[1, 0]  # every zombie gone in the dead world, none elsewhere
+    assert not bool(np.asarray(w.state.mob_map)[0, y, x])

@@ -10,6 +10,12 @@ No extrinsic reward is used (the env's reward is dropped) and nothing resets: th
 death (health 0 or lava) respawns the player at the world's spawn point with fresh vitals, keeping the
 world (map, mobs, plants) and the inventory. Every world steps once per decision.
 
+A respawn also removes every zombie, skeleton and arrow in that world (and their tiles in mob_map); new
+ones spawn afterwards by the game's usual random rules (user, 2026-12-22). In Craftax a death ends the
+episode and the next starts in a fresh world, so nothing waits at the spawn. Keeping the world without this made a loop: the zombie that killed the player stayed at the
+spawn and killed it again, median 16 steps between deaths for a uniform-random agent, nearly every death
+with a zombie at distance 1 (2026-12-22).
+
 One change to the game (dig_saplings, on by default): DO on an unripe plant (a placed sapling) digs it up,
 back into the inventory, leaving grass, as breaking a sapling does in Minecraft. In Craftax a planted sapling
 is solid and permanent (DO on a ripe plant eats it back to a sapling), so an agent that plants around itself
@@ -158,6 +164,22 @@ class CraftaxWorlds:
         obs, self.state = self._reset(jax.random.split(k, n))
         self.spawn = np.asarray(self.state.player_position).copy()
         self._fresh = self.state  # vitals to respawn with
+
+        def clear_hostile(st, dead):
+            """One world: if dead, drop every zombie, skeleton and arrow (cows stay)."""
+            mob_map = st.mob_map
+            out = {}
+            for name in ("zombies", "skeletons", "arrows"):
+                m = getattr(st, name)
+                gone = m.mask & dead
+                h, w = mob_map.shape
+                py, px = jnp.clip(m.position[:, 0], 0, h - 1), jnp.clip(m.position[:, 1], 0, w - 1)
+                if name != "arrows":  # arrows are not in mob_map
+                    mob_map = mob_map.at[py, px].set(jnp.where(gone, False, mob_map[py, px]))
+                out[name] = m.replace(mask=m.mask & ~gone)
+            return st.replace(mob_map=mob_map, **out)
+
+        self._clear_hostile = jax.jit(jax.vmap(clear_hostile))
         maps, pos = np.asarray(self.state.map), np.asarray(self.state.player_position)
         self.coverage = [Coverage(maps.shape[1:], OBS_DIM, self.n_actions, len(Achievement)) for _ in range(n)]
         for c, m, p in zip(self.coverage, maps, pos):
@@ -182,6 +204,7 @@ class CraftaxWorlds:
             m = d.reshape((-1,) + (1,) * (old.ndim - 1))
             return jnp.where(m, new, old)
 
+        st = self._clear_hostile(st, d)
         self.state = st.replace(
             player_position=pick(jnp.asarray(self.spawn), st.player_position),
             player_health=pick(fr.player_health, st.player_health), player_food=pick(fr.player_food, st.player_food),
