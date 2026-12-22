@@ -100,7 +100,9 @@ def test_no_charge_while_gated_off_but_held_keys_still_tire():
     while not tired:
         _, tired = tw.end_decision({1: 1.0}, 0.5, charge=False)
         t += 0.5
-    assert tired == [1] and t <= 6.0  # held without a break: released within the hold limit
+    # held without a break: released at the hold limit (below 0 the column recharges at the base drive, so the
+    # net drain is cost - drive = 2 / hold_s: hold_s exactly, + one 0.5 s step)
+    assert tired == [1] and t <= 6.5
     fire, _ = tw.end_decision({}, 0.5, charge=True)
     assert fire == [0]  # charging again: the column that was nearly full fires
 
@@ -147,3 +149,17 @@ def test_a_column_without_tokens_fires_but_is_never_forced_or_masked():
     _set(tw, [0.0, 1.999])
     fire, _ = tw.end_decision({}, 2.0, scale=1.0)
     assert 1 in fire and 1 in tw.pending
+
+
+def test_a_tired_column_recharges_while_gated_off_and_never_fires():
+    tw = Twitch([[0], [1]], rate_per_min=10.0, hold_s=6.0, seed=0)
+    tw.energy.load_states([torch.zeros(2)], "cpu")
+    blocked_after = []
+    for k in range(400):  # hold column 0 for 40 s, then let go; gated off throughout (no frustration)
+        _fire, tired = tw.end_decision({0: 1.0} if k < 200 else {}, 0.2, charge=True, scale=0.0)
+        assert not _fire
+        if k >= 210:
+            blocked_after.append(0 in tired)
+    assert not any(blocked_after)  # released: no longer blocked
+    # the unused column was never charged toward a twitch: noise dips it below 0, the recharge lifts it back
+    assert float(tw.energy.states[0][1]) < 0.2
