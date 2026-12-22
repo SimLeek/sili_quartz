@@ -58,14 +58,25 @@ def clip_frames(split: VideoSplit, idx: list[int], length: int) -> np.ndarray:
 
 
 @torch.no_grad()
-def features(enc: ColumnEncoder, frames: np.ndarray, device, batch: int = 32) -> torch.Tensor:
+def features(enc: ColumnEncoder, frames: np.ndarray, device, batch: int = 32, source: str = "merged") -> torch.Tensor:
+    """Per clip, the mean over tokens and windows of: "merged" the merged tokens (what a later model reads);
+    "mlp" every block's MLP hidden units after the GELU, concatenated (depth x mlp; the MLP column neurons)."""
     s = enc.spec
     feats = []
+    hidden = []
+    hooks = ([b.mlp.act_fn.register_forward_hook(lambda _m, _i, out: hidden.append(out)) for b in enc.model.blocks]
+             if source == "mlp" else [])
     for i in range(0, len(frames), batch):
         x = torch.from_numpy(frames[i:i + batch]).to(device).permute(0, 1, 4, 2, 3).float()
         x = x / 255 if enc.pixels == "unit" else x / 127.5 - 1.0
+        hidden.clear()
         merged, _ = enc(x)
-        feats.append(merged.reshape(x.shape[0], -1, merged.shape[-1]).mean(1).cpu())
+        if source == "mlp":
+            feats.append(torch.cat([h.reshape(x.shape[0], -1, h.shape[-1]).mean(1) for h in hidden], -1).cpu())
+        else:
+            feats.append(merged.reshape(x.shape[0], -1, merged.shape[-1]).mean(1).cpu())
+    for h in hooks:
+        h.remove()
     return torch.cat(feats)
 
 
@@ -104,6 +115,8 @@ def orientation(enc: ColumnEncoder, device) -> dict:
             for ph in range(4):
                 g = torch.cos(2 * math.pi * (xx * math.cos(th) + yy * math.sin(th)) / period + ph * math.pi / 2)
                 clip = g.expand(3, -1, -1)[None, None].expand(1, s.temporal + 1, 3, -1, -1).to(device) * 0.8
+                if enc.pixels == "unit":  # the same grating in the range the encoder was trained on
+                    clip = (clip + 1) / 2
                 acts.clear()
                 enc(clip)
                 resp[a, f] += acts[0].abs().mean(0).cpu() / 4
@@ -127,6 +140,8 @@ def main() -> None:
     ap.add_argument("--clips", type=int, default=3000)
     ap.add_argument("--length", type=int, default=8)
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--features", choices=("merged", "mlp"), default="merged",
+                    help="read out the merged tokens, or every block's MLP hidden units (see features)")
     ap.add_argument("--device", default="cuda:0")
     a = ap.parse_args()
     rng = np.random.default_rng(0)
@@ -143,7 +158,8 @@ def main() -> None:
     encs = [(str(c), load(c, "", a.device)) for c in a.ckpt]
     encs += [(f"untrained {i}", load(None, i, a.device)) for i in a.untrained.split(",") if i]
     for name, enc in encs:
-        acc = readout(features(enc, ftr, a.device), ytr, features(enc, fte, a.device), yte, a.device)
+        acc = readout(features(enc, ftr, a.device, source=a.features), ytr,
+                      features(enc, fte, a.device, source=a.features), yte, a.device)
         rows.append({"encoder": name, "readout": round(acc, 4), **orientation(enc, a.device)})
         print(json.dumps(rows[-1]), flush=True)
     if a.out:
