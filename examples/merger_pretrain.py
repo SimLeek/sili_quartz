@@ -27,6 +27,12 @@ MLP column neurons, the features whose class readout beat the merged tokens').
 Energy is off (the blocks are frozen; the merger trains on its objective alone). The saved checkpoint has the
 base's format with the new merger, for tools/probes/encoder_probe.py.
 
+Shown (unless --silent) every --show-every steps in the shared displayarray window (press p there to pack
+the streams), one stream per run: 4 held-out clips, one row each, played window by window; per row the input
+frame, the base's own merged tokens and this merger's tokens, each merged token (2 x 2 patches) coloured by
+the first 3 principal components of that set's tokens (similar tokens, similar colours; the base's fit once,
+the merger's refit per batch with signs kept from the previous fit).
+
 Logged every --log-every steps: the objective's parts, and on held-out clips the merged tokens' mean per-
 dimension spread and their participation ratio (effective number of dimensions used, 1 = collapsed).
 At the end (--readout-clips > 0): the action-class readout of the merged tokens as in
@@ -107,6 +113,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-every", type=int, default=500)
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--silent", action="store_true", help="no display")
+    ap.add_argument("--show-every", type=int, default=100)
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     c = torch.load(a.base, map_location="cpu")
@@ -167,6 +175,61 @@ def main() -> None:
             x = x_in[-1]
         return z.reshape(b, windows, m_tok, out), x.reshape(b, windows, m_tok, -1)
 
+    shown, show_clips, base_img, basis = None, None, None, [None]
+    if not a.silent:
+        from displayarray import StreamDisplay  # moderngl branch; needs a display
+        try:
+            shown = StreamDisplay(a.out.stem, shared=True)
+        except TypeError:
+            shown = StreamDisplay(a.out.stem)
+        show_clips = test.sample(4, 21, np.random.default_rng(7), a.device)
+        show_clips = (show_clips + 1) / 2 if unit else show_clips
+    g = spec.grid // spec.merge
+
+    def pca_image(z, prev=None):
+        """(B, W, tokens, out) -> (B, W, g, g, 3) uint8 by the first 3 principal components; the basis."""
+        f = z.reshape(-1, z.shape[-1]).float()
+        mu = f.mean(0)
+        _, _, v = torch.linalg.svd(f - mu, full_matrices=False)
+        v = v[:3]
+        if prev is not None:
+            v = v * torch.sign((v * prev).sum(1, keepdim=True) + 1e-12)
+        sc = (f - mu) @ v.T
+        lo, hi = torch.quantile(sc, 0.02, 0), torch.quantile(sc, 0.98, 0)
+        img = ((sc - lo) / (hi - lo + 1e-9)).clamp(0, 1) * 255
+        return img.reshape(*z.shape[:2], g, g, 3).to(torch.uint8).cpu().numpy(), v
+
+    def panels(merger_img):
+        b, w = merger_img.shape[:2]
+        cell = spec.frame
+        frames = []
+        up = lambda im: np.kron(im, np.ones((cell // g, cell // g, 1), np.uint8))
+        clip_u8 = ((show_clips if unit else (show_clips + 1) / 2).clamp(0, 1) * 255).to(torch.uint8)
+        clip_u8 = clip_u8.permute(0, 1, 3, 4, 2).cpu().numpy()
+        for t in range(w):
+            rows = []
+            for i in range(b):
+                sep = np.full((cell, 4, 3), 255, np.uint8)
+                rows.append(np.concatenate([clip_u8[i, t + spec.temporal - 1], sep, up(base_img[i, t]), sep,
+                                            up(merger_img[i, t])], 1))
+                rows.append(np.full((4, rows[-1].shape[1], 3), 255, np.uint8))
+            f = np.concatenate(rows[:-1], 0)[..., ::-1]  # RGB -> BGR
+            frames.append(np.kron(f, np.ones((2, 2, 1), np.uint8)))
+        return frames
+
+    def show(step):
+        if shown is None or shown.exited():
+            return
+        merger.eval()
+        with torch.no_grad():
+            z, _ = merged_of(show_clips)
+        img, basis[0] = pca_image(z, basis[0])
+        shown.send(panels(img))
+
+    if shown is not None:
+        with torch.no_grad():
+            base_img, _ = pca_image(merged_of(show_clips, own=True)[0])
+        show(0)
     log = open(a.out, "w")
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}}) + "\n")
     t0 = time.time()
@@ -207,6 +270,8 @@ def main() -> None:
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
+        if step % a.show_every == 0:
+            show(step)
         if target is not None:
             with torch.no_grad():
                 for pt, pm in zip(target.parameters(), merger.parameters()):
@@ -253,6 +318,8 @@ def main() -> None:
         log.write(json.dumps(row) + "\n")
         log.flush()
         print(json.dumps(row), flush=True)
+    if shown is not None:
+        shown.end()
     if a.save and a.objective != "none":
         torch.save({**{k: v for k, v in c.items() if k != "state"}, "state": enc.model.state_dict(),
                     "merger_objective": a.objective, "merger_input": a.merger_input,
