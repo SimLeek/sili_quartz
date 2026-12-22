@@ -9,7 +9,9 @@ streams every training prediction (StreamDisplay): each step's clips as a grid, 
 playing their scored windows in frame order, spread evenly until the next step's arrive. Each cell, left to
 right: the current frame (copy's prediction), the actual next frame, the next frame pooled as the block
 columns predict it, then each column's prediction (block chunks, then the merger). --silent: no window (e.g.
-for timing). Closing the window keeps training.
+for timing). Every run streams to one shared window, each under its run's name (press p there to pack
+them; --own-window for a window of its own); it closes 30 s after the last run ends. Closing the window
+keeps training.
 
 The predictions are shown as single neurons (--show-averages: the averaged values): each column's tile is a
 2 x 2 grid of full images (4 x 4 with --column-from mlp), one per neuron of each value's group (neuron 0
@@ -178,6 +180,8 @@ def main() -> None:
                          "embedding as a linear layer); off: transformers' own versions (preferred on newer "
                          "GPUs); auto: on below compute capability 8.0 (e.g. the P40)")
     ap.add_argument("--silent", action="store_true", help="no prediction window")
+    ap.add_argument("--own-window", action="store_true",
+                    help="this run's own window instead of the one shared by every run on the machine")
     ap.add_argument("--show-every", type=int, default=1, help="steps between batches sent to the window")
     ap.add_argument("--show-averages", action="store_true",
                     help="the window shows each column's averaged values (default: its single neurons, a 2 x 2 "
@@ -231,7 +235,12 @@ def main() -> None:
     shown = None
     if not a.silent:
         from displayarray import StreamDisplay  # moderngl branch; needs a display (pass --silent without one)
-        shown = StreamDisplay(a.out.stem)  # the window is named after the run
+        # one window shared by every run on the machine (press p there to pack them), the stream named after
+        # the run; --own-window: this run's own window. A displayarray without shared windows: its own window
+        try:
+            shown = StreamDisplay(a.out.stem, shared=not a.own_window)
+        except TypeError:
+            shown = StreamDisplay(a.out.stem)
     def save(path: Path) -> None:
         torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member,
                     "input_skip": a.input_skip, "column_from": a.column_from, "pixels": a.pixels,
