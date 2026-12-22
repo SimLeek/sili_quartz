@@ -837,3 +837,98 @@ def test_rate_source_blend_runs_from_out_to_mixed():
                 site.module(torch.ones(1, 5, 4))
         en.remove()
         assert torch.allclose(site.rate, ref)
+
+
+def test_wake_resample_draws_signs_per_fired_entry():
+    import torch
+    from torch import nn
+
+    from sili_quartz.energy.energy_scan import ScanEnergy, ScanSite
+
+    site = ScanSite(nn.Identity(), mean=1.0, cost=0.5)
+    en = ScanEnergy([site])
+    en.wake_resample, en.reactivity, en.precision, en.unit_precision = True, 0.0, 0.0, 0.0
+    en.set_dose(drive_scale=200.0, noise_scale=0.0)  # every neuron fires on the first token
+    x = torch.full((1, 1, 64), 0.01, requires_grad=True)
+    site.module(x).sum().backward()
+    g = x.grad[0, 0]
+    wake = g[(g.abs() > 0) & (g.abs() < 0.5)]  # fired entries: no task gradient, only the wake's 1e-2
+    assert wake.numel() > 32 and bool((wake > 0).any()) and bool((wake < 0).any())  # both signs among the fires
+    en.remove()
+
+
+def test_entry_mean_of_one_is_the_plain_scan_and_scales_drive_and_decay():
+    h, e, noise, dose = _inputs()
+    e1, e2 = e.clone(), e.clone()
+    g1, c1, k1 = energy_scan_reference(h, e1, noise, dose, want_c=True)
+    g2, c2, k2 = energy_scan_reference(h, e2, noise, dose, want_c=True, entry_mean=torch.ones_like(h))
+    assert torch.equal(g1, g2) and torch.equal(c1, c2) and torch.equal(e1, e2)
+    # one token: c = e * (1 - decay * m) + drive * m + expl * noise
+    m = torch.full((1, h.shape[1]), 2.5)
+    e3 = e.clone()
+    _, _, c3 = energy_scan_reference(h[:1], e3, noise[:1], dose, want_c=True, entry_mean=m)
+    drive, _, decay, expl = dose.tolist()
+    torch.testing.assert_close(c3[0], e * (1 - decay * 2.5) + drive * 2.5 + expl * noise[0])
+
+
+def test_entry_mean_settles_activity_at_the_entry_on_the_setpoint():
+    """A neuron whose activity is its entry (mean x m) settles at energy 1 (the setpoint), whatever m:
+    drive and decay both scale with m, drive_mult = div / (div - 1) centres it."""
+    div, mean, cost = 10.0, 0.4, 0.3
+    dm = div / (div - 1)
+    drive = cost * mean * dm
+    dose = torch.tensor([drive, cost, drive / div, 0.0])
+    m = torch.tensor([0.2, 1.0, 2.5])
+    T = 5000  # the slowest (m 0.2) has a time constant of ~370 tokens
+    h = (mean * m).expand(T, 3).clone()
+    e = torch.zeros(3)
+    energy_scan_reference(h, e, torch.zeros(T, 3), dose, entry_mean=m.expand(T, 3))
+    torch.testing.assert_close(e, torch.ones(3), atol=1e-3, rtol=0)
+
+
+def test_predictive_pays_for_each_activity_at_the_next_token():
+    h, e, noise, dose = _inputs(T=6)
+    m = torch.rand(h.shape, generator=torch.Generator().manual_seed(1)) + 0.5
+    e1 = e.clone()
+    g1, c1, k1 = energy_scan_reference(h, e1, noise, dose, want_c=True, entry_mean=m, predictive=True)
+    # by hand: token t's energy pays for token t - 1's activity, token 0 pays nothing
+    drive, cost, decay, expl = dose.tolist()
+    ee, paid = e.clone(), torch.zeros_like(e)
+    for t in range(h.shape[0]):
+        c = ee * (1 - decay * m[t]) + drive * m[t] + expl * noise[t]
+        torch.testing.assert_close(k1[t], c)
+        ne = c - cost * paid
+        x = h[t]
+        paid = torch.where(x.abs() > 1e-4, x, 0.0).abs()
+        fire, shut = ne >= 2.0, ne <= -2.0
+        assert torch.equal(g1[t], (~fire & ~shut & (x.abs() > 1e-4)).float())
+        ee = torch.where(fire, 0.0, torch.where(shut, -2.0, ne))
+    torch.testing.assert_close(e1, ee)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("predictive", [False, True])
+def test_triton_matches_reference_with_entry_mean(predictive):
+    h, e, noise, dose = _inputs(T=9, M=3000, device="cuda")
+    m = torch.rand(h.shape, device="cuda") * 2 + 0.1
+    e1, e2 = e.clone(), e.clone()
+    g1, k1, c1 = energy_scan(h, e1, noise, dose, want_c=True, entry_mean=m, predictive=predictive)
+    g2, k2, c2 = energy_scan_reference(h, e2, noise, dose, want_c=True, entry_mean=m, predictive=predictive)
+    torch.testing.assert_close(g1, g2)
+    torch.testing.assert_close(k1, k2)
+    torch.testing.assert_close(c1, c2, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(e1, e2, atol=1e-5, rtol=1e-5)
+
+
+def test_predictive_setpoint_gradient_lands_on_the_activity_paid_for():
+    """predictive: token t's setpoint error moves token t - 1's activity; the last token gets none."""
+    site_mod = nn.Identity()
+    site = ScanSite(site_mod, mean=0.5, predictive=True)
+    en = ScanEnergy([site])
+    en.precision, en.unit_precision, en.wake_gradient = 0.0, 0.0, 0.0
+    b, t, n = 2, 5, 7
+    site.entry_mean = torch.rand(b, t, n) + 0.5
+    h = (torch.rand(b, t, n) + 0.1).requires_grad_(True)
+    site_mod(h).sum().mul(0).backward()
+    g = h.grad
+    assert g[:, -1].abs().sum() == 0 and g[:, :-1].abs().sum() > 0

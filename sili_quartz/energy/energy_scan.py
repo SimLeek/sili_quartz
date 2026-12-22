@@ -53,22 +53,31 @@ DENSITY_RANGE = (0.02, 0.8)  # a measured KL density is clamped here (<= 0.8 p, 
 
 
 def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0,
-                          want_c: bool = False):
+                          want_c: bool = False, entry_mean: Tensor | None = None, predictive: bool = False):
     """h, noise: (T, M); e: (M,) state, updated in place; dose: [drive, cost, decay, exploration], (4,)
     or (4, M) (a dose per column, e.g. per model: ScanSite.dose_mult).
+    entry_mean (T, M): a multiplier on drive and decay per entry (the activity energy balances at, entry
+    by entry, e.g. the input: ScanSite.entry_mean). predictive: each entry's activity is paid for at the
+    next token, against that token's drive (fire, then the input arrives: ScanSite.predictive); the first
+    token pays nothing, the last token's activity is never paid for.
     Returns gate (T, M) in h's dtype and const (T, M) in h's dtype; with want_c also
-    c (T, M) float32 = e * (1 - decay) + drive + noise, the energy before the token's activity cost."""
+    c (T, M) float32 = e * (1 - decay) + drive + noise, the energy before the activity cost."""
     if dose.dim() == 2:
         drive, cost, decay, expl = (v.float() for v in dose)
     else:
         drive, cost, decay, expl = (float(v) for v in dose)
     gates, consts, cs = [], [], []
+    paid = torch.zeros_like(e)  # predictive: the last token's activity
     for t in range(h.shape[0]):
         x = h[t].float() / scale
         alive = x.abs() > ACTIVATION_THRESHOLD
-        c = e * (1 - decay) + drive + expl * noise[t]
+        m = 1.0 if entry_mean is None else entry_mean[t].float()
+        c = e * (1 - decay * m) + drive * m + expl * noise[t]
         cs.append(c.clone())
-        ne = c - cost * torch.where(alive, x, 0.0).abs()
+        xa = torch.where(alive, x, 0.0).abs()
+        if predictive:
+            xa, paid = paid, xa
+        ne = c - cost * xa
         fire, shut = ne >= 2.0, ne <= -2.0
         shut_v = torch.where(shut, e + 2.0, 0.0)
         ne = torch.where(fire, 0.0, torch.where(shut, -2.0, ne))
@@ -82,8 +91,9 @@ def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, sca
 
 if triton is not None:
     @triton.jit
-    def _energy_scan_kernel(h_ptr, noise_ptr, e_ptr, gate_ptr, const_ptr, dose_ptr, c_ptr, T, M, scale, DR, DS,
-                            BLOCK: tl.constexpr, STORE_C: tl.constexpr):
+    def _energy_scan_kernel(h_ptr, noise_ptr, e_ptr, gate_ptr, const_ptr, dose_ptr, c_ptr, em_ptr, T, M, scale, DR,
+                            DS, BLOCK: tl.constexpr, STORE_C: tl.constexpr, HAS_EM: tl.constexpr,
+                            PREDICTIVE: tl.constexpr):
         # dose[k] at dose_ptr + k * DR + column * DS: (4,) is DR 1, DS 0; (4, M) is DR M, DS 1
         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < M
@@ -93,14 +103,24 @@ if triton is not None:
         decay = tl.load(dose_ptr + 2 * DR + dcol)
         expl = tl.load(dose_ptr + 3 * DR + dcol)
         e = tl.load(e_ptr + offs, mask=mask, other=0.0)
+        paid = tl.zeros((BLOCK,), dtype=tl.float32)  # PREDICTIVE: the last token's activity
         for t in range(T):
             x = tl.load(h_ptr + t * M + offs, mask=mask, other=0.0).to(tl.float32) / scale
             nz = tl.load(noise_ptr + t * M + offs, mask=mask, other=0.0)
             alive = tl.abs(x) > 1e-4
-            c = e * (1.0 - decay) + drive + expl * nz
+            if HAS_EM:
+                m = tl.load(em_ptr + t * M + offs, mask=mask, other=1.0).to(tl.float32)
+                c = e * (1.0 - decay * m) + drive * m + expl * nz
+            else:
+                c = e * (1.0 - decay) + drive + expl * nz
             if STORE_C:
                 tl.store(c_ptr + t * M + offs, c, mask=mask)
-            ne = c - cost * tl.abs(tl.where(alive, x, 0.0))
+            xa = tl.abs(tl.where(alive, x, 0.0))
+            if PREDICTIVE:
+                ne = c - cost * paid
+                paid = xa
+            else:
+                ne = c - cost * xa
             fire = ne >= 2.0
             shut = ne <= -2.0
             shut_v = tl.where(shut, e + 2.0, 0.0)
@@ -125,8 +145,8 @@ def _triton_runs(device: torch.device) -> bool:
             with torch.cuda.device(idx):  # Triton launches on the current device
                 z = torch.zeros(1, 1, device=device)
                 _energy_scan_kernel[(1,)](z, z, torch.zeros(1, device=device), torch.empty_like(z), torch.empty_like(z),
-                                          torch.zeros(4, device=device), z, 1, 1, 1.0, 1, 0, BLOCK=256,
-                                          STORE_C=False)
+                                          torch.zeros(4, device=device), z, z, 1, 1, 1.0, 1, 0, BLOCK=256,
+                                          STORE_C=False, HAS_EM=False, PREDICTIVE=False)
                 torch.cuda.synchronize(device)
             _TRITON_OK[idx] = True
         except (RuntimeError, ValueError) as err:
@@ -136,10 +156,11 @@ def _triton_runs(device: torch.device) -> bool:
     return _TRITON_OK[idx]
 
 
-def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0, want_c: bool = False):
+def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0, want_c: bool = False,
+                entry_mean: Tensor | None = None, predictive: bool = False):
     """Same contract as energy_scan_reference; Triton on CUDA where it runs, the loop elsewhere."""
     if triton is None or not h.is_cuda or not _triton_runs(h.device):
-        return energy_scan_reference(h, e, noise, dose, scale, want_c)
+        return energy_scan_reference(h, e, noise, dose, scale, want_c, entry_mean, predictive)
     h = h.contiguous()
     T, M = h.shape
     dose = dose.contiguous()
@@ -148,10 +169,15 @@ def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float 
     gate = torch.empty_like(h)
     const = torch.empty_like(h)
     c = torch.empty((T, M), device=h.device, dtype=torch.float32) if want_c else gate
+    if entry_mean is not None:
+        assert entry_mean.shape == (T, M), (tuple(entry_mean.shape), (T, M))
+        entry_mean = entry_mean.float().contiguous()
     block = 256
     with torch.cuda.device(h.device):  # Triton launches on the current device
-        _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, c, T, M, float(scale),
-                                                     dr, ds, BLOCK=block, STORE_C=want_c)
+        _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, c,
+                                                     gate if entry_mean is None else entry_mean, T, M,
+                                                     float(scale), dr, ds, BLOCK=block, STORE_C=want_c,
+                                                     HAS_EM=entry_mean is not None, PREDICTIVE=predictive)
     return (gate, const, c) if want_c else (gate, const)
 
 
@@ -186,6 +212,21 @@ class _AddGrad(torch.autograd.Function):
             owner.share_stats.setdefault(ctx.i, []).append(ns / (ns + ng + 1e-30))
             extra = extra + sp.to(g.dtype)
         return g + extra, None, None, None, None, None
+
+
+def paired_backward(loss: Tensor, energy: "ScanEnergy", params: list[Tensor]) -> tuple[list, list]:
+    """One backward, two cotangents: the task loss's and energy's (record_injections must have been on in
+    the forward). Returns (task grads, energy grads) per param, None where unused: the same numbers as a
+    task-only backward plus an energy-only one (bend_proofs/one_backward_energy), in one traversal of
+    the graph (autograd's batched gradients: each op's backward runs once on both cotangents)."""
+    surrogate = sum((x * g.detach()).sum() for x, g in energy.injections) if energy.injections else None
+    if surrogate is None:
+        task = torch.autograd.grad(loss, params, allow_unused=True)
+        return list(task), [None] * len(params)
+    outs = torch.stack([loss, surrogate.to(loss.dtype)])
+    both = torch.autograd.grad(outs, params, grad_outputs=torch.eye(2, device=loss.device, dtype=loss.dtype),
+                               is_grads_batched=True, allow_unused=True)
+    return [None if g is None else g[0] for g in both], [None if g is None else g[1] for g in both]
 
 
 @dataclass
@@ -242,6 +283,19 @@ class ScanSite:
     # the self-set setpoints' normalisation. Exploration noise stays as is (capped at 0.001 at any usual
     # dose). None = 1. Must stay > 0.
     mean_mult: Tensor | None = None
+    # with ScanEnergy.wake_local: the parameters this site's wake gradient trains (e.g. the weight and bias of
+    # the linear layer feeding the activation); the wake's backward stops at them, earlier layers get nothing
+    local: list[Tensor] | None = None
+    # per entry, the activity energy balances at, over the site mean: (b, t, n), set before each call (e.g. the
+    # input each neuron should carry, column_encoder's energy_target). Multiplies drive and decay entry by
+    # entry (as mean_mult does per row). Not with self-set or given rates (rate_tau, rate): the entry is the
+    # setpoint. None = the site mean everywhere.
+    entry_mean: Tensor | None = None
+    # an entry's activity is paid for at the next token, against that token's drive: the neuron fires (a
+    # prediction), then the input arrives and gives energy, then the setpoint difference is taken. The
+    # setpoint error's gradient reaches the activity it paid for (token t - 1); the last token's activity is
+    # paid for by no one.
+    predictive: bool = False
 
 
 class ScanEnergy:
@@ -287,7 +341,19 @@ class ScanEnergy:
         # backward (0 = off). Signs are per (site, neuron), fixed by wake_seed.
         self.wake_gradient = WAKE_GRADIENT
         self.wake_seed = 0
+        # wake_resample: a fresh random sign for every fired entry (mean zero across fires: Adam, which rescales a
+        # consistent push to a full step, averages it out instead of drifting) instead of a fixed sign per neuron
+        self.wake_resample = False
+        # wake_per_token: the wake gradient divided by the call's token count (t, or t x rows when rows are samples
+        # of one model), as the setpoint error is. Per entry (False, the original) its strength relative to a
+        # mean task loss grows with the batch: with many rows (e.g. one per image position) it swamps the task.
+        self.wake_per_token = False
         self.wake_signs: list[Tensor | None] = [None] * len(sites)
+        # wake_local: the wake gradient is not added in the backward; each call's (site, input, wake gradient)
+        # goes to wake_pending, and local_wake_grads() backpropagates it to the site's `local` parameters only
+        # (a local rule: no wake gradient through every earlier layer). Setpoint and KL are unchanged.
+        self.wake_local = False
+        self.wake_pending: list[tuple[int, Tensor, Tensor]] = []
         self.aux_terms: list[Tensor] = []
         # share_stats[site]: the setpoint's share |sp| / (|sp| + |g|) of the gradient at the site in this
         # step's backwards, g = everything else arriving there (setpoint_shares() reads them). Under Adam
@@ -297,6 +363,11 @@ class ScanEnergy:
         self.inject = True  # False: the backward adds no energy gradients (a second backward, _AddGrad)
         # a subset of {"sp", "wake", "kl"}: the backward adds only those of energy's gradients; None = all
         self.inject_parts: set[str] | None = None
+        # True: no gradient is added in the backward; each call's input x and energy's gradient for it
+        # (the inject_parts sum) go to self.injections instead, so the caller can backpropagate energy's
+        # part as its own cotangent: sum((x * g).sum()) is a surrogate whose gradient is exactly energy's
+        self.record_injections = False
+        self.injections: list[tuple[Tensor, Tensor]] = []
         # KL weight per model (batch row, rows_independent), (b,): multiplies both KLs' gradient for that row
         # on top of precision (each row's KL terms touch only its own entries). None = 1. Must stay >= 0.
         self.precision_mult: Tensor | None = None
@@ -382,6 +453,7 @@ class ScanEnergy:
         self.aux_terms = []  # also drops terms a checkpointed recompute added during the last backward
         self.kl_terms = []
         self.share_stats = {}
+        self.wake_pending = []
         self.step_seed = seed
         self.snapshots = [None] * len(self.sites)
         if at_rest:
@@ -432,6 +504,11 @@ class ScanEnergy:
             rate = lvl if rate is None else rate * lvl
         if rate is not None:
             x = x / rate
+        em = None
+        if site.entry_mean is not None:
+            assert rate is None, f"site {i}: entry_mean replaces per-neuron rates (rate, rate_tau)"
+            assert site.entry_mean.shape == (b, t, n), (tuple(site.entry_mean.shape), (b, t, n))
+            em = site.entry_mean.detach().float().transpose(0, 1).reshape(t, b * n)
         dose = self.doses[i]
         if site.dose_mult is not None:
             dm = site.dose_mult.to(device=x.device, dtype=torch.float32).reshape(-1)
@@ -468,32 +545,54 @@ class ScanEnergy:
         want_c = want_aux or want_wake or (tracing and self.trace_mode == "setpoint")
         c = None
         if want_c:
-            gate, const, c = energy_scan(x.detach(), self.states[i], noise, dose, site.scale, want_c=True)
+            gate, const, c = energy_scan(x.detach(), self.states[i], noise, dose, site.scale, want_c=True,
+                                         entry_mean=em, predictive=site.predictive)
             cost = dose[1]
             sp_g = wake_g = x.new_zeros(0, dtype=torch.float32)
+            xs = (x.detach().float() / site.scale).abs()
             if want_aux:
                 # energy's setpoint error reactivity/2 * (c - cost*|x| - setpoint)^2: its gradient wrt x,
-                # added in the backward (no graph kept); the value is kept for logging only
-                dev = c - cost * (x.detach().float() / site.scale).abs() - self.setpoint
+                # added in the backward (no graph kept); the value is kept for logging only. predictive: token
+                # t's energy pays for token t - 1's activity, so the gradient lands one token earlier
+                if site.predictive:
+                    dev = c[1:] - cost * xs[:-1] - self.setpoint
+                else:
+                    dev = c - cost * xs - self.setpoint
                 # per token: the sum over tokens becomes a mean (per row when rows are separate models)
                 r_tok = self.reactivity / (t if self.rows_independent else t * b)
                 self.aux_terms.append((r_tok / 2 * dev.pow(2).sum()).detach())
-                sp_g = r_tok * dev * (-cost * torch.sign(x.detach().float()) / site.scale)
+                sign = torch.sign(x.detach().float())
+                if site.predictive:
+                    sp_g = torch.zeros_like(xs)
+                    sp_g[:-1] = r_tok * dev * (-cost * sign[:-1] / site.scale)
+                else:
+                    sp_g = r_tok * dev * (-cost * sign / site.scale)
             if want_wake:
-                xs = (x.detach().float() / site.scale).abs()
-                fired = (c - cost * torch.where(xs > ACTIVATION_THRESHOLD, xs, torch.zeros_like(xs))) >= 2.0
+                xa = torch.where(xs > ACTIVATION_THRESHOLD, xs, torch.zeros_like(xs))
+                if site.predictive:
+                    xa = torch.cat([torch.zeros_like(xa[:1]), xa[:-1]])
+                fired = (c - cost * xa) >= 2.0
                 if self.wake_signs[i] is None or self.wake_signs[i].numel() != b * n:
                     gen = torch.Generator().manual_seed(self.wake_seed * 1_000_003 + i)
                     self.wake_signs[i] = (torch.randint(0, 2, (b * n,), generator=gen) * 2 - 1).float().to(x.device)
-                wake_g = self.wake_gradient * fired.float() * self.wake_signs[i]
+                w_size = self.wake_gradient / ((t if self.rows_independent else t * b) if self.wake_per_token else 1)
+                if self.wake_resample:
+                    signs = torch.randint(0, 2, fired.shape, device=x.device).float() * 2 - 1
+                    wake_g = w_size * fired.float() * signs
+                else:
+                    wake_g = w_size * fired.float() * self.wake_signs[i]
+                if self.wake_local:
+                    assert site.local, f"wake_local: site {i} has no local parameters (ScanSite.local)"
+                    self.wake_pending.append((i, x, wake_g))
+                    wake_g = x.new_zeros(0, dtype=torch.float32)
             if sp_g.numel() or wake_g.numel():
-                x = _AddGrad.apply(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), self, i)
+                x = self._add_grad(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), i)
         else:
-            gate, const = energy_scan(x.detach(), self.states[i], noise, dose, site.scale)
+            gate, const = energy_scan(x.detach(), self.states[i], noise, dose, site.scale, entry_mean=em,
+                                      predictive=site.predictive)
         if want_kl:
             kl_g = self._kl_grad(i, x.detach(), gate, const, t, b, n, mm)
-            x = _AddGrad.apply(x, x.new_zeros(0, dtype=torch.float32), x.new_zeros(0, dtype=torch.float32), kl_g,
-                               self, i)
+            x = self._add_grad(x, x.new_zeros(0, dtype=torch.float32), x.new_zeros(0, dtype=torch.float32), kl_g, i)
         if not self.effects:
             out = x
         elif self.col > 1 and n % self.col == 0:
@@ -545,6 +644,34 @@ class ScanEnergy:
                 self.trace[i] = hit.float().mean(-1).detach()
         out = out.reshape(t, b, n).transpose(0, 1)
         return out[:, 0] if one_step else out
+
+    def local_wake_grads(self, params: list[Tensor]) -> list[Tensor | None]:
+        """wake_local: the wake gradients recorded since the last call, each backpropagated to its site's
+        `local` parameters only, summed per parameter; aligned with params (None where none). Keeps the graph
+        (retain_graph): call after the forward, before the step's other backwards. Clears the record."""
+        pending, self.wake_pending = self.wake_pending, []
+        index = {id(p): k for k, p in enumerate(params)}
+        out: list[Tensor | None] = [None] * len(params)
+        for i, x, g in pending:
+            local = self.sites[i].local
+            grads = torch.autograd.grad(x, local, g.to(x.dtype), retain_graph=True, allow_unused=True)
+            for p, gp in zip(local, grads):
+                k = index.get(id(p))
+                if gp is not None and k is not None:
+                    out[k] = gp if out[k] is None else out[k] + gp
+        return out
+
+    def _add_grad(self, x: Tensor, sp: Tensor, wake: Tensor, kl: Tensor, i: int) -> Tensor:
+        if not self.record_injections:
+            return _AddGrad.apply(x, sp, wake, kl, self, i)
+        parts = self.inject_parts
+        g = None
+        for name, part in (("sp", sp), ("wake", wake), ("kl", kl)):
+            if part.numel() and (parts is None or name in parts):
+                g = part.to(x.dtype) if g is None else g + part.to(x.dtype)
+        if g is not None:
+            self.injections.append((x, g))
+        return x
 
     def _kl_grad(self, i: int, x: Tensor, gate: Tensor, const: Tensor, t: int, b: int, n: int,
                  mm: Tensor | None = None) -> Tensor:

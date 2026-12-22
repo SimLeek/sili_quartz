@@ -66,11 +66,6 @@ disagree, and offline A8b-family runs read with probe v4 (graph-dead vs conditio
       chunks vs click chunks (clicking in the air swings the arm every click, holding swings once: the
       visual-change rewards may favour clicks).
 
-## Last before merge (user, 2026-12-09 review)
-
-- [ ] Names, not acronyms, for variables in every file this PR changes (`sp_g` -> `setpoint_grad`, `hs` ->
-      `hidden_states`, ...); known acronyms stay (`kl`). Add linting to the repo (ruff config, as sili__new
-      has; there is none today) with an acronym-variable check that allows `kl`. Lowest priority: last.
 
 ## Kept on the model (proven or mostly proven)
 
@@ -614,6 +609,34 @@ Queued on Bee after the trap repeats (code 51240a5, B's recipe, T injected every
 
 ## Next PR: small random-init and zero-init models in a new world (user, 2026-12-20)
 
+Order (user, 2026-12-20, PR start; branch `research/small-models-new-world`):
+
+- Part 1, the image encoder alone:
+  - [x] Bend: column-average input prediction on the image tokenizer (`bend_proofs/column_input_prediction`:
+        raw-input target has no trivial minimiser, several neurons per predicted value, alpha ~1 / beta ~0
+        gradient mix, change weighting, stages agree).
+  - [x] Small random-init and zero-init Qwen3.5-style models, several per GPU, training in parallel; only
+        the embedding / input-predicting part (`sili_quartz/vision/column_encoder.py`, 4 runs per P40).
+        Acting comes with Part 2's full models.
+  - [x] Download a dataset of small videos for next-input prediction (UCF-101, 64 x 64 at 10 fps,
+        `tools/data/ucf101_prep.py`).
+  - [x] Verify it predicts well (against copy) and gives useful information to later parts of the model
+        (docs/results/2026-12-21-column-encoder.md: default uniform loss + input member ties copy, readout
+        13% vs pixels' 11.5%; opt-in target weighting reaches 16.5%; orientation-selective neurons appear;
+        energy's gradient kept out of Adam; zero init learns). Not checked: "object" columns deep.
+  - Later parts of the series go on their own PRs based on this branch (user, 2026-12-21); this branch
+    merges into main when the series is done.
+- Part 2, the RL system:
+  - [ ] The full small models (same two inits), several per GPU, training and acting in parallel.
+  - [ ] Energy settings that need no healthy reference model (items below).
+  - [ ] Craftax-Classic, maybe Craftax, with the needed changes (no extrinsic reward, no level resets).
+  - [ ] Model-game pairs running in parallel.
+  - [ ] Display: stitch the 64x64 screens with 1-pixel borders (OpenCV or similar), kept within the screen's
+        width and height, shown with displayarray.
+  - [ ] Update the launcher.
+  - [ ] Fix the input predictor (items below).
+- Part 3: the rest of the items in this section.
+
 Same RL (the ENL33FN / EFX_ctl setup), different AI, different world. Goal: given a world and a body, learn
 as much about the world as possible (often the same as becoming as competent as possible).
 
@@ -746,6 +769,32 @@ as much about the world as possible (often the same as becoming as competent as 
   against `noop_dev` (and both together). Keep K small even though the small models make probes cheap,
   so the method carries over to large models without much cost; K is an arm (e.g. 2 / 4 / 8), reported
   with its cost per decision.
+
+## Later: sparser column neurons (user, 2026-12-21: record, explore later)
+
+The column encoder's single neurons are always on: on the batch-4 checkpoint a group's 4 neurons are
+anti-correlated (-0.21 to -0.30), 3-5x the target's scale, and cancel into the average; only 6-12% of block
+outputs or MLP hidden units are near zero (docs/results/2026-12-21-column-encoder.md section 7). Levers, one
+arm each:
+
+- [ ] energy's KL density lower (0.1-0.2) instead of DENSITY_RANGE's ceiling 0.8 (no reference model)
+- [ ] columns read from the MLP hidden units (which energy gates) instead of the residual stream, as
+      PerTokenTether's `model=` option does
+
+## Later, in sili: energy step speed (user, 2026-12-20)
+
+- [ ] Profile and speed up energy's step in sili's CUDA engine, not in torch (sili is the repo made for
+      kernels). Torch numbers on the P40 (column encoder, batch 16): no energy 107 ms/step, energy in Adam
+      199, energy outside Adam with two backwards 266, with the paired backward 283
+      (bend_proofs/one_backward_energy). Candidates: energy's per-site small ops around the scan (~92 ms
+      in torch, unprofiled), and a fused two-cotangent backward that reads each weight and saved
+      activation once for both channels (same arithmetic as two backwards; saves traffic and launches).
+
+## Later: linting (user, 2026-12-09 review; deferred 2026-12-20 behind getting RL working reliably)
+
+- [ ] Names, not acronyms, for variables (`sp_g` -> `setpoint_grad`, `hs` -> `hidden_states`, ...); known
+      acronyms stay (`kl`). Add linting to the repo (ruff config, as sili__new has; there is none today)
+      with an acronym-variable check that allows `kl`. After the small-model RL PR.
 
 ## Later PR: longer time horizons (user, 2026-12-14)
 
