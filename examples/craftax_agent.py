@@ -46,7 +46,7 @@ from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
 DRIVES = ("energy", "episodic", "progress", "noop_dev")
 
 
-def tile(frames: np.ndarray, scale: int = 3) -> np.ndarray:
+def tile(frames: np.ndarray, scale: int = 2) -> np.ndarray:
     """(n, H, W, 3) uint8 RGB -> one BGR image, the screens in a near-square grid with 1-pixel white borders."""
     n, h, w, _ = frames.shape
     cols = int(math.ceil(math.sqrt(n)))
@@ -192,7 +192,7 @@ def main() -> None:
             prev_action = acts.to(dev)
             decisions += 1
             if shown is not None and decisions % a.show_every == 0 and not shown.exited():
-                shown.send(tile(res["frames"]))
+                shown.send([tile(res["frames"])])  # a list of frames (one here)
         actor_states = list(energy.states)
         carry = out["carry"].next()  # the stream the actor played: the next segment's start
         energy.end_step()
@@ -264,15 +264,25 @@ def main() -> None:
             ratio = torch.exp(lp_new - logp_old[:, :n_tr])
             loss_pg = -torch.min(ratio * adv_d, ratio.clamp(1 - a.ppo_eps, 1 + a.ppo_eps) * adv_d).mean()
         pr = torch.stack([participation_ratio(out["mid"][b]) for b in range(B)]).mean()
-        loss_h = dual.penalty(pr)
+        # PR is 0 / 0 while the layer outputs nothing (zero init, before energy breaks the symmetry): no health
+        # term then, and the dual's floor is set from defined readings only
+        pr_ok = bool(torch.isfinite(pr)) and float(pr) >= 1.0
+        loss_h = dual.penalty(pr) if pr_ok else torch.zeros((), device=dev)
         loss = loss_pg + a.w_health * loss_h + a.w_pred * loss_pred
         if critic_loss is not None:
             loss = loss + critic_loss
         opt_dec.zero_grad(set_to_none=True)
-        loss.backward()
-        gn_dec = float(torch.nn.utils.clip_grad_norm_(dec_params, 1.0))
-        opt_dec.step()
-        dual.update(float(pr.detach()))
+        skipped = not bool(torch.isfinite(loss))
+        gn_dec = float("nan")
+        if not skipped:
+            loss.backward()
+            gn_dec = float(torch.nn.utils.clip_grad_norm_(dec_params, 1.0))
+            if math.isfinite(gn_dec):
+                opt_dec.step()
+            else:
+                skipped = True
+        if pr_ok:
+            dual.update(float(pr.detach()))
         e_aux, e_kl = energy.aux_loss(), energy.kl_loss()
         forced_share = energy.forced_share()
         energy.end_step()
@@ -317,7 +327,7 @@ def main() -> None:
                "act_s": round(t_act, 2), "learn_s": round(time.time() - t_seg - t_act, 2),
                "effective": round(n_eff / (B * T), 4), "died": n_died, "forced": forced, "blocked": blocked,
                "loss_pg": round(float(loss_pg), 4), "loss_pred": round(float(loss_pred), 5),
-               "pr": round(float(pr), 3), "lam": round(dual.lam, 4), "gn_dec": round(gn_dec, 3),
+               "pr": round(float(pr), 3), "dec_step_skipped": skipped, "lam": round(dual.lam, 4), "gn_dec": round(gn_dec, 3),
                "gn_enc": round(gn_enc, 3), "col_loss": round(float(col_loss), 5),
                "merger_loss": round(float(merger_loss), 4), **{k: round(v, 4) for k, v in enc_stats.items()},
                "tokens_pr": round(participation_ratio_np(Zs.reshape(-1, Zs.shape[-1])[:4096].float()), 2),
