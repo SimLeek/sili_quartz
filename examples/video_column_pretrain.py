@@ -161,6 +161,9 @@ def main() -> None:
                     help="held-out clips per evaluation, drawn in batches of 16 whatever --batch (the same clips "
                          "for every batch size)")
     ap.add_argument("--save", type=Path, default=None)
+    ap.add_argument("--save-at", default="",
+                    help="also save at these steps, comma-separated, next to --save as STEM_stepN.pt (e.g. to "
+                         "compare with a shorter run)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--old-gpu", choices=("auto", "on", "off"), default="auto",
                     help="on: the older-GPU paths (attention in one sdpa call for all images, the patch "
@@ -219,6 +222,13 @@ def main() -> None:
     if not a.silent:
         from displayarray import StreamDisplay  # moderngl branch; needs a display (pass --silent without one)
         shown = StreamDisplay(a.out.stem)  # the window is named after the run
+    def save(path: Path) -> None:
+        torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member,
+                    "input_skip": a.input_skip, "column_from": a.column_from, "pixels": a.pixels,
+                    "state": enc.model.state_dict(), "step": step}, path)
+
+    save_at = {int(x) for x in a.save_at.split(",") if x}
+    assert not save_at or a.save, "--save-at needs --save"
     t0, step = time.time(), 0
     while (not a.steps or step < a.steps) and (not a.seconds or time.time() - t0 < a.seconds):
         clips = draw(rng, a.batch)
@@ -273,6 +283,8 @@ def main() -> None:
             gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
             opt.step()
         step += 1
+        if step in save_at:
+            save(a.save.with_name(f"{a.save.stem}_step{step}.pt"))
         if step % a.log_every == 0 or step == 1:
             row = {"step": step, "t": round(time.time() - t0, 1), "loss": round(float(loss.detach()), 5), "gn": round(gn, 3),
                    **{k: round(v, 4) for k, v in stats.items()}}
@@ -298,9 +310,7 @@ def main() -> None:
     if shown is not None:
         shown.end()
     if a.save:
-        torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member, "input_skip": a.input_skip,
-                    "column_from": a.column_from, "pixels": a.pixels, "state": enc.model.state_dict(),
-                    "step": step}, a.save)
+        save(a.save)
 
 
 def _add(grads: list, more: list) -> list:
