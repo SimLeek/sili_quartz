@@ -29,9 +29,10 @@ base's format with the new merger, for tools/probes/encoder_probe.py.
 
 Shown (unless --silent) every --show-every steps in the shared displayarray window (press p there to pack
 the streams), one stream per run: 4 held-out clips, one row each, played window by window; per row the input
-frame, the base's own merged tokens and this merger's tokens, each merged token (2 x 2 patches) coloured by
-the first 3 principal components of that set's tokens (similar tokens, similar colours; the base's fit once,
-the merger's refit per batch with signs kept from the previous fit).
+frame, then all of each merged token's numbers for the base's own merger and for this merger (out = values x
+neurons: each token drawn as its (3, out_px, out_px) values, each value a square of its neurons; colours scaled by the set's 1st-99th percentile, the base's once, the merger's per batch),
+then this merger's tokens coloured by their first 3 principal components (similar tokens, similar colours;
+refit per batch, signs kept from the previous fit).
 
 Logged every --log-every steps: the objective's parts, and on held-out clips the merged tokens' mean per-
 dimension spread and their participation ratio (effective number of dimensions used, 1 = collapsed).
@@ -175,7 +176,7 @@ def main() -> None:
             x = x_in[-1]
         return z.reshape(b, windows, m_tok, out), x.reshape(b, windows, m_tok, -1)
 
-    shown, show_clips, base_img, basis = None, None, None, [None]
+    shown, show_clips, base_raw, basis = None, None, None, [None]
     if not a.silent:
         from displayarray import StreamDisplay  # moderngl branch; needs a display
         try:
@@ -199,19 +200,37 @@ def main() -> None:
         img = ((sc - lo) / (hi - lo + 1e-9)).clamp(0, 1) * 255
         return img.reshape(*z.shape[:2], g, g, 3).to(torch.uint8).cpu().numpy(), v
 
-    def panels(merger_img):
+    n_per = spec.out // spec.values
+    side = int(round(n_per ** 0.5))
+    assert side * side == n_per, "raw view: neurons per value must be a square"
+
+    def raw_image(z, lo=None, hi=None):
+        """(B, W, tokens, out) -> (B, W, g * side * out_px, same, 3) uint8: every number of every token."""
+        b, w = z.shape[:2]
+        p = spec.out_px
+        x = z.reshape(b, w, g, g, 3, p, p, side, side).float()  # value-major: (3, p, p) values x neurons
+        if lo is None:
+            f = x.flatten()[:: max(1, x.numel() // 200_000)]
+            lo, hi = torch.quantile(f, 0.01), torch.quantile(f, 0.99)
+        x = ((x - lo) / (hi - lo + 1e-9)).clamp(0, 1) * 255
+        # (b, w, token row, pixel row, neuron row, token col, pixel col, neuron col, rgb): each pixel a
+        # side x side block of its neurons, so a token reads as one picture
+        x = x.permute(0, 1, 2, 5, 7, 3, 6, 8, 4).reshape(b, w, g * side * p, g * side * p, 3)
+        return x.to(torch.uint8).cpu().numpy(), lo, hi
+
+    def panels(merger_img, merger_raw):
         b, w = merger_img.shape[:2]
         cell = spec.frame
         frames = []
-        up = lambda im: np.kron(im, np.ones((cell // g, cell // g, 1), np.uint8))
+        up = lambda im: np.kron(im, np.ones((cell // im.shape[0], cell // im.shape[1], 1), np.uint8))
         clip_u8 = ((show_clips if unit else (show_clips + 1) / 2).clamp(0, 1) * 255).to(torch.uint8)
         clip_u8 = clip_u8.permute(0, 1, 3, 4, 2).cpu().numpy()
         for t in range(w):
             rows = []
             for i in range(b):
                 sep = np.full((cell, 4, 3), 255, np.uint8)
-                rows.append(np.concatenate([clip_u8[i, t + spec.temporal - 1], sep, up(base_img[i, t]), sep,
-                                            up(merger_img[i, t])], 1))
+                rows.append(np.concatenate([clip_u8[i, t + spec.temporal - 1], sep, up(base_raw[i, t]), sep,
+                                            up(merger_raw[i, t]), sep, up(merger_img[i, t])], 1))
                 rows.append(np.full((4, rows[-1].shape[1], 3), 255, np.uint8))
             f = np.concatenate(rows[:-1], 0)[..., ::-1]  # RGB -> BGR
             frames.append(np.kron(f, np.ones((2, 2, 1), np.uint8)))
@@ -224,11 +243,11 @@ def main() -> None:
         with torch.no_grad():
             z, _ = merged_of(show_clips)
         img, basis[0] = pca_image(z, basis[0])
-        shown.send(panels(img))
+        shown.send(panels(img, raw_image(z)[0]))
 
     if shown is not None:
         with torch.no_grad():
-            base_img, _ = pca_image(merged_of(show_clips, own=True)[0])
+            base_raw = raw_image(merged_of(show_clips, own=True)[0])[0]
         show(0)
     log = open(a.out, "w")
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}}) + "\n")
