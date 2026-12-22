@@ -135,7 +135,7 @@ def main() -> None:
                     help="block columns average the block outputs (residual stream) or the MLP hidden units "
                          "after the GELU")
     ap.add_argument("--energy-target", choices=("none", "copy", "predict"), default="none",
-                    help="with --column-from mlp --pixels unit: energy drives each block MLP neuron toward its "
+                    help="with --pixels unit: energy drives each block MLP neuron toward its "
                          "value's current input (copy), or pays for its firing when the next input arrives "
                          "(predict); none: the usual self-set setpoints")
     ap.add_argument("--no-task-loss", action="store_true",

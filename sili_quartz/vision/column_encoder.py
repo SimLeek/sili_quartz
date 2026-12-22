@@ -351,8 +351,10 @@ class ColumnEncoder(nn.Module):
         """column_from: what the block columns average. "blocks" (default) each block's output, the residual
         stream (signed, dense: never off); "mlp" each block's MLP hidden units after the GELU (and after energy,
         what fc2 reads): mostly positive like firing rates, spec.mlp / values neurons per value. The merger
-        column reads the merged tokens either way. energy_target (with column_from "mlp" and pixels in
-        [0, 1]): what energy drives each block MLP neuron toward, attach_energy's target. attention: "per_image" transformers' vision attention (the normal version); "one_call" one sdpa
+        column reads the merged tokens either way. energy_target (pixels in [0, 1]): what energy drives each
+        block MLP neuron toward, attach_energy's target, by value group (neuron j carries value j // (mlp /
+        values)). With column_from "mlp" those are the column's own neurons; with "blocks" the columns read
+        the residual stream and the targeted MLP neurons only feed it. attention: "per_image" transformers' vision attention (the normal version); "one_call" one sdpa
         call for every image, for GPUs without flash attention (one_call_attention_). patch_embed: "conv"
         transformers' Conv3d (the normal version); "linear" the same weights as a linear layer, for older GPUs
         (linear_patch_embed_)."""
@@ -369,8 +371,7 @@ class ColumnEncoder(nn.Module):
         self.patch_embed = patch_embed
         if patch_embed == "linear":
             linear_patch_embed_(self.model)
-        assert energy_target == "none" or (energy and column_from == "mlp"), \
-            "energy_target drives the MLP column neurons: needs energy and column_from 'mlp'"
+        assert energy_target == "none" or energy, "energy_target needs energy"
         self.energy_target = energy_target
         self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
                                      wake_per_token=wake_per_token, target=energy_target) if energy else None)

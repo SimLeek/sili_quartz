@@ -208,10 +208,11 @@ def test_mlp_columns_average_the_hidden_units_after_energy():
     assert enc.neurons[0].shape[-1] == g and enc.neurons[-1].shape[-1] == s.out // s.values
 
 
+@pytest.mark.parametrize("column_from", ["mlp", "blocks"])
 @pytest.mark.parametrize("target", ["copy", "predict"])
-def test_energy_target_drives_each_mlp_neuron_toward_its_values_input(target):
+def test_energy_target_drives_each_mlp_neuron_toward_its_values_input(target, column_from):
     s = EncoderSpec()
-    enc = ColumnEncoder(s, "random", seed=3, energy=True, input_member=True, column_from="mlp",
+    enc = ColumnEncoder(s, "random", seed=3, energy=True, input_member=True, column_from=column_from,
                         energy_target=target)
     clips = torch.rand(1, 3, 3, s.frame, s.frame)  # pixels in [0, 1]
     enc(clips)
