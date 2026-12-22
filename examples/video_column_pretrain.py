@@ -134,6 +134,13 @@ def main() -> None:
     ap.add_argument("--column-from", choices=("blocks", "mlp"), default="blocks",
                     help="block columns average the block outputs (residual stream) or the MLP hidden units "
                          "after the GELU")
+    ap.add_argument("--energy-target", choices=("none", "copy", "predict"), default="none",
+                    help="with --column-from mlp --pixels unit: energy drives each block MLP neuron toward its "
+                         "value's current input (copy), or pays for its firing when the next input arrives "
+                         "(predict); none: the usual self-set setpoints")
+    ap.add_argument("--no-task-loss", action="store_true",
+                    help="train on energy alone (its setpoint, wake and KL gradients, through Adam): no "
+                         "prediction backprop. The column loss is still measured")
     ap.add_argument("--pixels", choices=("signed", "unit"), default="signed",
                     help="pixel values in [-1, 1] or [0, 1] (input, targets and copy alike)")
     ap.add_argument("--spec", default="{}", help="EncoderSpec overrides, JSON (e.g. a wider model, larger groups)")
@@ -188,12 +195,14 @@ def main() -> None:
         a.old_gpu = "on" if old else "off"
     spec = EncoderSpec(**json.loads(a.spec))
     spec.check()
+    assert a.energy_target == "none" or a.pixels == "unit", "--energy-target asks for activity = pixel: --pixels unit"
+    assert not a.no_task_loss or not a.no_energy, "--no-task-loss trains on energy alone"
     enc = ColumnEncoder(spec, a.init, a.seed, energy=not a.no_energy, dose=a.dose, stagger=a.stagger,
                        local_wake=a.local_wake, wake_resample=a.wake_resample,
                        wake_per_token=a.wake_per_token, input_member=a.input_member,
                        input_skip=a.input_skip, attention="one_call" if a.old_gpu == "on" else "per_image",
                        patch_embed="linear" if a.old_gpu == "on" else "conv",
-                       column_from=a.column_from).to(a.device)
+                       column_from=a.column_from, energy_target=a.energy_target).to(a.device)
     if enc.energy is not None and a.energy_sgd > 0 and a.energy_backward == "paired":
         enc.energy.record_injections = True
     if enc.energy is not None and a.energy_parts != "all":
@@ -225,6 +234,7 @@ def main() -> None:
     def save(path: Path) -> None:
         torch.save({"spec": vars(spec), "init": a.init, "energy": not a.no_energy, "input_member": a.input_member,
                     "input_skip": a.input_skip, "column_from": a.column_from, "pixels": a.pixels,
+                    "energy_target": a.energy_target, "no_task_loss": a.no_task_loss,
                     "state": enc.model.state_dict(), "step": step}, path)
 
     save_at = {int(x) for x in a.save_at.split(",") if x}
@@ -247,7 +257,14 @@ def main() -> None:
         local = (enc.energy.local_wake_grads(params) if enc.energy is not None and enc.energy.wake_local
                  else [None] * len(params))
         opt.zero_grad(set_to_none=True)
-        if a.energy_sgd > 0 and enc.energy is not None and a.energy_backward == "paired":
+        if a.no_task_loss:
+            (loss * 0.0).backward()  # energy's injections alone (setpoint, wake, KL), through Adam
+            for p, g in zip(params, local):
+                if g is not None:
+                    p.grad = g if p.grad is None else p.grad + g
+            gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
+            opt.step()
+        elif a.energy_sgd > 0 and enc.energy is not None and a.energy_backward == "paired":
             task, e_grads = paired_backward(loss, enc.energy, params)
             e_grads = _add(e_grads, local)
             for p, g in zip(params, task):

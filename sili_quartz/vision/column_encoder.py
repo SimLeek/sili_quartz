@@ -259,12 +259,22 @@ class _PositionRows(nn.Module):
         super().__init__()
         self.act, self.site, self.per_frame = act, nn.Identity(), per_frame
         self.shape: tuple[int, int] | None = None  # (B, L), set before each forward
+        # energy_target: the ScanSite, and before each forward the input per token (B * L * P, values); each
+        # neuron of a value's group is to carry that value (the site's entry_mean)
+        self.scan_site: ScanSite | None = None
+        self.target: Tensor | None = None
 
     def forward(self, x: Tensor) -> Tensor:
         y = self.act(x)
         assert self.shape is not None, "set the (clips, frames) shape before the forward"
         b, l = self.shape
         n = y.shape[-1]
+        if self.target is not None:
+            v = self.target.shape[-1]
+            tgt = self.target.repeat_interleave(n // v, -1)  # neuron j carries value j // group (DepthColumns)
+            tgt = tgt.reshape(b, l, self.per_frame, n).transpose(1, 2).reshape(b * self.per_frame, l, n)
+            # over the site mean, floored as the self-set setpoints are (a black pixel still asks a little)
+            self.scan_site.entry_mean = (tgt / self.scan_site.mean).clamp(min=0.1)
         z = self.site(y.reshape(b, l, self.per_frame, n).transpose(1, 2).reshape(b * self.per_frame, l, n))
         return z.reshape(b, self.per_frame, l, n).transpose(1, 2).reshape(-1, n)
 
@@ -279,23 +289,34 @@ def activation_mean_gelu_tanh() -> float:
 
 
 def attach_energy(model: nn.Module, spec: EncoderSpec, dose: float = 0.33, rate_tau: float = 1e3,
-                  local_wake: bool = False, wake_resample: bool = True, wake_per_token: bool = True) -> ScanEnergy:
+                  local_wake: bool = False, wake_resample: bool = True, wake_per_token: bool = True,
+                  target: str = "none") -> ScanEnergy:
     """ScanEnergy on every block's MLP activation and on the merger's, per spatial position across frames.
     local_wake: the wake gradient trains only the linear layer before each activation (ScanEnergy.wake_local;
-    the trainer adds energy.local_wake_grads to its gradients)."""
+    the trainer adds energy.local_wake_grads to its gradients). target (block MLP sites; the merger keeps
+    the usual energy): "none" each neuron's setpoint is its own long-run rate (self-set); "copy" each
+    neuron is driven to carry its value's current input (entry_mean; for MLP columns, whose mean is then
+    copy, so energy and copy agree); "predict" the same drive, but each activity is paid for when the next
+    frame's input arrives (ScanSite.predictive): energy balances when a neuron predicted the next input."""
+    assert target in ("none", "copy", "predict"), target
     mean = activation_mean_gelu_tanh()
     mlps = [blk.mlp for blk in model.blocks] + [model.merger]
     per_frame = [spec.grid ** 2] * len(model.blocks) + [(spec.grid // spec.merge) ** 2]
     wrappers, sites = [], []
-    for mlp, pf in zip(mlps, per_frame):
+    for k, (mlp, pf) in enumerate(zip(mlps, per_frame)):
         mlp.act_fn = _PositionRows(mlp.act_fn, pf)
         wrappers.append(mlp.act_fn)
         local = [mlp.linear_fc1.weight, mlp.linear_fc1.bias] if local_wake else None
         sites.append(ScanSite(mlp.act_fn.site, mean=mean, density=DENSITY_RANGE[1], local=local))
+        if target != "none" and k < len(model.blocks):
+            mlp.act_fn.scan_site = sites[-1]
+            sites[-1].predictive = target == "predict"
     energy = ScanEnergy(sites)
     for s in sites:
         s.drive_mult = energy.decay_div / (energy.decay_div - 1)
-        s.rate_tau, s.rate_floor, s.rate_ceiling, s.rate_source = rate_tau, 0.1, 10.0, "mixed"
+        targeted = any(w.scan_site is s for w in wrappers)
+        s.rate_tau = None if targeted else rate_tau  # a targeted site's setpoint is its input, entry by entry
+        s.rate_floor, s.rate_ceiling, s.rate_source = 0.1, 10.0, "mixed"
     energy.set_dose(cost_scale=dose, noise_scale=dose)
     energy.wake_resample, energy.wake_per_token, energy.wake_local = wake_resample, wake_per_token, local_wake
     energy.wrappers = wrappers
@@ -325,11 +346,13 @@ class ColumnEncoder(nn.Module):
     def __init__(self, spec: EncoderSpec, init: str, seed: int = 0, energy: bool = True, dose: float = 0.33,
                  stagger: bool = False, local_wake: bool = False, wake_resample: bool = True,
                  wake_per_token: bool = True, input_member: bool = True, input_skip: bool = False,
-                 attention: str = "per_image", patch_embed: str = "conv", column_from: str = "blocks"):
+                 attention: str = "per_image", patch_embed: str = "conv", column_from: str = "blocks",
+                 energy_target: str = "none"):
         """column_from: what the block columns average. "blocks" (default) each block's output, the residual
         stream (signed, dense: never off); "mlp" each block's MLP hidden units after the GELU (and after energy,
         what fc2 reads): mostly positive like firing rates, spec.mlp / values neurons per value. The merger
-        column reads the merged tokens either way. attention: "per_image" transformers' vision attention (the normal version); "one_call" one sdpa
+        column reads the merged tokens either way. energy_target (with column_from "mlp" and pixels in
+        [0, 1]): what energy drives each block MLP neuron toward, attach_energy's target. attention: "per_image" transformers' vision attention (the normal version); "one_call" one sdpa
         call for every image, for GPUs without flash attention (one_call_attention_). patch_embed: "conv"
         transformers' Conv3d (the normal version); "linear" the same weights as a linear layer, for older GPUs
         (linear_patch_embed_)."""
@@ -346,8 +369,11 @@ class ColumnEncoder(nn.Module):
         self.patch_embed = patch_embed
         if patch_embed == "linear":
             linear_patch_embed_(self.model)
+        assert energy_target == "none" or (energy and column_from == "mlp"), \
+            "energy_target drives the MLP column neurons: needs energy and column_from 'mlp'"
+        self.energy_target = energy_target
         self.energy = (attach_energy(self.model, spec, dose, local_wake=local_wake, wake_resample=wake_resample,
-                                     wake_per_token=wake_per_token) if energy else None)
+                                     wake_per_token=wake_per_token, target=energy_target) if energy else None)
         assert column_from in ("blocks", "mlp"), column_from
         self.column_from = column_from
         if column_from == "blocks":
@@ -381,10 +407,14 @@ class ColumnEncoder(nn.Module):
         stacked = stacked.reshape(b * windows, s.temporal, 3, s.frame, s.frame)
         grid = torch.tensor([[1, s.grid, s.grid]] * (b * windows), device=clips.device)
         set_energy_shape(self.energy, b, windows)
-        merged = self.model(patchify(stacked, s), grid_thw=grid).pooler_output
-        self._stagger_once()
         cur = stacked[:, -1]  # each window's last frame: the input, and copy's prediction
         inp, inp_merge = patch_targets(cur, s, s.patch), patch_targets(cur, s, s.patch * s.merge)
+        if self.energy_target != "none":
+            for w in self.energy.wrappers:
+                if w.scan_site is not None:
+                    w.target = inp
+        merged = self.model(patchify(stacked, s), grid_thw=grid).pooler_output
+        self._stagger_once()
         # input_member: the input is one more member of every column's average, on each of a value's neurons
         # (a column whose blocks output 0 predicts copy / (chunk + 1), the merger's copy / 2)
         mem, mem_merge = ([inp], [inp_merge]) if self.input_member else ((), ())

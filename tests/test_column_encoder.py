@@ -206,3 +206,25 @@ def test_mlp_columns_average_the_hidden_units_after_energy():
         torch.testing.assert_close(enc.neurons[c], want.detach())
         torch.testing.assert_close(cols[c], want.mean(-1))
     assert enc.neurons[0].shape[-1] == g and enc.neurons[-1].shape[-1] == s.out // s.values
+
+
+@pytest.mark.parametrize("target", ["copy", "predict"])
+def test_energy_target_drives_each_mlp_neuron_toward_its_values_input(target):
+    s = EncoderSpec()
+    enc = ColumnEncoder(s, "random", seed=3, energy=True, input_member=True, column_from="mlp",
+                        energy_target=target)
+    clips = torch.rand(1, 3, 3, s.frame, s.frame)  # pixels in [0, 1]
+    enc(clips)
+    wins = 3 - s.temporal + 1
+    cur = torch.stack([clips[:, i + s.temporal - 1] for i in range(wins)], 1).reshape(-1, 3, s.frame, s.frame)
+    inp = patch_targets(cur, s, s.patch).reshape(1, wins, s.grid ** 2, s.values)  # (clip, window, position, value)
+    g = s.mlp // s.values
+    sites = enc.energy.sites
+    for k in range(s.depth):
+        st = sites[k]
+        assert st.predictive == (target == "predict") and st.rate_tau is None
+        em = st.entry_mean.reshape(1, s.grid ** 2, wins, s.mlp)  # rows (clip, position), stepped over windows
+        want = (inp.transpose(1, 2).repeat_interleave(g, -1) / st.mean).clamp(min=0.1)
+        torch.testing.assert_close(em, want)
+    merger = sites[-1]
+    assert merger.entry_mean is None and not merger.predictive and merger.rate_tau is not None
