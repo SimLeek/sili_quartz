@@ -2,9 +2,10 @@
 
     python tools/runner_dashboard.py [--port 8765] [--queue ~/runs/queue.json]
 
-Serves http://<host>:8765/ : GPUs (use, temperature, power, memory, last hour), the runner
+Serves http://<host>:8765/ : GPUs and the CPU (use, temperature, memory, last hour), the runner
 (alive, paused and why), what is running (elapsed, the trainer's latest numbers, prediction vs
-copy over the run, the actor's decision rate), what runs next (and what is blocked because a job
+copy over the run, the actor's decision rate; for a job whose command writes a JSON-lines log with
+--out X.jsonl, its latest step and numbers), what runs next (and what is blocked because a job
 it waits on failed), what finished, and what the agent sees (robonet's monitor frame). Standard
 library only; reads files and nvidia-smi, writes nothing, makes no outbound requests. The page
 polls /api every 5 s. tools/runner_dashboard_start.sh shows it as the desktop background.
@@ -59,17 +60,66 @@ def gpu_now() -> list[dict]:
     return rows
 
 
+def _cpu_times() -> tuple[int, int] | None:
+    """(busy, total) jiffies over all cores since boot."""
+    try:
+        v = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
+    except (OSError, ValueError, IndexError):
+        return None
+    idle = v[3] + (v[4] if len(v) > 4 else 0)  # idle + iowait
+    return sum(v) - idle, sum(v)
+
+
+def _cpu_temp() -> float | None:
+    """The CPU package temperature (k10temp's Tctl on AMD, coretemp's package sensor on Intel)."""
+    for h in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if (h / "name").read_text().strip() in ("k10temp", "coretemp", "zenpower"):
+                return int((h / "temp1_input").read_text()) / 1000
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def cpu_now(prev: tuple[int, int] | None) -> tuple[dict, tuple[int, int] | None]:
+    """The CPU since the previous sample: use %, load, memory, temperature."""
+    cur = _cpu_times()
+    util = None
+    if cur and prev and cur[1] > prev[1]:
+        util = 100.0 * (cur[0] - prev[0]) / (cur[1] - prev[1])
+    mem = {}
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            k, v = ln.split(":", 1)
+            mem[k] = int(v.split()[0]) / 1024 / 1024  # GiB
+    except (OSError, ValueError):
+        pass
+    try:
+        load = float(Path("/proc/loadavg").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        load = None
+    total = mem.get("MemTotal")
+    return {"label": "CPU", "cores": os.cpu_count(), "util": util, "load": load, "temp": _cpu_temp(),
+            "mem_used": total - mem.get("MemAvailable", 0) if total else None, "mem_total": total}, cur
+
+
 class GpuHistory(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.lock = threading.Lock()
         self.latest: list[dict] = []
         self.hist: dict[int, deque] = {}
+        self.cpu: dict = {}
+        self.cpu_hist: deque = deque(maxlen=HISTORY)
 
     def run(self):
+        prev = None
         while True:
             rows = gpu_now()
+            cpu, prev = cpu_now(prev)
             with self.lock:
+                self.cpu = cpu
+                self.cpu_hist.append((round(time.time()), cpu["util"], cpu["temp"]))
                 self.latest = rows
                 for r in rows:
                     self.hist.setdefault(r["index"], deque(maxlen=HISTORY)).append(
@@ -79,6 +129,10 @@ class GpuHistory(threading.Thread):
     def snapshot(self) -> list[dict]:
         with self.lock:
             return [{**r, "hist": list(self.hist.get(r["index"], []))} for r in self.latest]
+
+    def cpu_snapshot(self) -> dict:
+        with self.lock:
+            return {**self.cpu, "hist": list(self.cpu_hist)}
 
 
 def tail_lines(path: Path, nbytes: int) -> list[str]:
@@ -155,11 +209,52 @@ def log_progress(job: dict) -> dict | None:
             "left": m.group(4), "now": (m.group(5) or "").strip()[:120]}
 
 
+JSONL_KEYS = ("loss", "eval_col0_vs_copy", "forced", "eval_participation", "eval_spread", "readout")
+SERIES_KEYS = ("eval_col0_vs_copy", "eval_participation", "loss")
+
+
+def jsonl_metrics(job: dict) -> dict | None:
+    """A job whose command writes a JSON-lines log (--out X.jsonl, rows with "step"): its latest row's
+    step and main numbers, the planned steps (--steps), one number over the run, and its last readout."""
+    m = re.search(r"--out\s+(\S+\.jsonl)", job.get("cmd", ""))
+    if not m:
+        return None
+    path = Path(os.path.expanduser(m.group(1)))
+    if not path.is_absolute():
+        path = Path(os.path.expanduser(job.get("cwd", "~"))) / path
+    rows = [r for r in tail_json(path, 400_000) if isinstance(r.get("step"), (int, float))]
+    st = re.search(r"--steps\s+(\d+)", job.get("cmd", ""))
+    out: dict = {"path": str(path), "planned_steps": int(st.group(1)) if st else None}
+    if not rows:
+        return out
+    out["step"] = rows[-1]["step"]
+    numbered = [r for r in rows if any(isinstance(r.get(k), (int, float)) for k in JSONL_KEYS)]
+    last = numbered[-1] if numbered else rows[-1]  # a final readout row carries no training numbers
+    out["values"] = {k: last[k] for k in JSONL_KEYS if isinstance(last.get(k), (int, float))}
+    ro = [r["readout"] for r in rows if isinstance(r.get("readout"), dict)]
+    if ro:
+        out["readout"] = ro[-1]
+    try:
+        out["age_s"] = round(time.time() - path.stat().st_mtime)
+    except OSError:
+        pass
+    key = next((k for k in SERIES_KEYS if any(isinstance(r.get(k), (int, float)) for r in rows)), None)
+    if key:
+        series = [(r["step"], r[key]) for r in rows if isinstance(r.get(key), (int, float))]
+        stride = max(1, len(series) // 240)
+        out["series_key"], out["series"] = key, [(s, round(v, 5)) for s, v in series[::stride]]
+    return out
+
+
 def job_metrics(job: dict) -> dict:
     d = run_dir(job)
     out: dict = {"run_dir": str(d) if d else None}
     if not d:
-        out["progress"] = log_progress(job)
+        jl = jsonl_metrics(job)
+        if jl:
+            out["jsonl"] = jl
+        else:
+            out["progress"] = log_progress(job)
         return out
     rows = tail_json(d / "trainer.jsonl", 1_500_000)
     if rows:
@@ -376,7 +471,7 @@ def make_handler(gh: GpuHistory, qpath: Path):
             elif path == "/api":
                 now = time.time()
                 body = {"version": VERSION, "now": datetime.fromtimestamp(now, AZ).strftime("%a %b %d  %H:%M:%S"), "t": now,
-                        "host": os.uname().nodename, "gpus": gh.snapshot(), "queue": queue_state(qpath),
+                        "host": os.uname().nodename, "gpus": gh.snapshot(), "cpu": gh.cpu_snapshot(), "queue": queue_state(qpath),
                         "game": game_state(), "pages": report_pages()}
                 self.send(200, json.dumps(body).encode(), "application/json")
             elif path == "/frame.png":
@@ -472,6 +567,27 @@ function gpuCard(g){
  <div class="kv"><span>memory</span><b>${(g.mem/1024).toFixed(1)} / ${(g.mem_total/1024).toFixed(1)} GiB</b><span>power</span><b>${f(g.power,0)} W</b></div>
  <div style="margin-top:8px">${spark(g.hist.map(h=>h[1]),{lo:0,hi:100,color:"var(--heat)",h:40})}${spark(g.hist.map(h=>h[2]),{lo:20,hi:90,color:"var(--cool)",h:28})}</div>
  <div class="legend"><span><i style="background:var(--heat)"></i>use %</span><span><i style="background:var(--cool)"></i>°C</span><span>last ${dur(g.hist.length*5)}</span></div></section>`}
+function cpuCard(c){
+ if(!c||!c.label)return"";
+ const hot=c.temp>=85?"var(--bad)":c.util>=50?"var(--heat)":"var(--ink)";
+ const mem=c.mem_total?c.mem_used/c.mem_total*100:0;
+ return`<section class="gpu"><div class="top"><span class="name">CPU</span><span class="note">${f(c.cores,0)} threads</span></div>
+ <div class="top" style="margin-top:6px"><span class="big" style="color:${hot}">${f(c.util,0)}%</span><span class="big" style="font-size:26px;color:${c.temp>=85?"var(--bad)":"var(--mute)"}">${f(c.temp,0)}°C</span></div>
+ <div class="bar"><i style="width:${mem.toFixed(1)}%"></i></div>
+ <div class="kv"><span>memory</span><b>${f(c.mem_used,1)} / ${f(c.mem_total,1)} GiB</b><span>load (1 min)</span><b>${f(c.load,2)}</b></div>
+ <div style="margin-top:8px">${spark(c.hist.map(h=>h[1]),{lo:0,hi:100,color:"var(--heat)",h:40})}${spark(c.hist.map(h=>h[2]),{lo:20,hi:95,color:"var(--cool)",h:28})}</div>
+ <div class="legend"><span><i style="background:var(--heat)"></i>use %</span><span><i style="background:var(--cool)"></i>°C</span><span>last ${dur(c.hist.length*5)}</span></div></section>`}
+const NICE={loss:"loss",eval_col0_vs_copy:"eval pred / copy",forced:"forced share",eval_participation:"eff. dims",eval_spread:"spread"};
+function jsonlBlock(J){
+ if(!J.step&&J.step!==0)return`<div class="note" style="margin-top:8px">no rows yet in ${esc(J.path)}</div>`;
+ const pct=J.planned_steps?Math.min(100,J.step/J.planned_steps*100):null, v=J.values||{};
+ const ro=J.readout?Object.entries(J.readout).map(([k,x])=>`${esc(k)} ${(x*100).toFixed(1)}%`).join(" · "):"";
+ return`${pct!=null?`<div class="bar"><i style="width:${pct.toFixed(1)}%;background:var(--cool)"></i></div>`:""}
+ <div class="metrics"><div class="metric"><span>step</span><b>${f(J.step,0)}${J.planned_steps?" / "+J.planned_steps:""}</b></div>
+ ${Object.entries(v).slice(0,3).map(([k,x])=>`<div class="metric"><span>${esc(NICE[k]||k)}</span><b>${f(x,3)}</b></div>`).join("")}</div>
+ ${ro?`<div class="kv"><span>readout</span><b>${ro}</b></div>`:""}
+ ${(J.series||[]).length>1?`${spark(J.series.map(p=>p[1]),{ref:J.series_key==="eval_col0_vs_copy"?1:null,color:"var(--ok)",h:56})}<div class="legend"><span><i style="background:var(--ok)"></i>${esc(NICE[J.series_key]||J.series_key)} over the run</span></div>`:""}
+ ${J.age_s>600?`<div class="blocked" style="margin-top:6px">log silent for ${dur(J.age_s)}</div>`:""}`}
 function jobCard(j){
  const t=j.trainer||{},a=j.actor,pct=j.planned_s&&j.elapsed_s?Math.min(100,j.elapsed_s/j.planned_s*100):null;
  const ratio=t.tether_mse!=null&&t.tether_copy_mse?t.tether_mse/t.tether_copy_mse:null;
@@ -489,7 +605,7 @@ function jobCard(j){
  <div class="metric"><span>energy KL</span><b>${f(t.energy_kl,4)}</b></div>
  <div class="metric"><span>GPU GiB</span><b>${f(t.gpu_gib,1)}</b></div></div>
  ${(j.ratio_series||[]).length>1?`${spark(j.ratio_series.map(p=>p[1]),{ref:1,color:"var(--ok)",h:56})}<div class="legend"><span><i style="background:var(--ok)"></i>prediction error ÷ copy error, below the dashed line = beats copy</span></div>`:""}
- ${stale?`<div class="blocked" style="margin-top:6px">trainer silent for ${dur(t.age_s)}</div>`:""}`:j.progress&&j.progress.total?`<div class="bar"><i style="width:${(100*j.progress.done/j.progress.total).toFixed(1)}%;background:var(--cool)"></i></div>
+ ${stale?`<div class="blocked" style="margin-top:6px">trainer silent for ${dur(t.age_s)}</div>`:""}`:j.jsonl?jsonlBlock(j.jsonl):j.progress&&j.progress.total?`<div class="bar"><i style="width:${(100*j.progress.done/j.progress.total).toFixed(1)}%;background:var(--cool)"></i></div>
  <div class="kv" style="margin-top:8px"><span>progress</span><b>${j.progress.done} / ${j.progress.total} · ${esc(j.progress.elapsed)} elapsed · ${esc(j.progress.left)} left (its estimate)</b>${j.progress.now?`<span>now</span><b>${esc(j.progress.now)}</b>`:""}</div>`:j.progress?`<div class="log" style="margin-top:8px">${esc(j.progress.line)}</div>`:`<div class="note" style="margin-top:8px">no trainer log yet${j.run_dir?" in "+esc(j.run_dir):""}</div>`}
  ${a?`<div class="kv" style="margin-top:8px"><span>actor</span><b>${a.per_min} decisions / min · ${f(a.seconds,2)} s each · ${f(a.prompt_tokens,0)} tokens${a.query_pool?" · slots k="+a.query_pool:""}</b><span>last action</span><b>${esc(a.action)}</b></div>`:""}</div>`}
 async function tick(){
@@ -506,7 +622,7 @@ async function tick(){
  $("banner").innerHTML=(q.paused?`<div class="banner">Queue paused: ${esc(q.paused)}<br>To resume: rm ~/runs/queue.pause</div>`:"")+(!q.runner_alive?`<div class="banner">The queue runner is not running: ${why}.</div>`:"")+
   (q.running||[]).filter(j=>j.gone).map(j=>`<div class="banner">${esc(j.id)} is marked running but its process is gone.</div>`).join("")+
   (!busy&&stuck.length?`<div class="banner">Nothing is running: ${stuck.length} queued job(s) ${esc(stuck[0].blocked.text)}${stuck.some(n=>n.blocked.kind==="failed")?"":" (on hold on purpose)"}.</div>`:"");
- $("gpus").innerHTML=(d.gpus||[]).map(gpuCard).join("");
+ $("gpus").innerHTML=(d.gpus||[]).map(gpuCard).join("")+cpuCard(d.cpu);
  $("running").innerHTML=`<h2>Running now</h2>`+(busy?q.running.map(jobCard).join(""):`<div class="idle">Nothing running</div>`);
  $("next").innerHTML=(q.next||[]).map(n=>`<li><span class="jid">${esc(n.id)}</span><span class="note" style="${n.blocked?`color:var(--${n.blocked.kind==="failed"?"bad":"warn"})`:""}">${n.blocked?esc(n.blocked.text):esc(n.gpus.join("+"))+(n.planned_s?" · "+dur(n.planned_s):"")}</span><span class="sub">${esc(n.note)}</span></li>`).join("")+
   (q.pending_total>(q.next||[]).length?`<li><span class="note">+ ${q.pending_total-q.next.length} more</span></li>`:"");

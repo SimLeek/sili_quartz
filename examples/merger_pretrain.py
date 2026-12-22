@@ -1,7 +1,8 @@
 """Train only the merger (the down-projection to merged tokens) of a column-encoder checkpoint, blocks frozen.
 
-    python examples/merger_pretrain.py --base RUN.pt --objective jepa|vicreg|jepa_vicreg|vae --out M.jsonl
-        --save M.pt --data ~/datasets/ucf101/prep_64_10fps [--steps 10000] [--batch 16] [--lr 3e-4]
+    python examples/merger_pretrain.py --base RUN.pt --objective none|jepa|vicreg|jepa_vicreg|vae --out M.jsonl
+        --save M.pt --data ~/datasets/ucf101/prep_64_10fps [--merger-input residual|mlp] [--steps 10000]
+        [--batch 16] [--lr 3e-4] [--readout-clips 3000]
 
 For blocks trained without a task (energy alone), nothing else trains the merger. Each objective acts on the
 merged tokens z_t of consecutive windows t (one window = one frame pair; tokens per window = merged patches):
@@ -16,11 +17,21 @@ merged tokens z_t of consecutive windows t (one window = one frame pair; tokens 
   on the mean) is decoded linearly back to the merger's input (the 2 x 2 patches' last-block outputs, each
   layer-normalised without a trainable scale);
   reconstruction error + beta x KL to N(0, 1), both means over dimensions.
+- none: no training (with --merger-input mlp: a randomly initialised merger, the control).
+
+--merger-input: what the merger reads per patch. residual: the last block's output (the encoder's own
+merger, trained further). mlp: a new merger (layer norm per patch, then Linear, GELU, Linear, the same shape
+as the encoder's) on every block's MLP hidden units after the GELU, concatenated (depth x mlp per patch: the
+MLP column neurons, the features whose class readout beat the merged tokens').
+
 Energy is off (the blocks are frozen; the merger trains on its objective alone). The saved checkpoint has the
 base's format with the new merger, for tools/probes/encoder_probe.py.
 
 Logged every --log-every steps: the objective's parts, and on held-out clips the merged tokens' mean per-
 dimension spread and their participation ratio (effective number of dimensions used, 1 = collapsed).
+At the end (--readout-clips > 0): the action-class readout of the merged tokens as in
+tools/probes/encoder_probe.py (same clips, mean over tokens and windows, linear classifier); with objective
+none also the base's own merged tokens and its MLP hidden units, on the same clips.
 """
 
 from __future__ import annotations
@@ -38,9 +49,25 @@ import torch.nn.functional as F
 from torch import nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "probes"))
 
 from sili_quartz.vision.column_encoder import ColumnEncoder, EncoderSpec  # noqa: E402
 from sili_quartz.vision.video_data import VideoSplit  # noqa: E402
+from encoder_probe import clip_frames, readout  # noqa: E402
+
+
+class MlpMerger(nn.Module):
+    """The encoder merger's shape on other inputs: rows are patches (merge^2 consecutive rows = one merged
+    token), each layer-normalised, then merge^2 x per-patch -> hidden -> out."""
+
+    def __init__(self, per_patch: int, merge: int, hidden: int, out: int):
+        super().__init__()
+        self.k = merge * merge
+        self.norm = nn.LayerNorm(per_patch)
+        self.fc1, self.fc2 = nn.Linear(self.k * per_patch, hidden), nn.Linear(hidden, out)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.gelu(self.fc1(self.norm(x).reshape(-1, self.k * x.shape[-1]))))
 
 
 def variance_term(z: torch.Tensor) -> torch.Tensor:
@@ -63,7 +90,10 @@ def participation_ratio(z: torch.Tensor) -> float:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", type=Path, required=True, help="column-encoder checkpoint (blocks kept frozen)")
-    ap.add_argument("--objective", choices=("jepa", "vicreg", "jepa_vicreg", "vae"), required=True)
+    ap.add_argument("--objective", choices=("none", "jepa", "vicreg", "jepa_vicreg", "vae"),
+                    required=True)
+    ap.add_argument("--merger-input", choices=("residual", "mlp"), default="residual")
+    ap.add_argument("--readout-clips", type=int, default=3000, help="0: no readout at the end")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--data", type=Path, required=True)
@@ -88,7 +118,10 @@ def main() -> None:
     unit = c.get("pixels", "signed") == "unit"
     for p in enc.model.parameters():
         p.requires_grad_(False)
-    merger = enc.model.merger
+    mlp_in = a.merger_input == "mlp"
+    per_patch = spec.depth * spec.mlp if mlp_in else spec.width
+    merger = (MlpMerger(per_patch, spec.merge, spec.width * spec.merge ** 2, spec.out).to(a.device) if mlp_in
+              else enc.model.merger)
     for p in merger.parameters():
         p.requires_grad_(True)
     out = spec.out
@@ -97,14 +130,17 @@ def main() -> None:
         extra["pred"] = nn.Sequential(nn.Linear(out, 2 * out), nn.GELU(), nn.Linear(2 * out, out))
     if a.objective == "vae":
         extra["logvar"] = nn.Linear(out, out)
-        extra["dec"] = nn.Linear(out, spec.width * spec.merge ** 2)
+        extra["dec"] = nn.Linear(out, per_patch * spec.merge ** 2)
     extra = extra.to(a.device)
     target = copy.deepcopy(merger).requires_grad_(False) if a.objective == "jepa" else None
     params = list(merger.parameters()) + list(extra.parameters())
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
 
-    x_in: list[torch.Tensor] = []  # the merger's input, per forward
-    merger.register_forward_pre_hook(lambda _m, args: x_in.append(args[0]))
+    x_in: list[torch.Tensor] = []  # the encoder merger's input, per forward
+    enc.model.merger.register_forward_pre_hook(lambda _m, args: x_in.append(args[0]))
+    hidden: list[torch.Tensor] = []  # every block's MLP hidden units, per forward
+    for blk in enc.model.blocks:
+        blk.mlp.act_fn.register_forward_hook(lambda _m, _i, o: hidden.append(o))
 
     train = VideoSplit(a.data / f"train{a.split}.u8", a.data / f"train{a.split}.json")
     test = VideoSplit(a.data / f"test{a.split}.u8", a.data / f"test{a.split}.json")
@@ -116,26 +152,32 @@ def main() -> None:
 
     eval_clips = [draw(test, eval_rng, 16) for _ in range(4)]
     m_tok = (spec.grid // spec.merge) ** 2
-    windows = a.length - spec.temporal + 1
 
-    def merged_of(clips):
-        """(B, windows, tokens, out) merged tokens and the merger's input (B, windows, tokens, 4 x width)."""
+    def merged_of(clips, own: bool = False):
+        """(B, windows, tokens, out) merged tokens and the merger's input (B, windows, tokens, 4 x per patch).
+        own: the encoder's own merged tokens (the base, whatever --merger-input)."""
         x_in.clear()
+        hidden.clear()
         z, _ = enc(clips)
-        b = clips.shape[0]
-        x = x_in[-1].reshape(b, windows, m_tok, -1)
-        return z.reshape(b, windows, m_tok, out), x
+        b, windows = clips.shape[0], clips.shape[1] - spec.temporal + 1
+        if mlp_in:
+            x = torch.cat(hidden, -1)
+            z = z if own else merger(x)
+        else:
+            x = x_in[-1]
+        return z.reshape(b, windows, m_tok, out), x.reshape(b, windows, m_tok, -1)
 
     log = open(a.out, "w")
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}}) + "\n")
     t0 = time.time()
-    for step in range(1, a.steps + 1):
+    step = 0
+    for step in range(1, (0 if a.objective == "none" else a.steps) + 1):
         merger.train()
         z, x = merged_of(draw(train, rng, a.batch))
         parts = {}
         if a.objective == "jepa":
             with torch.no_grad():
-                tz = target(x[:, 1:].reshape(-1, x.shape[-1]).reshape(-1, spec.width)).reshape(-1, out)
+                tz = target(x[:, 1:].reshape(-1, per_patch)).reshape(-1, out)
             pz = extra["pred"](z[:, :-1].reshape(-1, out))
             parts["pred"] = F.mse_loss(pz, tz)
             loss = parts["pred"]
@@ -157,7 +199,7 @@ def main() -> None:
             zs = mu + (0.5 * logvar).exp() * torch.randn_like(mu)
             # the input per patch layer-normalised without a trainable scale (the residual stream's raw scale is
             # large and varies by block; the merger's own norm could shrink the target)
-            xt = F.layer_norm(x.reshape(-1, spec.width), (spec.width,)).reshape(-1, x.shape[-1])
+            xt = F.layer_norm(x.reshape(-1, per_patch), (per_patch,)).reshape(-1, x.shape[-1])
             parts["recon"] = F.mse_loss(extra["dec"](zs), xt)
             parts["kl"] = (-0.5 * (1 + logvar - mu.pow(2) - logvar.exp())).mean()
             loss = parts["recon"] + a.beta * parts["kl"]
@@ -182,9 +224,39 @@ def main() -> None:
             print(json.dumps(row), flush=True)
             if not np.isfinite(float(loss)):
                 break
-    if a.save:
+    if a.readout_clips:
+        merger.eval()
+        prng = np.random.default_rng(0)  # the probe's clip choice
+        itr = prng.choice(len(train.clips), min(a.readout_clips, len(train.clips)), replace=False).tolist()
+        ite = prng.choice(len(test.clips), min(a.readout_clips // 2, len(test.clips)), replace=False).tolist()
+        ftr, fte = clip_frames(train, itr, 8), clip_frames(test, ite, 8)
+        ytr = torch.tensor([train.clips[i]["cls"] for i in itr])
+        yte = torch.tensor([test.clips[i]["cls"] for i in ite])
+
+        @torch.no_grad()
+        def feats(frames, what):
+            fs = []
+            for i in range(0, len(frames), 32):
+                x = torch.from_numpy(frames[i:i + 32]).to(a.device).permute(0, 1, 4, 2, 3).float()
+                x = x / 255 if unit else x / 127.5 - 1.0
+                z, xi = merged_of(x, own=what == "base")
+                f = xi.reshape(*xi.shape[:3], spec.merge ** 2, -1).mean(3) if what == "input" else z
+                fs.append(f.flatten(1, 2).mean(1).cpu())
+            return torch.cat(fs)
+
+        whats = ["merger"] + (["base", "input"] if a.objective == "none" else [])
+        row = {"step": step, "readout": {}}
+        for w in whats:
+            row["readout"][{"merger": "merged tokens", "base": "base merged tokens",
+                            "input": f"merger input ({a.merger_input})"}[w]] = round(
+                readout(feats(ftr, w), ytr, feats(fte, w), yte, a.device), 4)
+        log.write(json.dumps(row) + "\n")
+        log.flush()
+        print(json.dumps(row), flush=True)
+    if a.save and a.objective != "none":
         torch.save({**{k: v for k, v in c.items() if k != "state"}, "state": enc.model.state_dict(),
-                    "merger_objective": a.objective, "merger_base": str(a.base), "merger_steps": step}, a.save)
+                    "merger_objective": a.objective, "merger_input": a.merger_input,
+                    **({"mlp_merger": merger.state_dict()} if mlp_in else {}), "merger_base": str(a.base), "merger_steps": step}, a.save)
 
 
 if __name__ == "__main__":
