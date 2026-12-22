@@ -1,0 +1,350 @@
+"""A small zero- or random-init agent living in persistent Craftax-Classic worlds, learning from intrinsic
+rewards only (sili_quartz/agent/agent.py for the model, rewards and energy; sili_quartz/worlds/craftax.py for
+the worlds and the coverage measures).
+
+    python examples/craftax_agent.py --init random --out ~/results_data/craftax/RUN [--worlds 16] [--segment 32]
+        [--seconds 7200] [--device cuda:0] [--silent]
+
+One process, one agent, --worlds worlds stepped together, one stream each. The run alternates:
+- acting, --segment decisions: each decision encodes the newest frame pair, re-runs the decoder over the
+  segment so far from the carried state (the actor's energy: dose 1 x (wake_base + that world's frustration
+  level)), samples an action per world (Twitch may force or block action columns while frustrated), steps
+  every world once;
+- learning on that segment: the decoder forward over the whole segment at the learner's dose (0.33), the
+  rewards, the critic, one PPO step (with the predictor, health and energy terms), the frustration signal,
+  then the encoder's step on the segment's frames (columns + energy outside Adam; the merger's JEPA + VICReg).
+The last decision of each segment has no next state inside the segment and gets no policy update.
+
+Logged per segment to OUT/log.jsonl; every --report-every segments the worlds' coverage (levels, tiles seen,
+tiles walked / reachable on foot, actions performed, achievements, deaths). Shown (unless --silent): every
+world's screen, tiled with 1-pixel borders, in the shared displayarray window.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from sili_quartz.agent.agent import DECISION_S, Agent, AgentSpec, StatePredictor, participation_ratio_np  # noqa: E402
+from sili_quartz.energy.controllers import ProgressMeter  # noqa: E402
+from sili_quartz.rl.actor_objective import Dual, EpisodicNovelty, RewardMix, participation_ratio  # noqa: E402
+from sili_quartz.rl.critic import WarmCritic  # noqa: E402
+from sili_quartz.rl.twitch import FrustrationBursts, Twitch  # noqa: E402
+from sili_quartz.vision.column_encoder import EncoderSpec, clear_energy_logs  # noqa: E402
+from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
+
+DRIVES = ("energy", "episodic", "progress", "noop_dev")
+
+
+def tile(frames: np.ndarray, scale: int = 3) -> np.ndarray:
+    """(n, H, W, 3) uint8 RGB -> one BGR image, the screens in a near-square grid with 1-pixel white borders."""
+    n, h, w, _ = frames.shape
+    cols = int(math.ceil(math.sqrt(n)))
+    rows = int(math.ceil(n / cols))
+    big = np.kron(frames, np.ones((1, scale, scale, 1), np.uint8))
+    hh, ww = h * scale, w * scale
+    out = np.full((rows * (hh + 1) + 1, cols * (ww + 1) + 1, 3), 255, np.uint8)
+    for i in range(n):
+        r, c = divmod(i, cols)
+        out[1 + r * (hh + 1):1 + r * (hh + 1) + hh, 1 + c * (ww + 1):1 + c * (ww + 1) + ww] = big[i]
+    return out[..., ::-1]
+
+
+def to_tensor(frames: np.ndarray, device) -> torch.Tensor:
+    return torch.from_numpy(frames).to(device).permute(0, 3, 1, 2).float() / 255.0
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--init", choices=("zero", "random"), required=True)
+    ap.add_argument("--out", type=Path, required=True, help="run directory (log.jsonl, checkpoints)")
+    ap.add_argument("--worlds", type=int, default=16)
+    ap.add_argument("--segment", type=int, default=32, help="decisions per acting / learning cycle")
+    ap.add_argument("--seconds", type=float, default=0.0)
+    ap.add_argument("--segments", type=int, default=0)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--lr", type=float, default=3e-4, help="decoder and heads (Adam)")
+    ap.add_argument("--enc-lr", type=float, default=3e-4, help="encoder blocks and merger (Adam)")
+    ap.add_argument("--energy-sgd", type=float, default=3e-3, help="the encoder's energy gradient, plain SGD")
+    ap.add_argument("--dose", type=float, default=0.33, help="the learner's decoder energy dose")
+    ap.add_argument("--actor-dose", type=float, default=1.0)
+    ap.add_argument("--wake-base", type=float, default=0.002,
+                    help="the actor's dose scale without frustration (frustration's level adds to it)")
+    ap.add_argument("--reward", default=",".join(DRIVES))
+    ap.add_argument("--gamma", type=float, default=0.9)
+    ap.add_argument("--ppo-eps", type=float, default=0.2)
+    ap.add_argument("--w-health", type=float, default=1.0)
+    ap.add_argument("--w-pred", type=float, default=1.0)
+    ap.add_argument("--twitch-rate", type=float, default=10.0)
+    ap.add_argument("--twitch-hold-s", type=float, default=6.0)
+    ap.add_argument("--novelty-layer", type=int, default=2)
+    ap.add_argument("--report-every", type=int, default=10, help="segments between coverage reports")
+    ap.add_argument("--checkpoint-every", type=float, default=1800.0)
+    ap.add_argument("--old-gpu", choices=("auto", "on", "off"), default="auto")
+    ap.add_argument("--silent", action="store_true")
+    ap.add_argument("--show-every", type=int, default=2, help="decisions between display frames")
+    a = ap.parse_args()
+    drives = [d for d in a.reward.split(",") if d]
+    assert set(drives) <= set(DRIVES), a.reward
+    torch.manual_seed(a.seed)
+    rng = np.random.default_rng(a.seed)
+    dev = torch.device(a.device)
+    old = a.old_gpu == "on" or (a.old_gpu == "auto" and dev.type == "cuda"
+                                and torch.cuda.get_device_capability(dev) < (8, 0))
+    a.out.mkdir(parents=True, exist_ok=True)
+    log = open(a.out / "log.jsonl", "a")
+    log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}}) + "\n")
+
+    worlds = CraftaxWorlds(a.worlds, seed=a.seed)
+    B, T = a.worlds, a.segment
+    enc_spec, spec = EncoderSpec(), AgentSpec(n_actions=worlds.n_actions, noop=worlds.noop)
+    agent = Agent(enc_spec, spec, a.init, a.seed, old_gpu=old).to(dev)
+    enc_params = [p for n, p in agent.encoder.model.named_parameters()] + list(agent.jepa.parameters())
+    dec_params = (list(agent.decoder.parameters()) + list(agent.inp.parameters()) + list(agent.act_emb.parameters())
+                  + [agent.query] + list(agent.policy.parameters()) + list(agent.predict.parameters()))
+    opt_enc = torch.optim.AdamW(enc_params, lr=a.enc_lr, weight_decay=0.0)
+    critic = WarmCritic(spec.width, ["energy"], a.gamma).to(dev)
+    opt_dec = torch.optim.AdamW([{"params": dec_params, "lr": a.lr},
+                                 {"params": list(critic.parameters()), "lr": 1e-3}], weight_decay=0.0)
+    selfpred = StatePredictor(spec.width, spec.layers, seed=a.seed).to(dev)
+    window = int(round(1.0 / (1.0 - a.gamma)))
+    progress = [ProgressMeter(windows=(window,)) for _ in range(B)]
+    episodic = [EpisodicNovelty() for _ in range(B)]
+    mix, dual = RewardMix(), Dual(two_sided=True)
+    bursts = [FrustrationBursts() for _ in range(B)]
+    twitch = [Twitch([[j] for j in range(spec.n_actions)], a.twitch_rate, a.twitch_hold_s, seed=a.seed * 101 + b)
+              for b in range(B)]
+    frust_level, frust_ema = np.zeros(B), [None] * B
+    energy = agent.energy
+    n_sites = len(energy.sites)
+    mid_w = {i: math.sin(math.pi * (i + 0.5) / n_sites) for i in range(n_sites)}  # middle layers weighted
+    actor_states, learner_states = [None] * n_sites, [None] * n_sites
+    surp_v, surp_n = None, 0
+
+    shown = None
+    if not a.silent:
+        from displayarray import StreamDisplay  # moderngl branch
+        try:
+            shown = StreamDisplay(a.out.name, shared=True)
+        except TypeError:
+            shown = StreamDisplay(a.out.name)
+
+    prev_frame = cur_frame = to_tensor(worlds.frames, dev)
+    prev_action = torch.full((B,), spec.n_actions, dtype=torch.long, device=dev)  # none yet
+    carry = None
+    seg, decisions, t0, last_ckpt = 0, 0, time.time(), time.time()
+
+    def save(path: Path) -> None:
+        torch.save({"agent": agent.state_dict(), "critic": critic.state_dict(), "enc_spec": vars(enc_spec),
+                    "spec": vars(spec), "init": a.init, "segment": seg, "decisions": decisions}, path)
+
+    while (not a.seconds or time.time() - t0 < a.seconds) and (not a.segments or seg < a.segments):
+        t_seg = time.time()
+        carry_start = carry  # the segment starts here for the actor and the learner alike
+        # ---- acting ----------------------------------------------------------------------------------
+        energy.states = actor_states
+        energy.begin_step(seed=a.seed * 1_000_003 + seg, at_rest=False)
+        energy.set_dose(cost_scale=a.actor_dose, noise_scale=a.actor_dose)
+        dm = torch.tensor(a.wake_base + frust_level, dtype=torch.float32, device=dev)
+        for s_ in energy.sites:
+            s_.dose_mult = dm
+        energy.adapt_rates = False
+        energy.trace_sites = None
+        clip = [prev_frame, cur_frame]
+        Z, PA, ACT, LOGP = [], [], [], []
+        forced = blocked = 0
+        n_eff = n_died = 0
+        for t in range(T):
+            Z.append(agent.encode_now(clip[-2], clip[-1]))
+            PA.append(prev_action)
+            with torch.no_grad():
+                out = agent.run(torch.stack(Z, 1), torch.stack(PA, 1), carry_start)
+            logits = out["logits"][:, -1].float().cpu()
+            logp_all = torch.log_softmax(logits, -1)
+            acts = torch.empty(B, dtype=torch.long)
+            for b in range(B):
+                lg, take = twitch[b].adjust(logits[b].clone())
+                if take is not None:
+                    acts[b] = take
+                    twitch[b].took(take)
+                    forced += 1
+                else:
+                    acts[b] = int(torch.multinomial(torch.softmax(lg, -1), 1, generator=None))
+                blocked += len(twitch[b].blocked)
+                twitch[b].end_decision({int(acts[b]): 1.0}, DECISION_S, charge=True, scale=float(frust_level[b]))
+            LOGP.append(logp_all.gather(1, acts[:, None])[:, 0])  # the policy's own log-prob, twitched or not
+            ACT.append(acts.to(dev))
+            res = worlds.step(acts.numpy())
+            n_eff += int(res["effective"].sum())
+            n_died += int(res["died"].sum())
+            clip.append(to_tensor(res["frames"], dev))
+            prev_action = acts.to(dev)
+            decisions += 1
+            if shown is not None and decisions % a.show_every == 0 and not shown.exited():
+                shown.send(tile(res["frames"]))
+        actor_states = list(energy.states)
+        carry = out["carry"].next()  # the stream the actor played: the next segment's start
+        energy.end_step()
+        for s_ in energy.sites:
+            s_.dose_mult = None
+        t_act = time.time() - t_seg
+
+        # ---- learning: decoder -----------------------------------------------------------------------
+        Zs, PAs = torch.stack(Z, 1), torch.stack(PA, 1)
+        acts_t, logp_old = torch.stack(ACT, 1), torch.stack(LOGP, 1).to(dev)
+        frames = torch.stack(clip, 1)  # (B, T + 2, 3, H, W): f_{-1}, f_0 .. f_T
+        energy.states = learner_states
+        energy.begin_step(seed=a.seed * 1_000_003 + seg + 500_000_000, at_rest=False)
+        energy.set_dose(cost_scale=a.dose, noise_scale=a.dose)
+        energy.adapt_rates = True
+        energy.trace_sites, energy.trace_mode, energy.trace_rows = set(range(n_sites)), "setpoint", True
+        energy.trace, energy.trace_signed = {}, {}
+        out = agent.run(Zs, PAs, carry_start)
+        learner_states = list(energy.states)
+        h, logits = out["h"], out["logits"]
+        per_drive: dict[str, torch.Tensor] = {}
+        n_tr = T - 1  # transitions t -> t + 1 inside the segment
+        if "energy" in drives and energy.trace:
+            per_dec = agent.per_decision
+            d_ = sum(mid_w[i] * tr.reshape(T, per_dec, B)[:, 1:-1].mean(1) for i, tr in energy.trace.items())
+            d_ = (d_ / sum(mid_w.values())).T  # (B, T)
+            per_drive["energy"] = (d_[:, :-1] - d_[:, 1:]).float()
+        if "episodic" in drives:
+            reps = out["frame_layers"][a.novelty_layer].detach()  # (B, T, w)
+            nov = [episodic[b](reps[b, 1:], list(range(decisions - T + 1, decisions))) for b in range(B)]
+            per_drive["episodic"] = torch.tensor(nov, device=dev, dtype=torch.float32)
+        if "progress" in drives:
+            ql = out["q_layers"].detach()
+            err = selfpred.step(ql[:, :, :-1].reshape(ql.shape[0], -1, ql.shape[-1]),
+                                ql[:, :, 1:].reshape(ql.shape[0], -1, ql.shape[-1])).reshape(B, n_tr)
+            prog = torch.zeros(B, n_tr)
+            for b in range(B):
+                for t in range(n_tr):
+                    progress[b].update(float(err[b, t]))
+                    prog[b, t] = progress[b].progress(window)
+            per_drive["progress"] = prog.to(dev)
+        targets = agent.next_targets(frames[:, 2:])  # f_1 .. f_T, (B, T, tokens, values)
+        P_a = agent.predict_next(h, acts_t)
+        loss_pred = (P_a - targets).pow(2).mean()
+        with torch.no_grad():
+            res_ = (P_a - targets).pow(2).mean((0, 1))
+            surp_n += 1
+            alpha = max(1.0 / surp_n, 0.01)
+            surp_v = res_.clone() if surp_v is None else (1 - alpha) * surp_v + alpha * res_
+            if "noop_dev" in drives and surp_n > 2:
+                P_0 = agent.predict_next(h[:, :-1], torch.full_like(acts_t[:, :-1], spec.noop))
+                per_drive["noop_dev"] = 0.5 * ((targets[:, :-1] - P_0).pow(2) / surp_v.clamp(min=1e-6)).sum((-1, -2))
+        loss_pg = torch.zeros((), device=dev)
+        adv_t, critic_loss, critic_info = None, None, {}
+        if per_drive and len(per_drive) == len(drives):
+            flat = {k: {i: float(v) for i, v in enumerate(t_.reshape(-1).tolist())} for k, t_ in per_drive.items()}
+            mixed = mix(flat)
+            r = torch.tensor([mixed[i] for i in range(B * n_tr)]).reshape(B, n_tr)
+            losses, adv_t = [], torch.zeros(B, n_tr)
+            for b in range(B):
+                l_, adv_b, critic_info = critic.step(h[b].detach().float(), {"energy": {t: float(r[b, t]) for t in range(n_tr)}})
+                if l_ is not None:
+                    losses.append(l_)
+                for t, v in adv_b.items():
+                    adv_t[b, t] = v
+            critic_loss = torch.stack(losses).mean() if losses else None
+            adv_d = adv_t.to(dev)
+            lp_new = torch.log_softmax(logits[:, :n_tr].float(), -1).gather(2, acts_t[:, :n_tr, None])[..., 0]
+            ratio = torch.exp(lp_new - logp_old[:, :n_tr])
+            loss_pg = -torch.min(ratio * adv_d, ratio.clamp(1 - a.ppo_eps, 1 + a.ppo_eps) * adv_d).mean()
+        pr = torch.stack([participation_ratio(out["mid"][b]) for b in range(B)]).mean()
+        loss_h = dual.penalty(pr)
+        loss = loss_pg + a.w_health * loss_h + a.w_pred * loss_pred
+        if critic_loss is not None:
+            loss = loss + critic_loss
+        opt_dec.zero_grad(set_to_none=True)
+        loss.backward()
+        gn_dec = float(torch.nn.utils.clip_grad_norm_(dec_params, 1.0))
+        opt_dec.step()
+        dual.update(float(pr.detach()))
+        e_aux, e_kl = energy.aux_loss(), energy.kl_loss()
+        forced_share = energy.forced_share()
+        energy.end_step()
+        energy.trace_sites = None
+        # frustration: each world's advantage, 10-decision average, while the critic predicts
+        beta = float(critic.beta("energy"))
+        frustrated = 0
+        if adv_t is not None:
+            for b in range(B):
+                for t in range(n_tr):
+                    v = float(adv_t[b, t])
+                    frust_ema[b] = v if frust_ema[b] is None else 0.9 * frust_ema[b] + 0.1 * v
+                f_ = beta > 0.5 and frust_ema[b] < -0.69
+                frustrated += f_
+                frust_level[b], _ = bursts[b].update(f_, decisions * DECISION_S, trigger=frust_ema[b])
+
+        # ---- learning: encoder (columns + energy outside Adam; merger JEPA + VICReg) ---------------------
+        enc_e = agent.encoder.energy
+        clear_energy_logs(enc_e)
+        col_loss, merger_loss, enc_stats = agent.encoder_losses(frames)
+        opt_enc.zero_grad(set_to_none=True)
+        enc_e.inject = False
+        (col_loss + merger_loss).backward(retain_graph=True)
+        task = [p.grad for p in enc_params]
+        for p in enc_params:
+            p.grad = None
+        enc_e.inject = True
+        ((col_loss + merger_loss) * 0.0).backward()
+        e_grads = [p.grad for p in enc_params]
+        for p, g in zip(enc_params, task):
+            p.grad = g
+        gn_enc = float(torch.nn.utils.clip_grad_norm_(enc_params, 1.0))
+        opt_enc.step()
+        with torch.no_grad():
+            for p, g in zip(enc_params, e_grads):
+                if g is not None:
+                    p.add_(g, alpha=-a.energy_sgd)
+
+        prev_frame, cur_frame = clip[-2], clip[-1]
+        seg += 1
+        row = {"seg": seg, "decisions": decisions, "t": round(time.time() - t0, 1),
+               "act_s": round(t_act, 2), "learn_s": round(time.time() - t_seg - t_act, 2),
+               "effective": round(n_eff / (B * T), 4), "died": n_died, "forced": forced, "blocked": blocked,
+               "loss_pg": round(float(loss_pg), 4), "loss_pred": round(float(loss_pred), 5),
+               "pr": round(float(pr), 3), "lam": round(dual.lam, 4), "gn_dec": round(gn_dec, 3),
+               "gn_enc": round(gn_enc, 3), "col_loss": round(float(col_loss), 5),
+               "merger_loss": round(float(merger_loss), 4), **{k: round(v, 4) for k, v in enc_stats.items()},
+               "tokens_pr": round(participation_ratio_np(Zs.reshape(-1, Zs.shape[-1])[:4096].float()), 2),
+               "entropy": round(float(-(torch.softmax(logits, -1) * torch.log_softmax(logits, -1)).sum(-1).mean()), 4),
+               "actions": np.bincount(acts_t.reshape(-1).cpu().numpy(), minlength=spec.n_actions).tolist(),
+               "energy_forced": round(forced_share, 5),
+               "energy_aux": None if e_aux is None else round(float(e_aux), 4),
+               "energy_kl": None if e_kl is None else round(float(e_kl), 4),
+               "frustrated": frustrated, "frust_level": round(float(frust_level.mean()), 4), "beta": round(beta, 4),
+               **{f"reward_{k}": round(float(v.mean()), 4) for k, v in per_drive.items()},
+               **{f"critic_{k}": v for k, v in critic_info.get("energy", {}).items()}}
+        if seg % a.report_every == 0 or seg == 1:
+            row["coverage"] = worlds.report()["mean"]
+        log.write(json.dumps(row) + "\n")
+        log.flush()
+        if seg <= 3 or seg % 10 == 0:
+            print(json.dumps({k: row[k] for k in ("seg", "decisions", "act_s", "learn_s", "effective", "loss_pred",
+                                                  "col0_vs_copy", "entropy") if k in row}
+                             | ({"coverage": row["coverage"]} if "coverage" in row else {})), flush=True)
+        if time.time() - last_ckpt > a.checkpoint_every:
+            last_ckpt = time.time()
+            save(a.out / f"seg_{seg:06d}.pt")
+    save(a.out / "final.pt")
+    rep = worlds.report()
+    (a.out / "coverage.json").write_text(json.dumps(rep, indent=1))
+    print(json.dumps({"final": rep["mean"]}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
