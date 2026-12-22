@@ -34,7 +34,7 @@ trained, plus an untrained random encoder and a pixel control). Code: `tools/pro
 | ↳ merger JEPA, 10k / 40k base | 0.87 / 0.88 | 0.17 / 0.19 | 0.03 / 0.04 | 15.5% / 16.3% |
 | ↳ merger VICReg | 0.84 / 0.88 | 0.21 / 0.22 | 0.00 / 0.00 | 14.9% / 14.6% |
 | ↳ merger JEPA+VICReg | 0.88 / 0.88 | 0.16 / 0.17 | 0.38 / 0.37 | 12.9% / 12.1% |
-| ↳ merger VAE | 0.89 / 0.88 | 0.22 / 0.18 | 0.17 / 0.17 | 13.6% / 14.4% |
+| ↳ merger VAE | 0.89 / 0.88 | 0.22 / 0.18 | 0.17 / 0.17 | 14.0% / 14.4% |
 | energy only (no task loss), SGD, 10.2k → 40k (blocks; MLP units the same) | 0.65 → 0.83 | 0.09 → 0.26 | 0.03 → 0.16 | 11.1% → 11.7% |
 | energy only, Adam, 40k (blocks / MLP units) | 0.61 / 0.52 | 0.02 / 0.01 | 0.00 / 0.00 | 6.5% / 5.5% |
 | MLP-unit columns, copy energy target, 40k | 0.40 | 0.01 | 0.00 | 2.1% |
