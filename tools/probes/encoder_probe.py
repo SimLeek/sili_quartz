@@ -9,6 +9,12 @@ Per encoder (each checkpoint, plus untrained baselines of the same spec):
    averaged over a clip's positions and windows (8 frames from the clip's middle), a softmax regression
    fitted on --clips training clips and scored on the test split. Baseline row "pixels": the same readout from
    the clip's frames average-pooled to 8 x 8 x 3.
+   --layout adds the same readout from matched summaries, so the pixels' advantage of keeping where things
+   are can be told apart (192 vs 192, 3072 vs 3072 numbers):
+   - no layout on either side: "pixels, no layout" = each frame's 16 x 16 regions (one merged token's area)
+     pooled to 8 x 8 x 3 and averaged over regions and frames, against the mean merged token (as in 1);
+   - layout on both sides: "merged, layout" = the 16 merged tokens of a window kept in place (averaged over
+     windows only, 16 x 192) against "pixels, layout" = the frames pooled to 32 x 32 x 3.
 2. Orientation selectivity of the first block's MLP neurons: responses to sinusoidal gratings (8 orientations,
    3 spatial frequencies, 4 phases, static over the window), each neuron's mean response per orientation
    (best frequency), OSI = |sum r(theta) e^{2 i theta}| / sum r(theta). Reports the median OSI and the share of
@@ -58,7 +64,8 @@ def clip_frames(split: VideoSplit, idx: list[int], length: int) -> np.ndarray:
 
 
 @torch.no_grad()
-def features(enc: ColumnEncoder, frames: np.ndarray, device, batch: int = 32, source: str = "merged") -> torch.Tensor:
+def features(enc: ColumnEncoder, frames: np.ndarray, device, batch: int = 32, source: str = "merged",
+             layout: bool = False) -> torch.Tensor:
     """Per clip, the mean over tokens and windows of: "merged" the merged tokens (what a later model reads);
     "mlp" every block's MLP hidden units after the GELU, concatenated (depth x mlp; the MLP column neurons)."""
     s = enc.spec
@@ -74,15 +81,26 @@ def features(enc: ColumnEncoder, frames: np.ndarray, device, batch: int = 32, so
         if source == "mlp":
             feats.append(torch.cat([h.reshape(x.shape[0], -1, h.shape[-1]).mean(1) for h in hidden], -1).cpu())
         else:
-            feats.append(merged.reshape(x.shape[0], -1, merged.shape[-1]).mean(1).cpu())
+            per = (enc.spec.grid // enc.spec.merge) ** 2  # merged tokens per window
+            m = merged.reshape(x.shape[0], -1, per, merged.shape[-1])  # (clips, windows, tokens, out)
+            feats.append((m.mean(1).flatten(1) if layout else m.flatten(1, 2).mean(1)).cpu())
     for h in hooks:
         h.remove()
     return torch.cat(feats)
 
 
-def pixel_features(frames: np.ndarray) -> torch.Tensor:
+def pixel_features(frames: np.ndarray, mode: str = "frame8") -> torch.Tensor:
+    """frame8: each frame pooled to 8 x 8 x 3 (layout kept, 192); grid32: to 32 x 32 x 3 (layout kept, 3072);
+    no_layout: each 16 x 16 region pooled to 8 x 8 x 3, averaged over regions (192). All averaged over frames."""
     x = torch.from_numpy(frames).permute(0, 1, 4, 2, 3).float() / 127.5 - 1.0
-    return F.adaptive_avg_pool2d(x.flatten(0, 1), 8).reshape(len(frames), x.shape[1], -1).mean(1)
+    n, length = x.shape[:2]
+    x = x.flatten(0, 1)
+    if mode == "no_layout":
+        r = x.unfold(2, 16, 16).unfold(3, 16, 16)  # (n*l, 3, 4, 4, 16, 16)
+        r = F.avg_pool2d(r.permute(0, 2, 3, 1, 4, 5).reshape(-1, 3, 16, 16), 2)  # (n*l*16, 3, 8, 8)
+        return r.reshape(n, -1, 192).mean(1)
+    side = {"frame8": 8, "grid32": 32}[mode]
+    return F.adaptive_avg_pool2d(x, side).reshape(n, length, -1).mean(1)
 
 
 def readout(xtr: torch.Tensor, ytr: torch.Tensor, xte: torch.Tensor, yte: torch.Tensor, device) -> float:
@@ -143,6 +161,7 @@ def main() -> None:
     ap.add_argument("--features", choices=("merged", "mlp"), default="merged",
                     help="read out the merged tokens, or every block's MLP hidden units (see features)")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--layout", action="store_true", help="also the layout-matched readouts (see the docstring)")
     a = ap.parse_args()
     rng = np.random.default_rng(0)
     train = VideoSplit(a.data / f"train{a.split}.u8", a.data / f"train{a.split}.json")
@@ -155,12 +174,21 @@ def main() -> None:
     rows = [{"encoder": "pixels 8x8x3", "readout": round(readout(pixel_features(ftr), ytr, pixel_features(fte), yte,
                                                                        a.device), 4)}]
     print(json.dumps(rows[-1]), flush=True)
+    if a.layout:
+        for mode, label in (("no_layout", "pixels, no layout"), ("grid32", "pixels, layout")):
+            rows.append({"encoder": label, "readout": round(readout(pixel_features(ftr, mode), ytr,
+                                                                     pixel_features(fte, mode), yte, a.device), 4)})
+            print(json.dumps(rows[-1]), flush=True)
     encs = [(str(c), load(c, "", a.device)) for c in a.ckpt]
     encs += [(f"untrained {i}", load(None, i, a.device)) for i in a.untrained.split(",") if i]
     for name, enc in encs:
         acc = readout(features(enc, ftr, a.device, source=a.features), ytr,
                       features(enc, fte, a.device, source=a.features), yte, a.device)
-        rows.append({"encoder": name, "readout": round(acc, 4), **orientation(enc, a.device)})
+        extra = {}
+        if a.layout and a.features == "merged":
+            extra["readout_layout"] = round(readout(features(enc, ftr, a.device, layout=True), ytr,
+                                                    features(enc, fte, a.device, layout=True), yte, a.device), 4)
+        rows.append({"encoder": name, "readout": round(acc, 4), **extra, **orientation(enc, a.device)})
         print(json.dumps(rows[-1]), flush=True)
     if a.out:
         a.out.write_text(json.dumps(rows, indent=1))
