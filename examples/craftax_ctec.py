@@ -1,6 +1,9 @@
 """Reward-free control runs for the Craftax agent: C-TeC (PPO-RNN on a temporal-contrastive intrinsic reward), or a
 uniform random policy, in the same persistent worlds with the same coverage measures as examples/craftax_agent.py.
-Neither ever trains on the game's reward (it is logged as "game_reward", for evaluation only).
+None ever trains on the game's reward (it is logged as "game_reward", for evaluation only). --method rnd swaps
+C-TeC's reward for random network distillation's (C-TeC's Craftax baseline; the same PPO-RNN learner): the
+predictor's error on the observation each action led to, over its running standard deviation, the predictor
+trained one step per PPO minibatch (Adam 3e-4); returns stop at a death as C-TeC's do.
 
     python examples/craftax_ctec.py --out runs/craftax_ctec [--random] [--total-steps 1e6] [--device cuda:0]
 
@@ -115,6 +118,21 @@ class TemporalCritic(nn.Module):
         return F.cross_entropy(logits, lab), float((logits.argmax(-1) == lab).float().mean())
 
 
+class RND(nn.Module):
+    """Random network distillation (Burda et al. 2019) as C-TeC's Craftax baseline (its Table 7): a fixed random
+    target and a trained predictor, each an MLP 256-256 (SiLU) to 512, on the flattened observation; novelty =
+    the predictor's squared error."""
+
+    def __init__(self, obs_dim: int, hidden: int = 256, dim: int = 512):
+        super().__init__()
+        self.target, self.pred = _mlp(obs_dim, hidden, 2, dim), _mlp(obs_dim, hidden, 2, dim)
+        for p in self.target.parameters():
+            p.requires_grad_(False)
+
+    def error(self, obs: torch.Tensor) -> torch.Tensor:
+        return (self.pred(obs) - self.target(obs)).pow(2).mean(-1)
+
+
 def sample_futures(dones: torch.Tensor, gamma: float, gen: torch.Generator) -> torch.Tensor:
     """dones (T, B) (the step's action ended the life) -> (T, B) index j >= t of each anchor's positive:
     P(j) proportional to gamma^(j - t), j up to the life's last step in the rollout."""
@@ -167,6 +185,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--random", action="store_true", help="uniform random actions, no learning")
+    ap.add_argument("--method", choices=("ctec", "rnd"), default="ctec", help="the intrinsic reward")
     ap.add_argument("--gamma-cl", type=float, default=0.3, help="C-TeC's positive-sampling and reward discount")
     ap.add_argument("--crl-lr", type=float, default=3e-4)
     ap.add_argument("--worlds", type=int, default=16)
@@ -198,8 +217,8 @@ def main() -> None:
     obs_dim = int(np.prod(worlds.frames.shape[1:]))
     net = ActorCriticRNN(obs_dim, n_act, a.layer_size).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
-    critic = TemporalCritic(obs_dim, n_act).to(dev)
-    copt = torch.optim.Adam(critic.parameters(), lr=a.crl_lr, eps=1e-5)
+    critic = (TemporalCritic(obs_dim, n_act) if a.method == "ctec" else RND(obs_dim)).to(dev)
+    copt = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=a.crl_lr, eps=1e-5)
     gen = torch.Generator().manual_seed(a.seed)
     r_count, r_mean, r_m2 = 0, 0.0, 0.0  # running mean / variance of the intrinsic reward (Welford, batched)
     n_updates = max(1, int(a.total_steps) // (a.num_steps * n))
@@ -248,7 +267,12 @@ def main() -> None:
         if not a.random:
             with torch.no_grad():
                 _, last_v, _ = net(obs_now()[None], last_reset[None], h)
-            raw = mc_reward(critic, o_buf, a_buf, d_buf, a.gamma_cl)
+            nxt = torch.cat([o_buf[1:], obs_now()[None]])  # the observation each step's action led to
+            if a.method == "ctec":
+                raw = mc_reward(critic, o_buf, a_buf, d_buf, a.gamma_cl)
+            else:
+                with torch.no_grad():
+                    raw = critic.error(nxt)
             k = raw.numel()  # running variance over every intrinsic reward so far (batched Welford update)
             bm, bv = float(raw.mean()), float(raw.var(unbiased=False))
             tot = r_count + k
@@ -284,8 +308,11 @@ def main() -> None:
                     loss.backward()
                     gn = nn.utils.clip_grad_norm_(net.parameters(), a.max_grad_norm)
                     opt.step()
-                    fo = o_buf[:, idx].gather(0, fut[:, idx, None].expand(-1, -1, obs_dim))
-                    cl, cacc = critic.loss(o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), fo.flatten(0, 1))
+                    if a.method == "ctec":
+                        fo = o_buf[:, idx].gather(0, fut[:, idx, None].expand(-1, -1, obs_dim))
+                        cl, cacc = critic.loss(o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), fo.flatten(0, 1))
+                    else:
+                        cl, cacc = critic.error(nxt[:, idx].flatten(0, 1)).mean(), 0.0
                     copt.zero_grad(set_to_none=True)
                     cl.backward()
                     nn.utils.clip_grad_norm_(critic.parameters(), a.max_grad_norm)
@@ -293,8 +320,8 @@ def main() -> None:
                     stats.append((float(pg), float(vl), float(ent), float(gn), float(cl), cacc))
             s = np.mean(stats, 0)
             row.update(loss_pg=round(s[0], 4), loss_v=round(s[1], 4), entropy=round(s[2], 4), grad_norm=round(s[3], 3),
-                       crl_loss=round(s[4], 4), crl_acc=round(s[5], 4), crl_temp=round(float(critic.log_temp.exp()), 4),
-                       intrinsic_raw=round(float(raw.mean()), 4), intrinsic=round(float(r_buf.mean()), 4),
+                       crl_loss=float(f"{s[4]:.4g}"), crl_acc=round(s[5], 4), crl_temp=round(float(critic.log_temp.exp()), 4) if a.method == "ctec" else None,
+                       intrinsic_raw=float(f"{float(raw.mean()):.4g}"), intrinsic=round(float(r_buf.mean()), 4),
                        lr=a.lr * frac)
         row["life_game_return"] = float(np.mean(rets[-100:])) if rets else None  # evaluation only
         row["coverage"] = worlds.report()["mean"]
