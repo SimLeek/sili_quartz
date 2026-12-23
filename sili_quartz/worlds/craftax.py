@@ -6,7 +6,7 @@ drink and energy, and 17 actions (move 4 ways, do, sleep, place 4 things, make 6
 7 x 9 tiles around the player plus 2 rows of inventory, 7 pixels a tile (63 x 63), padded here to the
 column encoder's 64 x 64.
 
-No extrinsic reward is used (the env's reward is dropped) and nothing resets: the time limit is off, and a
+No extrinsic reward is used by the agent and nothing resets: the time limit is off, and a
 death (health 0 or lava) respawns the player at the world's spawn point with fresh vitals, keeping the
 world (map, mobs, plants) and the inventory. Every world steps once per decision.
 
@@ -31,7 +31,15 @@ Coverage (how much of the world the agent learned about; `Coverage`, per world):
   performed when its outcome differs from NOOP's from the same state with the same random key (the world
   is stepped a second time with NOOP, without rendering): pressing "place table" without wood does
   nothing and does not count;
-- achievements: Craftax's 22 achievements unlocked / 22 (evaluation only, never a reward).
+- achievements: Craftax's 22 achievements unlocked / 22, ever (evaluation only, never a reward to the agent);
+- per_life: achievements unlocked per life / 22, mean over finished lives (the last, unfinished life counts
+  once there is no finished one). Comparable to Craftax's published "reward %", which is per episode and
+  also counts 0.1 x health change.
+
+The game's own reward (`step()`'s "reward": an achievement's first unlock in this life, plus 0.1 x the
+health change) is returned for baselines that train on it (examples/craftax_ppo_rnn.py). A respawn clears
+the game's achievement flags (they only feed that reward), so each life earns them again, as each episode
+does in Craftax; Coverage.achieved keeps its own all-time record.
 """
 
 from __future__ import annotations
@@ -82,6 +90,8 @@ class Coverage:
     level: int = 0
     deaths: int = 0
     steps: int = 0
+    lives: list = field(default_factory=list)  # achievements unlocked in each finished life
+    life_now: int = 0  # ... in the current life
 
     def __post_init__(self):
         self.seen = np.zeros(self.map_shape, bool)
@@ -106,6 +116,7 @@ class Coverage:
                 "walked": float(self.walked.sum()) / max(self.reach0, 1),
                 "actions": float((self.performed[1:] > 0).sum()) / (self.n_actions - 1),
                 "achievements": float(self.achieved.mean()),
+                "per_life": float(np.mean(self.lives if self.lives else [self.life_now])) / self.n_achievements,
                 "deaths": self.deaths, "steps": self.steps}
 
 
@@ -151,11 +162,11 @@ class CraftaxWorlds:
 
         def step_one(key, st0, a):
             st, a, dug = dig(st0, a) if dig_saplings else (st0, a, jnp.bool_(False))
-            obs, st2, _r, done, _info = env.step_env(key, st, a, params)
+            obs, st2, r, done, _info = env.step_env(key, st, a, params)
             st_noop, _ = craftax_step(key, st0, jnp.int32(self.noop), params, static)
             diff = jax.tree_util.tree_map(lambda x, y: jnp.any(x != y), st2, st_noop)
             effective = jnp.any(jnp.stack(jax.tree_util.tree_leaves(diff)))
-            return obs, st2, done, effective, dug
+            return obs, st2, done, effective, dug, r
 
         self._reset = jax.jit(jax.vmap(reset_one))
         self._step = jax.jit(jax.vmap(step_one))
@@ -195,7 +206,8 @@ class CraftaxWorlds:
         return out
 
     def _respawn(self, dead: np.ndarray) -> None:
-        """Dead worlds: player back at its spawn with fresh vitals; world and inventory kept."""
+        """Dead worlds: player back at its spawn with fresh vitals and no achievement flags (a new life); world
+        and inventory kept."""
         jnp = self.jnp
         d = jnp.asarray(dead)
         st, fr = self.state, self._fresh
@@ -211,14 +223,16 @@ class CraftaxWorlds:
             player_drink=pick(fr.player_drink, st.player_drink), player_energy=pick(fr.player_energy, st.player_energy),
             is_sleeping=pick(fr.is_sleeping, st.is_sleeping), player_recover=pick(fr.player_recover, st.player_recover),
             player_hunger=pick(fr.player_hunger, st.player_hunger), player_thirst=pick(fr.player_thirst, st.player_thirst),
-            player_fatigue=pick(fr.player_fatigue, st.player_fatigue))
+            player_fatigue=pick(fr.player_fatigue, st.player_fatigue),
+            achievements=pick(jnp.zeros_like(st.achievements), st.achievements))
 
     def step(self, actions: np.ndarray) -> dict:
         """One step of every world. actions (n,) int. Returns {"frames": (n, 64, 64, 3) uint8, "died": (n,) bool,
-        "effective": (n,) bool (the action's outcome differed from NOOP's), "dug": (n,) bool (a sapling dug up)}."""
+        "effective": (n,) bool (the action's outcome differed from NOOP's), "dug": (n,) bool (a sapling dug up),
+        "reward": (n,) float32 (the game's reward; never used by the intrinsic agent)}."""
         jax = self.jax
         self.key, k = jax.random.split(self.key)
-        obs, st, done, eff, dug = self._step(jax.random.split(k, self.n), self.state, self.jnp.asarray(actions, self.jnp.int32))
+        obs, st, done, eff, dug, rew = self._step(jax.random.split(k, self.n), self.state, self.jnp.asarray(actions, self.jnp.int32))
         self.state = st
         died, eff, dug = np.asarray(done), np.asarray(eff), np.asarray(dug)
         pos, ach = np.asarray(st.player_position), np.asarray(st.achievements)
@@ -228,13 +242,17 @@ class CraftaxWorlds:
             if eff[i]:
                 c.performed[int(actions[i])] += 1
             c.achieved |= ach[i]
+            c.life_now = int(ach[i].sum())
             c.deaths += int(died[i])
+            if died[i]:
+                c.lives.append(c.life_now)
+                c.life_now = 0
         if died.any():
             self._respawn(died)
             obs = self._render()  # the respawned view
         frames = self._frames(obs)
         self.frames = frames
-        return {"frames": frames, "died": died, "effective": eff, "dug": dug}
+        return {"frames": frames, "died": died, "effective": eff, "dug": dug, "reward": np.asarray(rew, np.float32)}
 
     def _render(self):
         if not hasattr(self, "_render_fn"):

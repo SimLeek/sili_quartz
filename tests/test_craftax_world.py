@@ -84,3 +84,19 @@ def test_respawn_clears_hostile_mobs_only_in_the_dead_world():
     y, x = (int(v) for v in np.asarray(pos)[0, 0])
     assert not zm[0, 0] and not zm[0, 1] and zm[1, 0]  # every zombie gone in the dead world, none elsewhere
     assert not bool(np.asarray(w.state.mob_map)[0, y, x])
+
+
+def test_reward_and_per_life_achievements():
+    from sili_quartz.worlds.craftax import CraftaxWorlds
+
+    w = CraftaxWorlds(2, seed=5)
+    st = w.state
+    # world 0 has 3 achievements this life, then dies: its flags clear, its life is recorded, its all-time
+    # record keeps them
+    w.state = st.replace(achievements=st.achievements.at[0, :3].set(True),
+                         player_health=st.player_health.at[0].set(0))
+    out = w.step(np.zeros(2, np.int64))
+    assert out["reward"].dtype == np.float32 and out["reward"].shape == (2,)
+    assert not np.asarray(w.state.achievements)[0].any()
+    c = w.coverage[0]
+    assert c.lives == [3] and c.achieved[:3].all() and c.report()["per_life"] == 3 / 22
