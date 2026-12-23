@@ -15,6 +15,7 @@ graph through them stays valid), and returns attention's keys and values unchang
 from __future__ import annotations
 
 import contextlib
+import weakref
 
 import torch
 from torch import Tensor, nn
@@ -81,7 +82,8 @@ class Carry:
         self.rec_in = list(rec) if rec is not None else [None] * n_layers
         self.conv_out = list(self.conv_in)
         self.rec_out = list(self.rec_in)
-        self.layers = [_LayerView(self, i) for i in range(n_layers)]
+        # weak: a cycle (Carry -> view -> Carry) would keep every forward's graph alive until a full gc pass
+        self.layers = [_LayerView(weakref.proxy(self), i) for i in range(n_layers)]
 
     def has_previous_state(self, layer_idx: int, state_idx: int = 0) -> bool:
         return self.rec_in[layer_idx] is not None
@@ -90,7 +92,7 @@ class Carry:
                           **_kw) -> Tensor:
         prev = self.conv_in[layer_idx]
         full = conv_states if prev is None else torch.cat([prev, conv_states], -1)
-        self.conv_out[layer_idx] = full[..., -conv_kernel_size:] if conv_kernel_size else full
+        self.conv_out[layer_idx] = full[..., -conv_kernel_size:].clone() if conv_kernel_size else full  # not a view of all of full
         return full
 
     def update_recurrent_state(self, recurrent_states: Tensor, layer_idx: int, **_kw) -> Tensor:

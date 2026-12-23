@@ -81,3 +81,22 @@ def test_zero_init_unlocks_with_energy_at_every_weight_input():
     # layer 0's input norm scales the decoder's input itself, 0 here (in the agent, `inp` of the frames)
     want = {n for n, _ in dec.named_parameters()} - {"layers.0.input_layernorm.weight"}
     assert want <= got, sorted(want - got)
+
+
+def test_a_dropped_carry_is_freed_without_a_gc_pass():
+    # no reference cycle: a forward's carry (and the graph its states hold) goes as soon as it is dropped
+    import gc
+    import weakref
+
+    dec = _dec(full_every=100, layers=2)
+    x = torch.randn(2, 10, 64, dtype=torch.float64, requires_grad=True)
+    gc.disable()
+    try:
+        _, _, c = dec(x)
+        nxt = c.next()
+        ref = weakref.ref(c)
+        del c
+        assert ref() is None
+        assert all(s.untyped_storage().nbytes() == s.numel() * s.element_size() for s in nxt.conv_in if s is not None)
+    finally:
+        gc.enable()
