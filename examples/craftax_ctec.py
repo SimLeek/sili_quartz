@@ -3,7 +3,10 @@ uniform random policy, in the same persistent worlds with the same coverage meas
 None ever trains on the game's reward (it is logged as "game_reward", for evaluation only). --method rnd swaps
 C-TeC's reward for random network distillation's (C-TeC's Craftax baseline; the same PPO-RNN learner): the
 predictor's error on the observation each action led to, over its running standard deviation, the predictor
-trained one step per PPO minibatch (Adam 3e-4); returns stop at a death as C-TeC's do.
+trained one step per PPO minibatch (Adam 3e-4); returns stop at a death as C-TeC's do. --critic columns merges
+C-TeC's critic into the actor: phi and psi become linear heads on the actor's GRU output (ColumnHeads), the
+contrastive loss is added to the PPO loss (weight --w-cl) and trains the shared trunk; the reward is read with
+no gradient, from the GRU outputs recorded while acting.
 
     python examples/craftax_ctec.py --out runs/craftax_ctec [--random] [--total-steps 1e6] [--device cuda:0]
 
@@ -51,6 +54,8 @@ from torch import nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from sili_quartz.rl.ctec import infonce, sample_futures  # noqa: E402
+from sili_quartz.rl.ctec import mc_reward as ctec_mc  # noqa: E402
 from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
 
 
@@ -77,7 +82,7 @@ class ActorCriticRNN(nn.Module):
 
     def forward(self, obs: torch.Tensor, resets: torch.Tensor, h: torch.Tensor):
         """obs (T, B, D), resets (T, B) bool (a new life starts at this step), h (B, size) ->
-        logits (T, B, A), values (T, B), h after."""
+        logits (T, B, A), values (T, B), h after, the GRU outputs y (T, B, size)."""
         x = F.relu(self.emb(obs))
         ys = []
         for t in range(x.shape[0]):
@@ -85,7 +90,7 @@ class ActorCriticRNN(nn.Module):
             h = self.gru(x[t], h)
             ys.append(h)
         y = torch.stack(ys)
-        return self.actor(y), self.critic(y).squeeze(-1), h
+        return self.actor(y), self.critic(y).squeeze(-1), h, y
 
 
 def _mlp(d_in: int, hidden: int, layers: int, d_out: int) -> nn.Sequential:
@@ -113,9 +118,7 @@ class TemporalCritic(nn.Module):
     def loss(self, obs, act, fut):
         """InfoNCE over N (anchor, its future) pairs, every other pair's future a negative. Returns loss, accuracy."""
         p, q = self.encode(obs, act, fut)
-        logits = -torch.cdist(p, q) / self.log_temp.exp()
-        lab = torch.arange(len(p), device=p.device)
-        return F.cross_entropy(logits, lab), float((logits.argmax(-1) == lab).float().mean())
+        return infonce(p, q, self.log_temp)
 
 
 class RND(nn.Module):
@@ -133,39 +136,27 @@ class RND(nn.Module):
         return (self.pred(obs) - self.target(obs)).pow(2).mean(-1)
 
 
-def sample_futures(dones: torch.Tensor, gamma: float, gen: torch.Generator) -> torch.Tensor:
-    """dones (T, B) (the step's action ended the life) -> (T, B) index j >= t of each anchor's positive:
-    P(j) proportional to gamma^(j - t), j up to the life's last step in the rollout."""
-    T, B = dones.shape
-    d = dones.bool().cpu()
-    idx = torch.zeros(T, B, dtype=torch.long)
-    for b in range(B):
-        end = T - 1
-        for t in reversed(range(T)):
-            if d[t, b]:
-                end = t
-            n = end - t + 1
-            w = gamma ** torch.arange(n, dtype=torch.float64)
-            idx[t, b] = t + int(torch.multinomial(w / w.sum(), 1, generator=gen))
-    return idx.to(dones.device)
+class ColumnHeads(nn.Module):
+    """C-TeC's critic merged into the actor (--critic columns): phi(s, a) = a linear map of [the GRU output,
+    one-hot action], psi(s_f) = a linear map of the GRU output at the future step, unit vectors, similarity
+    -||phi - psi|| / a learned temperature. encode/loss as TemporalCritic's, on GRU outputs instead of pixels."""
+
+    def __init__(self, size: int, n_actions: int, dim: int = 64):
+        super().__init__()
+        self.n_actions = n_actions
+        self.phi, self.psi = nn.Linear(size + n_actions, dim), nn.Linear(size, dim)
+        self.log_temp = nn.Parameter(torch.zeros(()))
+
+    encode = TemporalCritic.encode
+    loss = TemporalCritic.loss
 
 
 @torch.no_grad()
-def mc_reward(critic: TemporalCritic, obs, act, dones, gamma: float) -> torch.Tensor:
-    """r_t = sum_{d >= 1} gamma^(d-1) ||phi(s_t, a_t) - psi(s_{t+d})||, t + d within the life and rollout. (T, B)."""
-    T, B, _ = obs.shape
-    p, q = critic.encode(obs.flatten(0, 1), act.flatten(), obs.flatten(0, 1))
-    p, q = p.view(T, B, -1), q.view(T, B, -1)
-    r = torch.zeros(T, B, device=obs.device)
-    tt = torch.arange(T, device=obs.device)
-    life = torch.cumsum(torch.cat([torch.zeros(1, B, device=obs.device), dones[:-1]]), 0)  # life id per step
-    for b in range(B):
-        dist = torch.cdist(p[:, b], q[:, b])  # (anchor t, future j)
-        off = tt[None, :] - tt[:, None]
-        same = (life[:, b][None, :] == life[:, b][:, None]) & (off >= 1)
-        w = torch.where(same, gamma ** (off - 1).clamp(min=0).float(), torch.zeros((), device=obs.device))
-        r[:, b] = (dist * w).sum(1)
-    return r
+def mc_reward(critic, x, act, dones, gamma: float) -> torch.Tensor:
+    """C-TeC's Monte Carlo reward (sili_quartz.rl.ctec.mc_reward) from the critic's encodings of x (T, B, D)."""
+    T, B, _ = x.shape
+    p, q = critic.encode(x.flatten(0, 1), act.flatten(), x.flatten(0, 1))
+    return ctec_mc(p.view(T, B, -1), q.view(T, B, -1), dones, gamma)
 
 
 def gae(rewards, values, dones, last_value, gamma: float, lam: float):
@@ -188,6 +179,10 @@ def main() -> None:
     ap.add_argument("--method", choices=("ctec", "rnd"), default="ctec", help="the intrinsic reward")
     ap.add_argument("--gamma-cl", type=float, default=0.3, help="C-TeC's positive-sampling and reward discount")
     ap.add_argument("--crl-lr", type=float, default=3e-4)
+    ap.add_argument("--critic", choices=("separate", "columns"), default="separate",
+                    help="C-TeC's critic: its own encoders (as published), or linear heads on the actor's GRU "
+                         "output, the contrastive loss training the actor's trunk")
+    ap.add_argument("--w-cl", type=float, default=1.0, help="--critic columns: the contrastive loss's weight")
     ap.add_argument("--worlds", type=int, default=16)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--seconds", type=float, default=0, help="a wall-clock cap (0: none)")
@@ -217,8 +212,15 @@ def main() -> None:
     obs_dim = int(np.prod(worlds.frames.shape[1:]))
     net = ActorCriticRNN(obs_dim, n_act, a.layer_size).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
-    critic = (TemporalCritic(obs_dim, n_act) if a.method == "ctec" else RND(obs_dim)).to(dev)
-    copt = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=a.crl_lr, eps=1e-5)
+    merged = a.critic == "columns"
+    assert not merged or a.method == "ctec", "--critic columns is C-TeC's critic on the actor's own GRU"
+    if merged:
+        critic = ColumnHeads(a.layer_size, n_act).to(dev)
+        opt.add_param_group({"params": list(critic.parameters())})
+        copt = None
+    else:
+        critic = (TemporalCritic(obs_dim, n_act) if a.method == "ctec" else RND(obs_dim)).to(dev)
+        copt = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=a.crl_lr, eps=1e-5)
     gen = torch.Generator().manual_seed(a.seed)
     r_count, r_mean, r_m2 = 0, 0.0, 0.0  # running mean / variance of the intrinsic reward (Welford, batched)
     n_updates = max(1, int(a.total_steps) // (a.num_steps * n))
@@ -234,6 +236,7 @@ def main() -> None:
     while (not a.seconds or time.time() - t0 < a.seconds) and worlds.coverage[0].steps * n < a.total_steps:
         T = a.num_steps
         o_buf = torch.zeros(T, n, obs_dim, device=dev)
+        y_buf = torch.zeros(T, n, a.layer_size, device=dev)  # the GRU's outputs while acting (--critic columns)
         g_buf, r_buf, d_buf, v_buf, lp_buf = (torch.zeros(T, n, device=dev) for _ in range(5))
         a_buf = torch.zeros(T, n, dtype=torch.long, device=dev)
         rs_buf = torch.zeros(T, n, dtype=torch.bool, device=dev)
@@ -246,7 +249,8 @@ def main() -> None:
                 act = torch.from_numpy(rng.integers(0, n_act, n)).to(dev)
             else:
                 with torch.no_grad():
-                    logits, v, h = net(o[None], last_reset[None], h)
+                    logits, v, h, y = net(o[None], last_reset[None], h)
+                y_buf[t] = y[0]
                 dist = torch.distributions.Categorical(logits=logits[0])
                 act = dist.sample()
                 v_buf[t], lp_buf[t] = v[0], dist.log_prob(act)
@@ -266,10 +270,10 @@ def main() -> None:
                "died": died_n, "game_reward": float(g_buf.sum() / n), "actions": hist.tolist()}
         if not a.random:
             with torch.no_grad():
-                _, last_v, _ = net(obs_now()[None], last_reset[None], h)
+                _, last_v, _, _ = net(obs_now()[None], last_reset[None], h)
             nxt = torch.cat([o_buf[1:], obs_now()[None]])  # the observation each step's action led to
             if a.method == "ctec":
-                raw = mc_reward(critic, o_buf, a_buf, d_buf, a.gamma_cl)
+                raw = mc_reward(critic, y_buf if merged else o_buf, a_buf, d_buf, a.gamma_cl)
             else:
                 with torch.no_grad():
                     raw = critic.error(nxt)
@@ -292,7 +296,7 @@ def main() -> None:
                 perm = torch.randperm(n, device=dev)
                 for k in range(a.minibatches):
                     idx = perm[k * per:(k + 1) * per]
-                    logits, v, _ = net(o_buf[:, idx], rs_buf[:, idx], h0[idx])
+                    logits, v, _, y = net(o_buf[:, idx], rs_buf[:, idx], h0[idx])
                     dist = torch.distributions.Categorical(logits=logits)
                     lp = dist.log_prob(a_buf[:, idx])
                     ratio = (lp - lp_buf[:, idx]).exp()
@@ -304,19 +308,26 @@ def main() -> None:
                     vl = 0.5 * torch.max((v - ret[:, idx]).pow(2), (v_clip - ret[:, idx]).pow(2)).mean()
                     ent = dist.entropy().mean()
                     loss = pg + a.vf * vl - a.ent * ent
+                    if merged:  # the contrastive loss trains the actor's own trunk, in the same step
+                        yf = y.gather(0, fut[:, idx, None].expand(-1, -1, y.shape[-1]))
+                        cl, cacc = critic.loss(y.flatten(0, 1), a_buf[:, idx].flatten(), yf.flatten(0, 1))
+                        loss = loss + a.w_cl * cl
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
                     gn = nn.utils.clip_grad_norm_(net.parameters(), a.max_grad_norm)
                     opt.step()
-                    if a.method == "ctec":
+                    if merged:
+                        pass
+                    elif a.method == "ctec":
                         fo = o_buf[:, idx].gather(0, fut[:, idx, None].expand(-1, -1, obs_dim))
                         cl, cacc = critic.loss(o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), fo.flatten(0, 1))
                     else:
                         cl, cacc = critic.error(nxt[:, idx].flatten(0, 1)).mean(), 0.0
-                    copt.zero_grad(set_to_none=True)
-                    cl.backward()
-                    nn.utils.clip_grad_norm_(critic.parameters(), a.max_grad_norm)
-                    copt.step()
+                    if not merged:
+                        copt.zero_grad(set_to_none=True)
+                        cl.backward()
+                        nn.utils.clip_grad_norm_(critic.parameters(), a.max_grad_norm)
+                        copt.step()
                     stats.append((float(pg), float(vl), float(ent), float(gn), float(cl), cacc))
             s = np.mean(stats, 0)
             row.update(loss_pg=round(s[0], 4), loss_v=round(s[1], 4), entropy=round(s[2], 4), grad_norm=round(s[3], 3),

@@ -86,15 +86,17 @@ def activation_mean_silu() -> float:
     return float((F.silu(z).abs() * w).sum() * (z[1] - z[0]))
 
 
-def decoder_energy(dec: HybridDecoder, dose: float = 0.33, rate_tau: float = 1e3) -> ScanEnergy:
+def decoder_energy(dec: HybridDecoder, dose: float = 0.33, rate_tau: float = 1e3,
+                   extra: list[tuple[nn.Module, str, int]] = ()) -> ScanEnergy:
     """ScanEnergy at every decoder site of HybridDecoder.energy_sites() (each weight's input), no reference
     model: site mean = E|x| at a unit-variance operating point for its kind, self-set setpoints ("mixed", tau
     1e3 tokens, bounds [0.1, 10]), KL density at DENSITY_RANGE's ceiling, per world (batch row) and token.
-    Each ScanSite carries .layer (its decoder layer) and .kind."""
+    Each ScanSite carries .layer (its decoder layer) and .kind. extra: more (module, kind, layer) sites, e.g. the
+    C-TeC heads' outputs (kind "head")."""
     silu, gauss = activation_mean_silu(), math.sqrt(2 / math.pi)
-    means = {"norm": gauss, "linear": gauss, "silu": silu, "gated": silu * gauss}
+    means = {"norm": gauss, "linear": gauss, "silu": silu, "gated": silu * gauss, "head": gauss}
     sites = []
-    for module, kind, layer in dec.energy_sites():
+    for module, kind, layer in [*dec.energy_sites(), *extra]:
         s = ScanSite(module, mean=means[kind], density=DENSITY_RANGE[1])
         s.layer, s.kind = layer, kind
         sites.append(s)
@@ -135,8 +137,27 @@ class StatePredictor(nn.Module):
         return err.detach()
 
 
+class CtecHeads(nn.Module):
+    """C-TeC's critic as heads on the decoder's columns (examples/craftax_agent.py --reward ctec,...): phi = a
+    linear map of [the decision query's depth-averaged column, the action's embedding], psi = a linear map of a
+    decision's depth-averaged frame column, both unit vectors; a learned temperature. At zero init, the energy
+    sites on their outputs (Agent) give the distances a nonzero start."""
+
+    def __init__(self, width: int, init: str, dim: int = 64):
+        super().__init__()
+        self.phi, self.psi = nn.Linear(2 * width, dim), nn.Linear(width, dim)
+        self.log_temp = nn.Parameter(torch.zeros(()))
+        for m in (self.phi, self.psi):
+            zero_init_(m) if init == "zero" else lecun_init_(m)
+
+    def encode(self, col_q: Tensor, a_emb: Tensor, col_f: Tensor) -> tuple[Tensor, Tensor]:
+        p = F.normalize(self.phi(torch.cat([col_q, a_emb], -1)).float(), dim=-1)
+        return p, F.normalize(self.psi(col_f).float(), dim=-1)
+
+
 class Agent(nn.Module):
-    def __init__(self, enc_spec: EncoderSpec, spec: AgentSpec, init: str, seed: int = 0, old_gpu: bool = True):
+    def __init__(self, enc_spec: EncoderSpec, spec: AgentSpec, init: str, seed: int = 0, old_gpu: bool = True,
+                 ctec: bool = False):
         super().__init__()
         self.enc_spec, self.spec, self.init = enc_spec, spec, init
         self.encoder = ColumnEncoder(enc_spec, init, seed, energy=True, dose=0.33, energy_target="predict",
@@ -164,7 +185,11 @@ class Agent(nn.Module):
                 self.query.normal_(0.0, 1.0)
             else:
                 self.act_emb.weight.zero_()
-        self.energy = decoder_energy(self.decoder)
+        # C-TeC's critic as heads on the columns (the ctec drive); energy sites on their outputs: at zero init
+        # phi = psi = 0 makes every distance 0, where a distance has no gradient
+        self.ctec = CtecHeads(w, init) if ctec else None
+        extra = [(self.ctec.phi, "head", spec.layers - 1), (self.ctec.psi, "head", spec.layers - 1)] if ctec else []
+        self.energy = decoder_energy(self.decoder, extra=extra)
         self.per_decision = 1 + self.tokens + 1
 
     # --- encoder ----------------------------------------------------------------------------------------

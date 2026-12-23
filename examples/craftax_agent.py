@@ -39,11 +39,13 @@ from sili_quartz.agent.agent import DECISION_S, Agent, AgentSpec, StatePredictor
 from sili_quartz.energy.controllers import ProgressMeter  # noqa: E402
 from sili_quartz.rl.actor_objective import Dual, EpisodicNovelty, RewardMix, participation_ratio  # noqa: E402
 from sili_quartz.rl.critic import WarmCritic  # noqa: E402
+from sili_quartz.rl.ctec import infonce, sample_futures  # noqa: E402
+from sili_quartz.rl.ctec import mc_reward as ctec_mc  # noqa: E402
 from sili_quartz.rl.twitch import FrustrationBursts, Twitch  # noqa: E402
 from sili_quartz.vision.column_encoder import EncoderSpec, clear_energy_logs  # noqa: E402
 from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
 
-DRIVES = ("energy", "episodic", "progress", "noop_dev")
+DRIVES = ("energy", "episodic", "progress", "noop_dev", "ctec")
 
 
 def tile(frames: np.ndarray, scale: int = 2) -> np.ndarray:
@@ -85,7 +87,14 @@ def main() -> None:
     ap.add_argument("--actor-dose", type=float, default=1.0)
     ap.add_argument("--wake-base", type=float, default=0.002,
                     help="the actor's dose scale without frustration (frustration's level adds to it)")
-    ap.add_argument("--reward", default=",".join(DRIVES))
+    ap.add_argument("--reward", default=",".join(DRIVES[:4]),
+                    help="drives, from " + ",".join(DRIVES) + "; ctec: C-TeC's reward on the decoder's columns "
+                         "(agent.CtecHeads; its contrastive loss trains the decoder)")
+    ap.add_argument("--gamma-cl", type=float, default=0.3, help="ctec: positive sampling and reward discount")
+    ap.add_argument("--w-cl", type=float, default=1.0, help="ctec: the contrastive loss's weight")
+    ap.add_argument("--no-decoder-energy", action="store_true",
+                    help="the decoder's energy has no effect (no forced firing or shut-off, no energy gradients); "
+                         "it still keeps its states. Pair with --w-health 0 for no energy health at all")
     ap.add_argument("--gamma", type=float, default=0.9)
     ap.add_argument("--ppo-eps", type=float, default=0.2)
     ap.add_argument("--w-health", type=float, default=1.0)
@@ -113,10 +122,13 @@ def main() -> None:
     worlds = CraftaxWorlds(a.worlds, seed=a.seed, dig_saplings=not a.no_dig)
     B, T = a.worlds, a.segment
     enc_spec, spec = EncoderSpec(), AgentSpec(n_actions=worlds.n_actions, noop=worlds.noop)
-    agent = Agent(enc_spec, spec, a.init, a.seed, old_gpu=old).to(dev)
+    agent = Agent(enc_spec, spec, a.init, a.seed, old_gpu=old, ctec="ctec" in drives).to(dev)
     enc_params = [p for n, p in agent.encoder.model.named_parameters()] + list(agent.jepa.parameters())
+    ctec_heads = agent.ctec
+    ctec_gen = torch.Generator().manual_seed(a.seed)
     dec_params = (list(agent.decoder.parameters()) + list(agent.inp.parameters()) + list(agent.act_emb.parameters())
-                  + [agent.query] + list(agent.policy.parameters()) + list(agent.predict.parameters()))
+                  + [agent.query] + list(agent.policy.parameters()) + list(agent.predict.parameters())
+                  + (list(ctec_heads.parameters()) if ctec_heads is not None else []))
     opt_enc = torch.optim.AdamW(enc_params, lr=a.enc_lr, weight_decay=0.0)
     critic = WarmCritic(spec.width, ["energy"], a.gamma).to(dev)
     opt_dec = torch.optim.AdamW([{"params": dec_params, "lr": a.lr},
@@ -131,9 +143,11 @@ def main() -> None:
               for b in range(B)]
     frust_level, frust_ema = np.zeros(B), [None] * B
     energy = agent.energy
+    energy.effects = not a.no_decoder_energy
     n_sites = len(energy.sites)
+    dec_sites = {i for i, s_ in enumerate(energy.sites) if s_.kind != "head"}  # the energy reward's sites
     n_layers = spec.layers
-    mid_w = {i: math.sin(math.pi * (s_.layer + 0.5) / n_layers) for i, s_ in enumerate(energy.sites)}  # middle layers weighted
+    mid_w = {i: math.sin(math.pi * (energy.sites[i].layer + 0.5) / n_layers) for i in dec_sites}  # middle layers weighted
     actor_states, learner_states = [None] * n_sites, [None] * n_sites
     surp_v, surp_n = None, 0
 
@@ -152,7 +166,8 @@ def main() -> None:
 
     def save(path: Path) -> None:
         torch.save({"agent": agent.state_dict(), "critic": critic.state_dict(), "enc_spec": vars(enc_spec),
-                    "spec": vars(spec), "init": a.init, "segment": seg, "decisions": decisions}, path)
+                    "spec": vars(spec), "init": a.init, "segment": seg, "decisions": decisions,
+                    }, path)
 
     while (not a.seconds or time.time() - t0 < a.seconds) and (not a.segments or seg < a.segments):
         t_seg = time.time()
@@ -167,7 +182,7 @@ def main() -> None:
         energy.adapt_rates = False
         energy.trace_sites = None
         clip = [prev_frame, cur_frame]
-        Z, PA, ACT, LOGP = [], [], [], []
+        Z, PA, ACT, LOGP, DIED = [], [], [], [], []
         forced = blocked = 0
         n_eff = n_died = n_dug = 0
         for t in range(T):
@@ -193,6 +208,7 @@ def main() -> None:
             res = worlds.step(acts.numpy())
             n_eff += int(res["effective"].sum())
             n_died += int(res["died"].sum())
+            DIED.append(torch.from_numpy(res["died"]).to(dev))
             n_dug += int(res["dug"].sum())
             clip.append(to_tensor(res["frames"], dev))
             prev_action = acts.to(dev)
@@ -214,7 +230,7 @@ def main() -> None:
         energy.begin_step(seed=a.seed * 1_000_003 + seg + 500_000_000, at_rest=False)
         energy.set_dose(cost_scale=a.dose, noise_scale=a.dose)
         energy.adapt_rates = True
-        energy.trace_sites, energy.trace_mode, energy.trace_rows = set(range(n_sites)), "setpoint", True
+        energy.trace_sites, energy.trace_mode, energy.trace_rows = dec_sites, "setpoint", True
         energy.trace, energy.trace_signed = {}, {}
         out = agent.run(Zs, PAs, carry_start)
         learner_states = list(energy.states)
@@ -240,6 +256,16 @@ def main() -> None:
                     progress[b].update(float(err[b, t]))
                     prog[b, t] = progress[b].progress(window)
             per_drive["progress"] = prog.to(dev)
+        loss_cl, cl_acc = None, None
+        if "ctec" in drives:
+            # phi: the query's depth-averaged column + the action; psi: a decision's depth-averaged frame column
+            p_, q_ = ctec_heads.encode(out["q_layers"].mean(0), agent.act_emb(acts_t), out["frame_layers"].mean(0))
+            p_, q_ = p_.transpose(0, 1), q_.transpose(0, 1)  # (T, B, d)
+            dones = torch.stack(DIED).float()  # (T, B)
+            fut = sample_futures(dones, a.gamma_cl, ctec_gen)
+            qf = q_.gather(0, fut[..., None].expand(-1, -1, q_.shape[-1]))
+            loss_cl, cl_acc = infonce(p_.flatten(0, 1), qf.flatten(0, 1), ctec_heads.log_temp)
+            per_drive["ctec"] = ctec_mc(p_.detach(), q_.detach(), dones, a.gamma_cl).T[:, :n_tr].float()
         targets = agent.next_targets(frames[:, 2:])  # f_1 .. f_T, (B, T, tokens, values)
         P_a = agent.predict_next(h, acts_t)
         loss_pred = (P_a - targets).pow(2).mean()
@@ -275,6 +301,8 @@ def main() -> None:
         pr_ok = bool(torch.isfinite(pr)) and float(pr) >= 1.0
         loss_h = dual.penalty(pr) if pr_ok else torch.zeros((), device=dev)
         loss = loss_pg + a.w_health * loss_h + a.w_pred * loss_pred
+        if loss_cl is not None:
+            loss = loss + a.w_cl * loss_cl
         if critic_loss is not None:
             loss = loss + critic_loss
         opt_dec.zero_grad(set_to_none=True)
@@ -346,6 +374,8 @@ def main() -> None:
                "gpu_gib": round(torch.cuda.max_memory_allocated(dev) / 2**30, 2) if dev.type == "cuda" else 0,
                "frustrated": frustrated, "frust_level": round(float(frust_level.mean()), 4), "beta": round(beta, 4),
                **{f"reward_{k}": round(float(v.mean()), 4) for k, v in per_drive.items()},
+               **({"ctec_loss": round(float(loss_cl), 4), "ctec_acc": round(cl_acc, 4),
+                   "ctec_temp": round(float(ctec_heads.log_temp.exp()), 4)} if loss_cl is not None else {}),
                **{f"critic_{k}": v for k, v in critic_info.get("energy", {}).items()}}
         if seg % a.report_every == 0 or seg == 1:
             row["coverage"] = worlds.report()["mean"]
