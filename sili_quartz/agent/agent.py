@@ -19,7 +19,7 @@ the merged tokens detached (the encoder trains itself; the downstream gradient's
 Decoder and rewards (examples/gamescaling_trainer.py's defaults, the ENL33FN setup):
 - loss = PPO clipped surrogate on the sampled actions (ratio to the acting log-prob, eps 0.2) + the health
   dual on the middle layer's participation ratio + the next-input predictor's squared error (into the
-  decoder) + energy's setpoint, wake and KL gradients injected at every decoder MLP activation (dose 0.33);
+  decoder) + energy's setpoint, wake and KL gradients injected at every decoder weight's input (dose 0.33);
 - reward per action, each drive standardized by its running statistics and summed (RewardMix): energy (the
   reduction of the decoder's energy neurons' mean setpoint distance over the frame's tokens, middle layers
   weighted), episodic (novelty of the next state against the world's rolling memory, k = 10), progress (the
@@ -87,11 +87,17 @@ def activation_mean_silu() -> float:
 
 
 def decoder_energy(dec: HybridDecoder, dose: float = 0.33, rate_tau: float = 1e3) -> ScanEnergy:
-    """ScanEnergy on every decoder layer's MLP activation (SiLU), no reference model: site mean = E|silu(z)|,
-    self-set setpoints ("mixed", tau 1e3 tokens, bounds [0.1, 10]), KL density at DENSITY_RANGE's ceiling,
-    per world (batch row) and token."""
-    mean = activation_mean_silu()
-    sites = [ScanSite(layer.mlp.act_fn, mean=mean, density=DENSITY_RANGE[1]) for layer in dec.layers]
+    """ScanEnergy at every decoder site of HybridDecoder.energy_sites() (each weight's input), no reference
+    model: site mean = E|x| at a unit-variance operating point for its kind, self-set setpoints ("mixed", tau
+    1e3 tokens, bounds [0.1, 10]), KL density at DENSITY_RANGE's ceiling, per world (batch row) and token.
+    Each ScanSite carries .layer (its decoder layer) and .kind."""
+    silu, gauss = activation_mean_silu(), math.sqrt(2 / math.pi)
+    means = {"norm": gauss, "linear": gauss, "silu": silu, "gated": silu * gauss}
+    sites = []
+    for module, kind, layer in dec.energy_sites():
+        s = ScanSite(module, mean=means[kind], density=DENSITY_RANGE[1])
+        s.layer, s.kind = layer, kind
+        sites.append(s)
     energy = ScanEnergy(sites)
     for s in sites:
         s.drive_mult = energy.decay_div / (energy.decay_div - 1)

@@ -53,3 +53,31 @@ def test_zero_init_layers_add_nothing():
     x = torch.randn(1, 5, 64, dtype=torch.float64)
     _, outs, _ = dec(x)
     assert torch.equal(outs[-1], x)  # every layer's update is 0: the residual stream is the input
+
+
+def test_zero_init_unlocks_with_energy_at_every_weight_input():
+    # zero decoder, zero input, zero head: only energy's forced firing can move anything. Within 60 steps
+    # every decoder weight gets a gradient (with the MLP SiLU as the only site, none ever does) except
+    # the one that reads the zero input directly
+    from sili_quartz.agent.agent import decoder_energy
+
+    torch.manual_seed(0)
+    dec = HybridDecoder(hybrid_config(width=64, layers=4, heads=2, kv_heads=1, mlp=128, full_every=2), "zero")
+    head = torch.nn.Linear(64, 5)
+    torch.nn.init.zeros_(head.weight)
+    torch.nn.init.zeros_(head.bias)
+    energy = decoder_energy(dec)
+    opt = torch.optim.Adam([*dec.parameters(), *head.parameters()], lr=3e-4)
+    tgt = torch.randint(0, 5, (2, 32))
+    got = set()
+    for step in range(60):
+        energy.begin_step(seed=step, at_rest=False)
+        h, _, _ = dec(torch.zeros(2, 32, 64))
+        opt.zero_grad()
+        torch.nn.functional.cross_entropy(head(h).flatten(0, 1), tgt.flatten()).backward()
+        got |= {n for n, p in dec.named_parameters() if p.grad is not None and p.grad.abs().sum() > 0}
+        opt.step()
+        energy.end_step()
+    # layer 0's input norm scales the decoder's input itself, 0 here (in the agent, `inp` of the frames)
+    want = {n for n, _ in dec.named_parameters()} - {"layers.0.input_layernorm.weight"}
+    assert want <= got, sorted(want - got)

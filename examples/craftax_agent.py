@@ -132,7 +132,8 @@ def main() -> None:
     frust_level, frust_ema = np.zeros(B), [None] * B
     energy = agent.energy
     n_sites = len(energy.sites)
-    mid_w = {i: math.sin(math.pi * (i + 0.5) / n_sites) for i in range(n_sites)}  # middle layers weighted
+    n_layers = spec.layers
+    mid_w = {i: math.sin(math.pi * (s_.layer + 0.5) / n_layers) for i, s_ in enumerate(energy.sites)}  # middle layers weighted
     actor_states, learner_states = [None] * n_sites, [None] * n_sites
     surp_v, surp_n = None, 0
 

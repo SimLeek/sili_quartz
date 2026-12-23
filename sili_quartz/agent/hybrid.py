@@ -20,21 +20,35 @@ import torch
 from torch import Tensor, nn
 
 _GDN_FUNCS = ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule")
+_RUNNING: list = []  # (Gated DeltaNet module, this call's token count) while its layer runs
+
+
+def _conv_with_site(conv):
+    """causal_conv1d_fn, then the running layer's `conv_site` (q, k, v after the conv's SiLU) on this call's
+    tokens (the carried prefix the layer drops afterwards is left as is). (B, C, L) in and out."""
+    def f(x, *a, **kw):
+        out = conv(x, *a, **kw)
+        if not _RUNNING:
+            return out
+        mod, n = _RUNNING[-1]
+        tail = mod.conv_site(out[..., -n:].transpose(1, 2)).transpose(1, 2)
+        return torch.cat([out[..., :-n], tail], -1) if out.shape[-1] > n else tail
+    return f
 
 
 @contextlib.contextmanager
 def torch_gated_delta(on: bool):
     """on: the Gated DeltaNet rule through transformers' plain-torch reference instead of the package kernel
-    (flash-linear-attention, Triton) transformers picked at import, e.g. on the CPU, where Triton cannot run."""
-    if not on:
-        yield
-        return
+    (flash-linear-attention, Triton) transformers picked at import, e.g. on the CPU, where Triton cannot run.
+    Always: the short convolution's output passes through the layer's `conv_site` (an energy site)."""
     import transformers.models.qwen3_5.modeling_qwen3_5 as M
 
-    saved = {n: getattr(M, n) for n in _GDN_FUNCS}
+    names = (_GDN_FUNCS if on else ()) + ("causal_conv1d_fn",)
+    saved = {n: getattr(M, n) for n in names}
     try:
-        for n, f in saved.items():
-            setattr(M, n, getattr(f, "__wrapped__", f))
+        for n in _GDN_FUNCS if on else ():
+            setattr(M, n, getattr(saved[n], "__wrapped__", saved[n]))
+        M.causal_conv1d_fn = _conv_with_site(saved["causal_conv1d_fn"])
         yield
     finally:
         for n, f in saved.items():
@@ -129,9 +143,49 @@ class HybridDecoder(nn.Module):
         del tm
         if init == "zero":
             zero_init_(self)
+            for m in self.modules():  # Qwen3.5's residual RMSNorm scales by 1 + weight: 0 is its identity
+                if type(m).__name__ == "Qwen3_5RMSNorm":
+                    m.weight.data.zero_()
         else:
             lecun_init_(self)
         # zero_init_ / lecun_init_ touch Linear, Conv and norms only: A_log and dt_bias keep Qwen3.5's values
+        self._add_sites()
+
+    def _add_sites(self) -> None:
+        """Identity modules where energy sites go that are not a module's output already: the gated MLP's
+        product (down_proj's input), the Gated DeltaNet's q, k, v after the conv's SiLU and its gated norm's
+        output (out_proj's input)."""
+        def through(site):
+            return lambda _m, args: (site(args[0]), *args[1:])
+
+        for layer in self.layers:
+            layer.mlp.product = nn.Identity()
+            layer.mlp.down_proj.register_forward_pre_hook(through(layer.mlp.product))
+            if hasattr(layer, "linear_attn"):
+                la = layer.linear_attn
+                la.conv_site, la.out_in = nn.Identity(), nn.Identity()
+                la.out_proj.register_forward_pre_hook(through(la.out_in))
+
+    def energy_sites(self) -> list[tuple[nn.Module, str, int]]:
+        """(module, kind, layer) for every input of a weight that starts at 0 under zero init: the residual
+        reads (both norms), the gated MLP (SiLU and product), the Gated DeltaNet (the conv's input, z, q, k, v after
+        the conv, out_proj's input),
+        full attention's k and v, and the final norm (the heads' input). Forced firing at each gives every weight a
+        nonzero input; with the SiLU alone a zero-init gated MLP stays at 0 (down(silu(g) * up), up = down = 0)."""
+        out = []
+        for i, layer in enumerate(self.layers):
+            out.append((layer.input_layernorm, "norm", i))
+            if hasattr(layer, "linear_attn"):
+                la = layer.linear_attn  # in_proj_qkv feeds the conv, in_proj_z the output gate silu(z)
+                out += [(la.in_proj_qkv, "linear", i), (la.in_proj_z, "linear", i), (la.conv_site, "silu", i),
+                        (la.out_in, "gated", i)]
+            else:
+                # k: q and k each get a gradient only through the other (q . k), so one of them is a site
+                out += [(layer.self_attn.k_proj, "linear", i), (layer.self_attn.v_proj, "linear", i)]
+            out += [(layer.post_attention_layernorm, "norm", i), (layer.mlp.act_fn, "silu", i),
+                    (layer.mlp.product, "gated", i)]
+        out.append((self.norm, "norm", len(self.layers) - 1))
+        return out
 
     def forward(self, x: Tensor, carry: Carry | None = None) -> tuple[Tensor, list[Tensor], Carry]:
         b, l, _ = x.shape
@@ -141,6 +195,13 @@ class HybridDecoder(nn.Module):
         outs = []
         with torch_gated_delta(x.device.type == "cpu"):
             for layer in self.layers:
-                x = layer(x, position_embeddings=pe, attention_mask=None, position_ids=pos, past_key_values=c)
+                gdn = hasattr(layer, "linear_attn")
+                if gdn:
+                    _RUNNING.append((layer.linear_attn, l))
+                try:
+                    x = layer(x, position_embeddings=pe, attention_mask=None, position_ids=pos, past_key_values=c)
+                finally:
+                    if gdn:
+                        _RUNNING.pop()
                 outs.append(x)
         return self.norm(x), outs, c
