@@ -91,7 +91,7 @@ def main() -> None:
     ap.add_argument("--random", action="store_true", help="uniform random actions, no learning")
     ap.add_argument("--worlds", type=int, default=16)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--seconds", type=float, default=7200)
+    ap.add_argument("--seconds", type=float, default=0, help="a wall-clock cap (0: none)")
     ap.add_argument("--total-steps", type=float, default=1e6,
                     help="all worlds' steps: the run stops there (or at --seconds) and the lr anneals over them")
     ap.add_argument("--device", default="cuda:0")
@@ -128,7 +128,7 @@ def main() -> None:
     h = torch.zeros(n, a.layer_size, device=dev)
     last_reset = torch.ones(n, dtype=torch.bool, device=dev)  # a life starts at the first step
     t0, upd, life_ret, rets = time.time(), 0, np.zeros(n), []
-    while time.time() - t0 < a.seconds and worlds.coverage[0].steps * n < a.total_steps:
+    while (not a.seconds or time.time() - t0 < a.seconds) and worlds.coverage[0].steps * n < a.total_steps:
         T = a.num_steps
         o_buf = torch.zeros(T, n, obs_dim, device=dev)
         r_buf, d_buf, v_buf, lp_buf = (torch.zeros(T, n, device=dev) for _ in range(4))
