@@ -88,3 +88,42 @@ def test_requeue_exit_pauses_the_batch_and_the_job_runs_again_after(tmp_path):
     jobs = {j["id"]: j for j in json.loads(path.read_text())["jobs"]}
     assert jobs["session"]["status"] == "done" and jobs["next"]["status"] == "done"
     assert out.read_text().split() == ["ran", "next"]
+
+
+def _rq():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_queue", TOOL)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_packing_fills_gpus_by_memory_cpu_and_free_memory():
+    rq = _rq()
+    table = {"Tesla P40": (0, 22.0), "NVIDIA GeForce RTX 2060": (1, 5.8)}
+    caps = {"P40": 22.0, "2060": 5.2}
+    pend = lambda i, **kw: {"id": i, "order": len(i), "status": "pending", **kw}  # noqa: E731
+    jobs = [pend("a1", gpu_any=["P40"], mem=7, cpu=2), pend("a22", gpu_any=["P40"], mem=7, cpu=2),
+            pend("a333", gpu_any=["P40"], mem=7, cpu=2), pend("a4444", gpu_any=["P40"], mem=7, cpu=2),
+            pend("c55555", gpu_any=["2060", "P40"], mem=1.5, cpu=2),
+            pend("c666666", gpu_any=["2060", "P40"], mem=1.5, cpu=2),
+            pend("c7777777", gpu_any=["2060", "P40"], mem=1.5, cpu=2),
+            pend("r88888888", gpu_any=[], cpu=1)]
+    got = {j["id"]: j["gpu"] for j in rq.next_jobs({"jobs": jobs}, caps, 14, table)}
+    # three agents fill the P40 (a fourth would pass 22 GiB); three 1.5 GiB controls fit the 2060 (capacity 4.5
+    # of 5.2; free 5.8 -> 4.3 -> 2.8, still >= 1.5 + 0.5 for the third); CPU 6 + 6 + 1 = 13 <= 14
+    assert got == {"a1": "P40", "a22": "P40", "a333": "P40", "c55555": "2060", "c666666": "2060",
+                   "c7777777": "2060", "r88888888": None}
+
+
+def test_packed_jobs_respect_free_memory_and_exclusive_jobs():
+    rq = _rq()
+    table = {"Tesla P40": (0, 3.0), "NVIDIA GeForce RTX 2060": (1, 5.8)}
+    caps = {"P40": 22.0, "2060": 5.2}
+    jobs = [{"id": "x", "order": 1, "status": "running", "gpus": ["2060"], "pid": 1},
+            {"id": "p", "order": 2, "status": "pending", "gpu_any": ["2060", "P40"], "mem": 2.0},
+            {"id": "q", "order": 3, "status": "pending", "gpu_any": ["P40"], "mem": 3.0}]
+    got = {j["id"]: j["gpu"] for j in rq.next_jobs({"jobs": jobs}, caps, 14, table)}
+    # the 2060 is held by an exclusive job; the P40 has 3 GiB free: p (2 + 0.5) fits, then q no longer does
+    assert got == {"p": "P40"}

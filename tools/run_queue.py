@@ -8,6 +8,15 @@
     python tools/run_queue.py --queue ~/runs/queue.json stop NAME [--requeue]    (kills it and everything below it, incl. gpu_guard workloads)
     python tools/run_queue.py --queue ~/runs/queue.json run                      (the runner; one per machine)
 
+Packed jobs (--gpu-any NAMES --mem GIB [--cpu SLOTS]) share GPUs: the runner puts each on the first listed
+GPU whose committed memory (the --mem of the packed jobs running there) plus this job's stays within that
+GPU's capacity (run --gpu-mem, e.g. P40=22,2060=5.2) and whose free memory right now (nvidia-smi, so other
+programs count) is at least --mem + 0.5 GiB; and only while the CPU slots of all running jobs (--cpu, default
+1) stay within run --cpu-slots. --gpu-any "" (none) is a CPU-only job. The job runs with QUEUE_GPU (the
+GPU's name), CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES set to that GPU (so cuda:0 is it) and
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (reserved memory stays near what is used); write
+`--gpu $QUEUE_GPU` for gpu_guard. A job with --gpus instead has its GPUs to itself (no packed job beside it).
+
 order: lower runs sooner; any number, so a new job goes between two others by picking a value
 between theirs (25 between 20 and 30). The runner re-reads the file every --poll seconds, so
 hand edits and `set` take effect without restarting it. It starts the lowest-order pending job
@@ -129,33 +138,103 @@ def stop_job(j: dict) -> None:
             pass
 
 
-def next_jobs(q: dict) -> list[dict]:
-    busy = {g for j in q["jobs"] if j.get("status") == "running" for g in j.get("gpus", [])}
+def gpu_table() -> dict[str, tuple[int, float]]:
+    """GPU name substring -> (nvidia-smi index (PCI order), free GiB now). Empty without nvidia-smi."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    rows = {}
+    for line in out.strip().splitlines():
+        i, name, free = (x.strip() for x in line.split(","))
+        rows[name] = (int(i), float(free) / 1024)
+    return rows
+
+
+def find_gpu(table: dict, want: str) -> tuple[int, float] | None:
+    for name, v in table.items():
+        if want in name:
+            return v
+    return None
+
+
+def packed(j: dict) -> bool:
+    return "gpu_any" in j
+
+
+def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = float("inf"),
+              table: dict | None = None) -> list[dict]:
+    """Pending jobs to start now, each packed job with its "gpu" chosen (None: CPU only)."""
+    caps = caps or {}
+    running = [j for j in q["jobs"] if j.get("status") == "running"]
+    excl = {g for j in running if not packed(j) for g in j.get("gpus", [])}
+    used = {}  # GPU -> committed GiB of packed jobs
+    for j in running:
+        if packed(j) and j.get("gpu"):
+            used[j["gpu"]] = used.get(j["gpu"], 0.0) + float(j.get("mem", 0))
+    cpu = sum(float(j.get("cpu", 1)) for j in running if packed(j))
+    free_now = {}  # GPU -> free GiB, less what this pass already placed
     done = {j["id"] for j in q["jobs"] if j.get("status") == "done"}
     out = []
     for j in sorted((j for j in q["jobs"] if j.get("status", "pending") == "pending"), key=lambda j: j["order"]):
-        gpus = set(j.get("gpus", []))
-        if gpus & busy or not set(j.get("after") or []) <= done:
+        if not set(j.get("after") or []) <= done:
             continue
+        if not packed(j):
+            gpus = set(j.get("gpus", []))
+            if gpus & excl or gpus & {g for g, m in used.items() if m > 0}:
+                continue
+            out.append(j)
+            excl |= gpus
+            continue
+        need_cpu = float(j.get("cpu", 1))
+        if cpu + need_cpu > cpu_slots:
+            continue
+        mem, pick = float(j.get("mem", 0)), None
+        for g in j["gpu_any"]:
+            if g in excl or used.get(g, 0.0) + mem > caps.get(g, 0.0):
+                continue
+            if g not in free_now:
+                row = find_gpu(table or {}, g)
+                free_now[g] = row[1] if row else -1.0
+            if free_now[g] >= mem + 0.5:
+                pick = g
+                break
+        if j["gpu_any"] and pick is None:
+            continue
+        j["gpu"] = pick
+        if pick:
+            used[pick] = used.get(pick, 0.0) + mem
+            free_now[pick] -= mem
+        cpu += need_cpu
         out.append(j)
-        busy |= gpus
     return out
 
 
-def launch(j: dict, logdir: Path) -> None:
+def launch(j: dict, logdir: Path, table: dict | None = None) -> None:
     logdir.mkdir(parents=True, exist_ok=True)
     log = Path(os.path.expanduser(j.get("log") or str(logdir / f"{j['id']}.log")))
     rc_file = logdir / f"{j['id']}.rc"
     rc_file.unlink(missing_ok=True)
     script = f"cd {j.get('cwd', '~')} && ( {j['cmd']} ); echo $? > {rc_file}"
+    env = os.environ.copy()
+    if packed(j):
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if j.get("gpu"):
+            env["QUEUE_GPU"] = j["gpu"]
+            env["CUDA_VISIBLE_DEVICES"] = str(find_gpu(table or {}, j["gpu"])[0])
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = ""  # CPU only
     p = subprocess.Popen(["bash", "-c", script], stdout=open(log, "ab"), stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, start_new_session=True,
-                         cwd=os.path.expanduser("~"), env=os.environ.copy())
+                         cwd=os.path.expanduser("~"), env=env)
     j.update(status="running", pid=p.pid, log=str(log), rc_file=str(rc_file),
              started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
 
 
-def run(path: Path, poll: float, stop: Path, once: bool = False) -> None:
+def run(path: Path, poll: float, stop: Path, once: bool = False, caps: dict | None = None,
+        cpu_slots: float = float("inf")) -> None:
     logdir = path.parent / "queue_logs"
     pause = path.with_suffix(".pause")
     was_paused = False
@@ -171,9 +250,10 @@ def run(path: Path, poll: float, stop: Path, once: bool = False) -> None:
             refresh(q)
             started = []
             if not stop.exists() and not paused:
-                for j in next_jobs(q):
-                    launch(j, logdir)
-                    started.append(j["id"])
+                table = gpu_table()
+                for j in next_jobs(q, caps, cpu_slots, table):
+                    launch(j, logdir, table)
+                    started.append(j["id"] + (f"@{j['gpu']}" if j.get("gpu") else ""))
             save(path, q)
             running = [j["id"] for j in q["jobs"] if j.get("status") == "running"]
             pending = [j["id"] for j in q["jobs"] if j.get("status", "pending") == "pending"]
@@ -195,7 +275,11 @@ def main() -> None:
     a = sub.add_parser("add")
     a.add_argument("--id", required=True)
     a.add_argument("--order", type=float, required=True)
-    a.add_argument("--gpus", default="", help="comma list, e.g. P40 or P40,2060")
+    a.add_argument("--gpus", default="", help="comma list, e.g. P40 or P40,2060: these GPUs to itself")
+    a.add_argument("--gpu-any", default=None,
+                   help="packed: comma list of GPUs it may share, in order of preference ('' = CPU only)")
+    a.add_argument("--mem", type=float, default=0.0, help="packed: GiB it needs on its GPU")
+    a.add_argument("--cpu", type=float, default=1.0, help="packed: CPU slots it takes")
     a.add_argument("--cwd", default="~")
     a.add_argument("--cmd", required=True)
     a.add_argument("--after", default="", help="comma list of job ids that must be done first")
@@ -214,11 +298,14 @@ def main() -> None:
     ru.add_argument("--poll", type=float, default=30.0)
     ru.add_argument("--stop-file", type=Path, default=None)
     ru.add_argument("--once", action="store_true", help="exit when nothing is running or pending (default: wait for new jobs)")
+    ru.add_argument("--gpu-mem", default="", help="packed jobs' capacity per GPU, e.g. P40=22,2060=5.2 (GiB)")
+    ru.add_argument("--cpu-slots", type=float, default=float("inf"), help="packed jobs' total CPU slots")
     args = ap.parse_args()
     path = args.queue.expanduser()
 
     if args.op == "run":
-        run(path, args.poll, args.stop_file or path.with_suffix(".stop"), args.once)
+        caps = {k: float(v) for k, v in (kv.split("=") for kv in args.gpu_mem.split(",") if kv)}
+        run(path, args.poll, args.stop_file or path.with_suffix(".stop"), args.once, caps, args.cpu_slots)
         return
     with locked(path):
         q = load(path)
@@ -229,6 +316,8 @@ def main() -> None:
                               "cwd": args.cwd, "cmd": args.cmd, "after": [x for x in args.after.split(",") if x],
                               "note": args.note, "status": "hold" if args.hold else "pending",
                               "added": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            if args.gpu_any is not None:
+                q["jobs"][-1].update(gpu_any=[g for g in args.gpu_any.split(",") if g], mem=args.mem, cpu=args.cpu)
         elif args.op == "set":
             j = job(q, args.id)
             for kv in args.fields:
@@ -245,7 +334,9 @@ def main() -> None:
         elif args.op == "list":
             refresh(q)
             for j in sorted(q["jobs"], key=lambda j: (j.get("status") != "running", j["order"])):
-                print(f"{j['order']:>7g}  {j.get('status', 'pending'):8s} {','.join(j.get('gpus', [])):9s} "
+                where = j.get("gpu") or ("cpu" if packed(j) and j.get("status") == "running" else
+                                         "|".join(j.get("gpu_any", [])) if packed(j) else ",".join(j.get("gpus", [])))
+                print(f"{j['order']:>7g}  {j.get('status', 'pending'):8s} {where[:9]:9s} "
                       f"{j['id']:32s} {j.get('note', '')[:60]}")
         save(path, q)
 

@@ -100,6 +100,7 @@ def main() -> None:
     ap.add_argument("--w-health", type=float, default=1.0)
     ap.add_argument("--w-pred", type=float, default=1.0)
     ap.add_argument("--twitch-rate", type=float, default=10.0)
+    ap.add_argument("--no-twitch", action="store_true", help="no Twitch: actions are the policy's own samples")
     ap.add_argument("--twitch-hold-s", type=float, default=6.0)
     ap.add_argument("--novelty-layer", type=int, default=2)
     ap.add_argument("--report-every", type=int, default=10, help="segments between coverage reports")
@@ -194,6 +195,9 @@ def main() -> None:
             logp_all = torch.log_softmax(logits, -1)
             acts = torch.empty(B, dtype=torch.long)
             for b in range(B):
+                if a.no_twitch:  # the policy's own sample: nothing blocked or forced
+                    acts[b] = int(torch.multinomial(torch.softmax(logits[b], -1), 1, generator=None))
+                    continue
                 lg, take = twitch[b].adjust(logits[b].clone())
                 if take is not None:
                     acts[b] = take

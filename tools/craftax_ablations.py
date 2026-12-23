@@ -1,0 +1,102 @@
+"""Submit the Craftax-Classic ablation matrix to the run queue: every arm x seeds 0, 1, 2, 1M steps each (16 worlds
+x 62,500), packed onto the GPUs (tools/run_queue.py: agents on the P40, the small controls on the 2060 first).
+
+    python tools/craftax_ablations.py --code ~/sq_abl --out ~/results_data/craftax/abl [--seeds 0,1,2]
+        [--skip full_random:0,full_zero:0,...] [--dry-run]
+
+Our agent (examples/craftax_agent.py), each arm one change from the full agent (random init):
+  full_random, full_zero (zero init); without one reward drive: no_energy_drive, no_episodic, no_progress,
+  no_noop_dev; without the health dual: no_health; without the decoder's energy effects: no_decoder_energy;
+  without Twitch: no_twitch; C-TeC's reward in place of the energy drive: ctec_drive_random, ctec_drive_zero;
+  and that with the decoder's energy and health dual off: ctec_drive_no_energy.
+Controls (examples/craftax_ctec.py), never trained on the game's reward: ctec (as published), ctec_columns
+(its critic as heads on its own GRU), rnd, random (uniform actions, CPU only).
+
+A seed sets the worlds and the model's initialization alike, so arms with the same seed play the same worlds.
+Order: seed-major (a whole seed of every arm before the next seed), controls first within a seed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+STEPS = "--seconds 0 --segments 1953"  # 1953 segments x 32 decisions = 62,496 steps per world
+CTEC_ONLY = "episodic,progress,noop_dev,ctec"
+AGENT = {
+    "full_random": "--init random",
+    "full_zero": "--init zero",
+    "no_energy_drive": "--init random --reward episodic,progress,noop_dev",
+    "no_episodic": "--init random --reward energy,progress,noop_dev",
+    "no_progress": "--init random --reward energy,episodic,noop_dev",
+    "no_noop_dev": "--init random --reward energy,episodic,progress",
+    "no_health": "--init random --w-health 0",
+    "no_decoder_energy": "--init random --no-decoder-energy",
+    "no_twitch": "--init random --no-twitch",
+    "ctec_drive_random": f"--init random --reward {CTEC_ONLY}",
+    "ctec_drive_zero": f"--init zero --reward {CTEC_ONLY}",
+    "ctec_drive_no_energy": f"--init random --reward {CTEC_ONLY} --no-decoder-energy --w-health 0",
+}
+CONTROL = {
+    "ctec": "",
+    "ctec_columns": "--critic columns",
+    "rnd": "--method rnd",
+    "random": "--random",
+}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--code", type=Path, required=True, help="the code checkout the jobs run from")
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--queue", type=Path, default=Path("~/runs/queue.json"))
+    ap.add_argument("--runner", type=Path, default=Path(__file__).resolve().parent / "run_queue.py")
+    ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--skip", default="", help="name:seed,... already run elsewhere")
+    ap.add_argument("--order0", type=float, default=1000)
+    ap.add_argument("--agent-mem", type=float, default=6.5)
+    ap.add_argument("--control-mem", type=float, default=1.5)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    code, out = a.code.expanduser(), a.out.expanduser()
+    skip = {tuple(x.split(":")) for x in a.skip.split(",") if x}
+    py = f"env nice -n 19 {a.python}"
+    jobs = []
+    for si, seed in enumerate(int(s) for s in a.seeds.split(",")):
+        k = 0
+        for name, args in CONTROL.items():
+            k += 1
+            run = out / f"{name}_s{seed}"
+            cmd = f"{py} examples/craftax_ctec.py {args} --seed {seed} --total-steps 1e6 --out {run} > {run}.out 2>&1"
+            if name == "random":
+                jobs.append((name, seed, k, "", 0.0, 1.0, cmd.replace(" > ", " --device cpu > ", 1)))
+            else:
+                cmd = cmd.replace(" > ", " --device cuda:0 > ", 1)
+                jobs.append((name, seed, k, "2060,P40", a.control_mem, 2.0,
+                             f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {cmd}"))
+        for name, args in AGENT.items():
+            k += 1
+            run = out / f"{name}_s{seed}"
+            cmd = (f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {py} examples/craftax_agent.py {args} {STEPS} "
+                   f"--seed {seed} --device cuda:0 --silent --out {run} > {run}.out 2>&1")
+            jobs.append((name, seed, k, "P40", a.agent_mem, 2.0, cmd))
+    out.mkdir(parents=True, exist_ok=True)
+    for name, seed, k, gpus, mem, cpu, cmd in jobs:
+        if (name, str(seed)) in skip:
+            continue
+        jid = f"ABL_{name}_s{seed}"
+        order = a.order0 + 100 * seed + k
+        argv = [a.python, str(a.runner), "--queue", str(a.queue.expanduser()), "add", "--id", jid, "--order",
+                str(order), "--cwd", str(code), "--gpu-any", gpus, "--mem", str(mem), "--cpu", str(cpu),
+                "--cmd", cmd, "--note", f"Craftax ablation {name} seed {seed}"]
+        print(jid, order, gpus or "cpu", mem, cpu)
+        if not a.dry_run:
+            subprocess.run(argv, check=True, env=os.environ.copy())
+
+
+if __name__ == "__main__":
+    main()
