@@ -1,22 +1,35 @@
-"""Control runs for the Craftax agent: PPO-RNN on the game's reward (the Craftax paper's baseline), or a uniform
-random policy, in the same persistent worlds with the same coverage measures as examples/craftax_agent.py.
+"""Reward-free control runs for the Craftax agent: C-TeC (PPO-RNN on a temporal-contrastive intrinsic reward), or a
+uniform random policy, in the same persistent worlds with the same coverage measures as examples/craftax_agent.py.
+Neither ever trains on the game's reward (it is logged as "game_reward", for evaluation only).
 
-    python examples/craftax_ppo_rnn.py --out runs/craftax_ppo [--random] [--total-steps 1e6] [--device cuda:0]
+    python examples/craftax_ctec.py --out runs/craftax_ctec [--random] [--total-steps 1e6] [--device cuda:0]
 
-PPO-RNN is a torch port of Craftax_Baselines' ppo_rnn.py (Matthews et al. 2024, MIT), its defaults kept except
-the number of worlds (16 here, as the agent; 1024 there) and the step budget (1M steps over all worlds, the
-Craftax-1M budget; the learning-rate anneal runs over them): a dense layer (512, ReLU) on the flattened
-observation, a GRU (512) reset at each death, actor and critic heads of two dense layers (512, ReLU) each;
-orthogonal init (gains sqrt 2 for the embedding, 2 for hidden layers, 0.01 actor out, 1 critic out), biases 0;
-64-step rollouts, 4 epochs of 8 minibatches (whole sequences, worlds split between minibatches), lr 2e-4
-annealed linearly to 0, Adam eps 1e-5, gradient norm clipped at 1, gamma 0.99, GAE lambda 0.8, clip 0.2,
-entropy 0.01, value 0.5, advantages normalized per minibatch. The original runs on Craftax's symbolic
-observation; here it gets the same pixels as the agent (64 x 64 x 3, flattened, in [0, 1]).
+C-TeC (Ahmed et al., ICLR 2026, "Temporal Representations for Exploration", github.com/FaisalAhmed0/c-tec) is the
+best published reward-free explorer on Craftax-Classic we found (above RND, ICM, E3B and a random policy there).
+Its Craftax script's helper modules are not in its repo, so the settings below follow the paper's appendix
+(Table 6, Craftax) where the code could not be read:
+- critic: phi(s, a) (flattened pixels + one-hot action) and psi(s_f) (flattened pixels), each an MLP
+  1024-1024-1024 (SiLU) to 64, normalized to unit length; similarity -||phi - psi||_2 over a learned
+  temperature; InfoNCE over the minibatch (each anchor's own future against the others'); Adam 3e-4, eps 1e-5,
+  gradient norm clipped at 1; one step after each PPO minibatch step, on the same minibatch;
+- positives: s_f = s_{t+d}, P(d) proportional to 0.3^d from d = 0 up to the end of the life or rollout;
+- intrinsic reward (the paper's Monte Carlo form, no normalization constant): r_t = sum over later steps t + d
+  in the same life and rollout of 0.3^(d-1) ||phi(s_t, a_t) - psi(s_{t+d})||_2, computed with the critic as it
+  is before the update, divided by a running standard deviation of these rewards.
+
+PPO-RNN is a torch port of Craftax_Baselines' ppo_rnn.py (Matthews et al. 2024, MIT), which C-TeC uses on
+Craftax with the same settings, kept except the number of worlds (16 here, as the agent; 1024 there) and the
+step budget (1M steps over all worlds, the Craftax-1M budget; the learning-rate anneal runs over them): a dense
+layer (512, ReLU) on the flattened observation, a GRU (512) reset at each death, actor and critic heads of two
+dense layers (512, ReLU) each; orthogonal init (gains sqrt 2 for the embedding, 2 for hidden layers, 0.01 actor
+out, 1 critic out), biases 0; 64-step rollouts, 4 epochs of 8 minibatches (whole sequences, worlds split between
+minibatches), lr 2e-4 annealed linearly to 0, Adam eps 1e-5, gradient norm clipped at 1, gamma 0.99, GAE lambda
+0.8, clip 0.2, entropy 0.01, value 0.5, advantages normalized per minibatch. Both originals run on Craftax's
+symbolic observation; here they get the same pixels as the agent (64 x 64 x 3, flattened, in [0, 1]).
 
 Differences from the original's setting, shared with the agent: a death respawns the player in the same
-world (the episode does not end; the GRU state and GAE still treat it as an episode boundary, and the game's
-achievement flags reset so each life earns them again), there is no time limit, DO digs up saplings, and a
-respawn clears hostile mobs (sili_quartz/worlds/craftax.py).
+world (the episode does not end; the GRU state, positives, rewards and GAE still treat it as a boundary),
+there is no time limit, DO digs up saplings, and a respawn clears hostile mobs (sili_quartz/worlds/craftax.py).
 """
 
 from __future__ import annotations
@@ -72,6 +85,71 @@ class ActorCriticRNN(nn.Module):
         return self.actor(y), self.critic(y).squeeze(-1), h
 
 
+def _mlp(d_in: int, hidden: int, layers: int, d_out: int) -> nn.Sequential:
+    mods, d = [], d_in
+    for _ in range(layers):
+        mods += [nn.Linear(d, hidden), nn.SiLU()]
+        d = hidden
+    return nn.Sequential(*mods, nn.Linear(d, d_out))
+
+
+class TemporalCritic(nn.Module):
+    """C-TeC's contrastive critic: phi(s, a) and psi(s_f), unit vectors; similarity -||phi - psi|| / temperature."""
+
+    def __init__(self, obs_dim: int, n_actions: int, hidden: int = 1024, layers: int = 3, dim: int = 64):
+        super().__init__()
+        self.n_actions = n_actions
+        self.phi = _mlp(obs_dim + n_actions, hidden, layers, dim)
+        self.psi = _mlp(obs_dim, hidden, layers, dim)
+        self.log_temp = nn.Parameter(torch.zeros(()))
+
+    def encode(self, obs, act, fut):
+        sa = torch.cat([obs, F.one_hot(act, self.n_actions).float()], -1)
+        return F.normalize(self.phi(sa), dim=-1), F.normalize(self.psi(fut), dim=-1)
+
+    def loss(self, obs, act, fut):
+        """InfoNCE over N (anchor, its future) pairs, every other pair's future a negative. Returns loss, accuracy."""
+        p, q = self.encode(obs, act, fut)
+        logits = -torch.cdist(p, q) / self.log_temp.exp()
+        lab = torch.arange(len(p), device=p.device)
+        return F.cross_entropy(logits, lab), float((logits.argmax(-1) == lab).float().mean())
+
+
+def sample_futures(dones: torch.Tensor, gamma: float, gen: torch.Generator) -> torch.Tensor:
+    """dones (T, B) (the step's action ended the life) -> (T, B) index j >= t of each anchor's positive:
+    P(j) proportional to gamma^(j - t), j up to the life's last step in the rollout."""
+    T, B = dones.shape
+    d = dones.bool().cpu()
+    idx = torch.zeros(T, B, dtype=torch.long)
+    for b in range(B):
+        end = T - 1
+        for t in reversed(range(T)):
+            if d[t, b]:
+                end = t
+            n = end - t + 1
+            w = gamma ** torch.arange(n, dtype=torch.float64)
+            idx[t, b] = t + int(torch.multinomial(w / w.sum(), 1, generator=gen))
+    return idx.to(dones.device)
+
+
+@torch.no_grad()
+def mc_reward(critic: TemporalCritic, obs, act, dones, gamma: float) -> torch.Tensor:
+    """r_t = sum_{d >= 1} gamma^(d-1) ||phi(s_t, a_t) - psi(s_{t+d})||, t + d within the life and rollout. (T, B)."""
+    T, B, _ = obs.shape
+    p, q = critic.encode(obs.flatten(0, 1), act.flatten(), obs.flatten(0, 1))
+    p, q = p.view(T, B, -1), q.view(T, B, -1)
+    r = torch.zeros(T, B, device=obs.device)
+    tt = torch.arange(T, device=obs.device)
+    life = torch.cumsum(torch.cat([torch.zeros(1, B, device=obs.device), dones[:-1]]), 0)  # life id per step
+    for b in range(B):
+        dist = torch.cdist(p[:, b], q[:, b])  # (anchor t, future j)
+        off = tt[None, :] - tt[:, None]
+        same = (life[:, b][None, :] == life[:, b][:, None]) & (off >= 1)
+        w = torch.where(same, gamma ** (off - 1).clamp(min=0).float(), torch.zeros((), device=obs.device))
+        r[:, b] = (dist * w).sum(1)
+    return r
+
+
 def gae(rewards, values, dones, last_value, gamma: float, lam: float):
     """rewards, values, dones (T, B) (dones[t]: the step's action ended the life); last_value (B,)."""
     adv = torch.zeros_like(rewards)
@@ -89,6 +167,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--random", action="store_true", help="uniform random actions, no learning")
+    ap.add_argument("--gamma-cl", type=float, default=0.3, help="C-TeC's positive-sampling and reward discount")
+    ap.add_argument("--crl-lr", type=float, default=3e-4)
     ap.add_argument("--worlds", type=int, default=16)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--seconds", type=float, default=0, help="a wall-clock cap (0: none)")
@@ -118,6 +198,10 @@ def main() -> None:
     obs_dim = int(np.prod(worlds.frames.shape[1:]))
     net = ActorCriticRNN(obs_dim, n_act, a.layer_size).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
+    critic = TemporalCritic(obs_dim, n_act).to(dev)
+    copt = torch.optim.Adam(critic.parameters(), lr=a.crl_lr, eps=1e-5)
+    gen = torch.Generator().manual_seed(a.seed)
+    r_count, r_mean, r_m2 = 0, 0.0, 0.0  # running mean / variance of the intrinsic reward (Welford, batched)
     n_updates = max(1, int(a.total_steps) // (a.num_steps * n))
     log = (a.out / "log.jsonl").open("w")
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}}) + "\n")
@@ -131,7 +215,7 @@ def main() -> None:
     while (not a.seconds or time.time() - t0 < a.seconds) and worlds.coverage[0].steps * n < a.total_steps:
         T = a.num_steps
         o_buf = torch.zeros(T, n, obs_dim, device=dev)
-        r_buf, d_buf, v_buf, lp_buf = (torch.zeros(T, n, device=dev) for _ in range(4))
+        g_buf, r_buf, d_buf, v_buf, lp_buf = (torch.zeros(T, n, device=dev) for _ in range(5))
         a_buf = torch.zeros(T, n, dtype=torch.long, device=dev)
         rs_buf = torch.zeros(T, n, dtype=torch.bool, device=dev)
         h0 = h.clone()
@@ -149,21 +233,31 @@ def main() -> None:
                 v_buf[t], lp_buf[t] = v[0], dist.log_prob(act)
             out = worlds.step(act.cpu().numpy())
             o_buf[t], a_buf[t], rs_buf[t] = o, act, last_reset
-            r = torch.from_numpy(out["reward"]).to(dev)
+            g_buf[t] = torch.from_numpy(out["reward"]).to(dev)  # the game's reward: logged, never trained on
             d = torch.from_numpy(out["died"]).to(dev)
-            r_buf[t], d_buf[t] = r, d.float()
+            d_buf[t] = d.float()
             last_reset = d
             hist += np.bincount(act.cpu().numpy(), minlength=n_act)
-            life_ret += out["reward"]
+            life_ret += out["reward"]  # evaluation only
             for i in np.nonzero(out["died"])[0]:
                 rets.append(float(life_ret[i]))
                 life_ret[i] = 0.0
             died_n += int(out["died"].sum())
         row = {"update": upd, "steps": int(worlds.coverage[0].steps), "t": round(time.time() - t0, 1),
-               "died": died_n, "reward": float(r_buf.sum() / n), "actions": hist.tolist()}
+               "died": died_n, "game_reward": float(g_buf.sum() / n), "actions": hist.tolist()}
         if not a.random:
             with torch.no_grad():
                 _, last_v, _ = net(obs_now()[None], last_reset[None], h)
+            raw = mc_reward(critic, o_buf, a_buf, d_buf, a.gamma_cl)
+            k = raw.numel()  # running variance over every intrinsic reward so far (batched Welford update)
+            bm, bv = float(raw.mean()), float(raw.var(unbiased=False))
+            tot = r_count + k
+            delta = bm - r_mean
+            r_mean += delta * k / tot
+            r_m2 += bv * k + delta * delta * r_count * k / tot
+            r_count = tot
+            r_buf = raw / (math.sqrt(r_m2 / r_count) + 1e-8)
+            fut = sample_futures(d_buf, a.gamma_cl, gen)
             adv, ret = gae(r_buf, v_buf, d_buf, last_v[0], a.gamma, a.gae_lambda)
             frac = max(0.0, 1.0 - upd / n_updates)
             for g in opt.param_groups:
@@ -190,20 +284,28 @@ def main() -> None:
                     loss.backward()
                     gn = nn.utils.clip_grad_norm_(net.parameters(), a.max_grad_norm)
                     opt.step()
-                    stats.append((float(pg), float(vl), float(ent), float(gn)))
+                    fo = o_buf[:, idx].gather(0, fut[:, idx, None].expand(-1, -1, obs_dim))
+                    cl, cacc = critic.loss(o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), fo.flatten(0, 1))
+                    copt.zero_grad(set_to_none=True)
+                    cl.backward()
+                    nn.utils.clip_grad_norm_(critic.parameters(), a.max_grad_norm)
+                    copt.step()
+                    stats.append((float(pg), float(vl), float(ent), float(gn), float(cl), cacc))
             s = np.mean(stats, 0)
             row.update(loss_pg=round(s[0], 4), loss_v=round(s[1], 4), entropy=round(s[2], 4), grad_norm=round(s[3], 3),
+                       crl_loss=round(s[4], 4), crl_acc=round(s[5], 4), crl_temp=round(float(critic.log_temp.exp()), 4),
+                       intrinsic_raw=round(float(raw.mean()), 4), intrinsic=round(float(r_buf.mean()), 4),
                        lr=a.lr * frac)
-        row["life_return"] = float(np.mean(rets[-100:])) if rets else None
+        row["life_game_return"] = float(np.mean(rets[-100:])) if rets else None  # evaluation only
         row["coverage"] = worlds.report()["mean"]
         log.write(json.dumps(row) + "\n")
         log.flush()
         if upd % 10 == 0:
-            print(json.dumps({k: row[k] for k in ("update", "steps", "t", "reward", "life_return", "coverage")
-                              if k in row} | ({"entropy": row["entropy"]} if "entropy" in row else {})), flush=True)
+            print(json.dumps({k: row[k] for k in ("update", "steps", "t", "entropy", "intrinsic_raw", "crl_acc",
+                                                  "life_game_return", "coverage") if k in row}), flush=True)
         upd += 1
     if not a.random:
-        torch.save(net.state_dict(), a.out / "final.pt")
+        torch.save({"policy": net.state_dict(), "critic": critic.state_dict()}, a.out / "final.pt")
     rep = worlds.report()
     (a.out / "coverage.json").write_text(json.dumps(rep, indent=1))
     print(json.dumps({"final": rep["mean"]}), flush=True)
