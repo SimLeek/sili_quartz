@@ -14,7 +14,8 @@ GPU's capacity (run --gpu-mem, e.g. P40=22,2060=5.2) and whose free memory right
 programs count) is at least --mem + 0.5 GiB; and only while the CPU slots of all running jobs (--cpu, default
 1) stay within run --cpu-slots. --gpu-any "" (none) is a CPU-only job. The job runs with QUEUE_GPU (the
 GPU's name), CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES set to that GPU (so cuda:0 is it) and
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (reserved memory stays near what is used); write
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (reserved memory stays near what is used), and its CPU
+threads (OpenMP, MKL, OpenBLAS, XLA) capped at its --cpu slots; write
 `--gpu $QUEUE_GPU` for gpu_guard. A job with --gpus instead has its GPUs to itself (no packed job beside it).
 
 order: lower runs sooner; any number, so a new job goes between two others by picking a value
@@ -220,6 +221,12 @@ def launch(j: dict, logdir: Path, table: dict | None = None) -> None:
     env = os.environ.copy()
     if packed(j):
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        # threads = its CPU slots: JAX (XLA) and torch otherwise start one per core in every job
+        n = str(max(1, int(round(float(j.get("cpu", 1))))))
+        for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            env[k] = n
+        env["XLA_FLAGS"] = (env.get("XLA_FLAGS", "") + f" --xla_cpu_multi_thread_eigen=false "
+                            f"intra_op_parallelism_threads={n}").strip()
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if j.get("gpu"):
             env["QUEUE_GPU"] = j["gpu"]
@@ -329,6 +336,7 @@ def main() -> None:
                 stop_job(j)
             j["status"] = "pending" if args.requeue else "hold"
             j.pop("pid", None)
+            j.pop("gpu", None)
         elif args.op == "remove":
             q["jobs"] = [j for j in q["jobs"] if j["id"] != args.id]
         elif args.op == "list":
