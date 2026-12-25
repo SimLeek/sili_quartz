@@ -1,4 +1,4 @@
-"""A small Qwen3.5-style hybrid decoder (Gated DeltaNet layers + gated full attention), zero- or random-init,
+"""A small Qwen3.5-style hybrid decoder (Gated DeltaNet layers + gated full attention), zero- or LeCun-init,
 run over segments with its recurrent state carried from one segment to the next.
 
 The layers are transformers' own (`Qwen3_5TextModel`'s decoder layers, attention through sdpa, causal). Each
@@ -137,7 +137,8 @@ class HybridDecoder(nn.Module):
 
         from sili_quartz.vision.column_encoder import lecun_init_, zero_init_
 
-        assert init in ("random", "zero"), init
+        init = {"random": "lecun"}.get(init, init)  # checkpoints saved before the rename
+        assert init in ("lecun", "zero"), init
         torch.manual_seed(seed)
         self.cfg = cfg
         tm = Qwen3_5TextModel(cfg)

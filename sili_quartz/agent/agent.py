@@ -1,4 +1,4 @@
-"""A small zero- or random-init agent for pixel worlds: the column encoder, a Qwen3.5-style hybrid decoder, a
+"""A small zero- or LeCun-init agent for pixel worlds: the column encoder, a Qwen3.5-style hybrid decoder, a
 policy head over discrete actions, an action-aware next-input predictor, and the intrinsic rewards and
 energy of the Minecraft setup kept at the end of PR #8 (ENL33FN / EFX_ctl).
 
@@ -180,7 +180,7 @@ class Agent(nn.Module):
         for m in (self.jepa, self.inp, self.policy, self.predict):
             zero_init_(m) if init == "zero" else lecun_init_(m)
         with torch.no_grad():
-            if init == "random":
+            if init != "zero":
                 self.act_emb.weight.normal_(0.0, 1.0)
                 self.query.normal_(0.0, 1.0)
             else:

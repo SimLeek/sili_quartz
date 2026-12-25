@@ -1,14 +1,14 @@
 """Reward-free control runs for the Craftax agent: C-TeC (PPO-RNN on a temporal-contrastive intrinsic reward), or a
-uniform random policy, in the same persistent worlds with the same coverage measures as examples/craftax_agent.py.
-None ever trains on the game's reward (it is logged as "game_reward", for evaluation only). --method rnd swaps
-C-TeC's reward for random network distillation's (C-TeC's Craftax baseline; the same PPO-RNN learner): the
+uniform policy (every action equally likely), in the same persistent worlds with the same coverage measures as examples/craftax_agent.py.
+None ever trains on the game's reward (it is logged as "game_reward", for evaluation only). --method frozen_target swaps
+C-TeC's reward for frozen-target novelty's (random network distillation, RND) (C-TeC's Craftax baseline; the same PPO-RNN learner): the
 predictor's error on the observation each action led to, over its running standard deviation, the predictor
 trained one step per PPO minibatch (Adam 3e-4); returns stop at a death as C-TeC's do. --critic columns merges
 C-TeC's critic into the actor: phi and psi become linear heads on the actor's GRU output (ColumnHeads), the
 contrastive loss is added to the PPO loss (weight --w-cl) and trains the shared trunk; the reward is read with
 no gradient, from the GRU outputs recorded while acting.
 
-    python examples/craftax_ctec.py --out runs/craftax_ctec [--random] [--total-steps 1e6] [--device cuda:0]
+    python examples/craftax_ctec.py --out runs/craftax_ctec [--uniform-policy] [--total-steps 1e6] [--device cuda:0]
 
 C-TeC (Ahmed et al., ICLR 2026, "Temporal Representations for Exploration", github.com/FaisalAhmed0/c-tec) is the
 best published reward-free explorer on Craftax-Classic we found (above RND, ICM, E3B and a random policy there).
@@ -121,10 +121,10 @@ class TemporalCritic(nn.Module):
         return infonce(p, q, self.log_temp)
 
 
-class RND(nn.Module):
-    """Random network distillation (Burda et al. 2019) as C-TeC's Craftax baseline (its Table 7): a fixed random
-    target and a trained predictor, each an MLP 256-256 (SiLU) to 512, on the flattened observation; novelty =
-    the predictor's squared error."""
+class FrozenTargetNovelty(nn.Module):
+    """Frozen-target novelty: random network distillation (RND, Burda et al. 2019), C-TeC's Craftax baseline
+    (its Table 7). A target network with frozen randomly initialized weights and a trained predictor, each an
+    MLP 256-256 (SiLU) to 512, on the flattened observation; novelty = the predictor's squared error."""
 
     def __init__(self, obs_dim: int, hidden: int = 256, dim: int = 512):
         super().__init__()
@@ -175,8 +175,8 @@ def gae(rewards, values, dones, last_value, gamma: float, lam: float):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--random", action="store_true", help="uniform random actions, no learning")
-    ap.add_argument("--method", choices=("ctec", "rnd"), default="ctec", help="the intrinsic reward")
+    ap.add_argument("--uniform-policy", action="store_true", help="every action equally likely, no learning")
+    ap.add_argument("--method", choices=("ctec", "frozen_target"), default="ctec", help="the intrinsic reward")
     ap.add_argument("--gamma-cl", type=float, default=0.3, help="C-TeC's positive-sampling and reward discount")
     ap.add_argument("--crl-lr", type=float, default=3e-4)
     ap.add_argument("--critic", choices=("separate", "columns"), default="separate",
@@ -219,7 +219,7 @@ def main() -> None:
         opt.add_param_group({"params": list(critic.parameters())})
         copt = None
     else:
-        critic = (TemporalCritic(obs_dim, n_act) if a.method == "ctec" else RND(obs_dim)).to(dev)
+        critic = (TemporalCritic(obs_dim, n_act) if a.method == "ctec" else FrozenTargetNovelty(obs_dim)).to(dev)
         copt = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=a.crl_lr, eps=1e-5)
     gen = torch.Generator().manual_seed(a.seed)
     r_count, r_mean, r_m2 = 0, 0.0, 0.0  # running mean / variance of the intrinsic reward (Welford, batched)
@@ -245,7 +245,7 @@ def main() -> None:
         died_n = 0
         for t in range(T):
             o = obs_now()
-            if a.random:
+            if a.uniform_policy:
                 act = torch.from_numpy(rng.integers(0, n_act, n)).to(dev)
             else:
                 with torch.no_grad():
@@ -268,7 +268,7 @@ def main() -> None:
             died_n += int(out["died"].sum())
         row = {"update": upd, "steps": int(worlds.coverage[0].steps), "t": round(time.time() - t0, 1),
                "died": died_n, "game_reward": float(g_buf.sum() / n), "actions": hist.tolist()}
-        if not a.random:
+        if not a.uniform_policy:
             with torch.no_grad():
                 _, last_v, _, _ = net(obs_now()[None], last_reset[None], h)
             nxt = torch.cat([o_buf[1:], obs_now()[None]])  # the observation each step's action led to
@@ -342,7 +342,7 @@ def main() -> None:
             print(json.dumps({k: row[k] for k in ("update", "steps", "t", "entropy", "intrinsic_raw", "crl_acc",
                                                   "life_game_return", "coverage") if k in row}), flush=True)
         upd += 1
-    if not a.random:
+    if not a.uniform_policy:
         torch.save({"policy": net.state_dict(), "critic": critic.state_dict()}, a.out / "final.pt")
     rep = worlds.report()
     (a.out / "coverage.json").write_text(json.dumps(rep, indent=1))

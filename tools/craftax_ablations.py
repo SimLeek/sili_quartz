@@ -2,15 +2,15 @@
 x 62,500), packed onto the GPUs (tools/run_queue.py: agents on the P40, the small controls on the 2060 first).
 
     python tools/craftax_ablations.py --code ~/sq_abl --out ~/results_data/craftax/abl [--seeds 0,1,2]
-        [--skip full_random:0,full_zero:0,...] [--dry-run]
+        [--skip full_lecun:0,full_zero:0,...] [--dry-run]
 
-Our agent (examples/craftax_agent.py), each arm one change from the full agent (random init):
-  full_random, full_zero (zero init); without one reward drive: no_energy_drive, no_episodic, no_progress,
+Our agent (examples/craftax_agent.py), each arm one change from the full agent (LeCun init):
+  full_lecun, full_zero (zero init); without one reward drive: no_energy_drive, no_episodic, no_progress,
   no_noop_dev; without the health dual: no_health; without the decoder's energy effects: no_decoder_energy;
-  without Twitch: no_twitch; C-TeC's reward in place of the energy drive: ctec_drive_random, ctec_drive_zero;
+  without Twitch: no_twitch; C-TeC's reward in place of the energy drive: ctec_drive_lecun, ctec_drive_zero;
   and that with the decoder's energy and health dual off: ctec_drive_no_energy.
 Controls (examples/craftax_ctec.py), never trained on the game's reward: ctec (as published), ctec_columns
-(its critic as heads on its own GRU), rnd, random (uniform actions, CPU only).
+(its critic as heads on its own GRU), frozen_target (frozen-target novelty, i.e. RND), uniform_policy (every action equally likely, CPU only).
 
 A seed sets the worlds and the model's initialization alike, so arms with the same seed play the same worlds.
 Order: seed-major (a whole seed of every arm before the next seed), controls first within a seed.
@@ -27,24 +27,24 @@ from pathlib import Path
 STEPS = "--seconds 0 --segments 1953"  # 1953 segments x 32 decisions = 62,496 steps per world
 CTEC_ONLY = "episodic,progress,noop_dev,ctec"
 AGENT = {
-    "full_random": "--init random",
+    "full_lecun": "--init lecun",
     "full_zero": "--init zero",
-    "no_energy_drive": "--init random --reward episodic,progress,noop_dev",
-    "no_episodic": "--init random --reward energy,progress,noop_dev",
-    "no_progress": "--init random --reward energy,episodic,noop_dev",
-    "no_noop_dev": "--init random --reward energy,episodic,progress",
-    "no_health": "--init random --w-health 0",
-    "no_decoder_energy": "--init random --no-decoder-energy",
-    "no_twitch": "--init random --no-twitch",
-    "ctec_drive_random": f"--init random --reward {CTEC_ONLY}",
+    "no_energy_drive": "--init lecun --reward episodic,progress,noop_dev",
+    "no_episodic": "--init lecun --reward energy,progress,noop_dev",
+    "no_progress": "--init lecun --reward energy,episodic,noop_dev",
+    "no_noop_dev": "--init lecun --reward energy,episodic,progress",
+    "no_health": "--init lecun --w-health 0",
+    "no_decoder_energy": "--init lecun --no-decoder-energy",
+    "no_twitch": "--init lecun --no-twitch",
+    "ctec_drive_lecun": f"--init lecun --reward {CTEC_ONLY}",
     "ctec_drive_zero": f"--init zero --reward {CTEC_ONLY}",
-    "ctec_drive_no_energy": f"--init random --reward {CTEC_ONLY} --no-decoder-energy --w-health 0",
+    "ctec_drive_no_energy": f"--init lecun --reward {CTEC_ONLY} --no-decoder-energy --w-health 0",
 }
 CONTROL = {
     "ctec": "",
     "ctec_columns": "--critic columns",
-    "rnd": "--method rnd",
-    "random": "--random",
+    "frozen_target": "--method frozen_target",
+    "uniform_policy": "--uniform-policy",
 }
 
 
@@ -72,7 +72,7 @@ def main() -> None:
             k += 1
             run = out / f"{name}_s{seed}"
             cmd = f"{py} examples/craftax_ctec.py {args} --seed {seed} --total-steps 1e6 --out {run} > {run}.out 2>&1"
-            if name == "random":
+            if name == "uniform_policy":
                 jobs.append((name, seed, k, "", 0.0, 1.0, cmd.replace(" > ", " --device cpu > ", 1)))
             else:
                 cmd = cmd.replace(" > ", " --device cuda:0 > ", 1)

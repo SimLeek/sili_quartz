@@ -3,7 +3,7 @@ import torch
 from sili_quartz.agent.hybrid import HybridDecoder, hybrid_config
 
 
-def _dec(full_every=4, layers=4, init="random"):
+def _dec(full_every=4, layers=4, init="lecun"):
     torch.manual_seed(0)
     return HybridDecoder(hybrid_config(width=64, layers=layers, heads=2, kv_heads=1, mlp=128,
                                        full_every=full_every), init).double()

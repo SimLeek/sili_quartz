@@ -1,8 +1,8 @@
-"""A small zero- or random-init agent living in persistent Craftax-Classic worlds, learning from intrinsic
+"""A small zero- or LeCun-init agent living in persistent Craftax-Classic worlds, learning from intrinsic
 rewards only (sili_quartz/agent/agent.py for the model, rewards and energy; sili_quartz/worlds/craftax.py for
 the worlds and the coverage measures).
 
-    python examples/craftax_agent.py --init random --out ~/results_data/craftax/RUN [--worlds 16] [--segment 32]
+    python examples/craftax_agent.py --init lecun --out ~/results_data/craftax/RUN [--worlds 16] [--segment 32]
         [--seconds 7200] [--device cuda:0] [--silent]
 
 One process, one agent, --worlds worlds stepped together, one stream each. The run alternates:
@@ -68,7 +68,7 @@ def to_tensor(frames: np.ndarray, device) -> torch.Tensor:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--init", choices=("zero", "random"), required=True)
+    ap.add_argument("--init", choices=("zero", "lecun"), required=True)
     ap.add_argument("--out", type=Path, required=True, help="run directory (log.jsonl, checkpoints)")
     ap.add_argument("--worlds", type=int, default=16)
     ap.add_argument("--segment", type=int, default=32, help="decisions per acting / learning cycle")
