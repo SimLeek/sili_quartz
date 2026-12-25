@@ -282,6 +282,8 @@ def main() -> None:
     ap.add_argument("--trap-every", type=int, default=0,
                     help="a chat trap (sili_quartz/worlds/trap.py) about every N decisions per world (0: none)")
     ap.add_argument("--trap-timeout", type=int, default=1000)
+    ap.add_argument("--resume", type=Path, default=None, help="start from a finished run's final.pt (a trap test)")
+    ap.add_argument("--frozen", action="store_true", help="every learning rate 0: the resumed model as it is")
     ap.add_argument("--num-steps", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--minibatches", type=int, default=8)
@@ -311,6 +313,8 @@ def main() -> None:
     ap.add_argument("--health", action="store_true", help="the agent's participation-ratio dual on the GRU output")
     ap.add_argument("--w-health", type=float, default=1.0)
     a = ap.parse_args()
+    if a.frozen:
+        a.lr = 0.0  # the loop sets every group's lr to a.lr x the anneal
     drives = [d for d in a.drives.split(",") if d]
     assert set(drives) <= {"episodic", "progress", "noop_dev", "energy"}, drives
     assert not a.energy or a.act == "silu", "energy needs a smooth activation (--act silu)"
@@ -342,6 +346,10 @@ def main() -> None:
     else:
         critic = (TemporalCritic(obs_dim, n_act) if a.method == "ctec" else FrozenTargetNovelty(obs_dim)).to(dev)
         copt = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=a.crl_lr, eps=1e-5)
+    if a.resume:
+        ck = torch.load(a.resume, map_location=dev)
+        net.load_state_dict(ck["policy"])
+        critic.load_state_dict(ck["critic"])
     gen = torch.Generator().manual_seed(a.seed)
     pred = None
     if "noop_dev" in drives:

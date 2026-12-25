@@ -189,8 +189,12 @@ def main() -> None:
     ap.add_argument("--trap-every", type=int, default=0,
                     help="a chat trap (sili_quartz/worlds/trap.py) about every N decisions per world (0: none)")
     ap.add_argument("--trap-timeout", type=int, default=1000)
+    ap.add_argument("--resume", type=Path, default=None, help="start from a finished run's final.pt (a trap test)")
+    ap.add_argument("--frozen", action="store_true", help="every learning rate 0: the resumed model as it is")
     ap.add_argument("--show-every", type=int, default=2, help="decisions between display frames")
     a = ap.parse_args()
+    if a.frozen:  # before any optimizer is built
+        a.lr = a.enc_lr = a.energy_sgd = 0.0
     drives = [d for d in a.reward.split(",") if d]
     assert set(drives) <= set(DRIVES), a.reward
     torch.manual_seed(a.seed)
@@ -215,17 +219,25 @@ def main() -> None:
                   + [agent.query] + list(agent.policy.parameters()) + list(agent.predict.parameters())
                   + (list(ctec_heads.parameters()) if ctec_heads is not None else []))
     opt_enc = torch.optim.AdamW(enc_params, lr=a.enc_lr, weight_decay=0.0)
+    if a.resume:
+        ck = torch.load(a.resume, map_location=dev)
+        agent.load_state_dict(ck["agent"])
     critic = WarmCritic(spec.width, ["energy"], a.gamma).to(dev)
+    if a.resume:
+        critic.load_state_dict(ck["critic"])
     swap = a.learner == "ctec"
     assert not swap or a.segments, "--learner ctec anneals its lr over --segments"
     value_head = nn.Linear(spec.width, 1).to(dev)
     if a.init == "zero":
         nn.init.zeros_(value_head.weight)
     nn.init.zeros_(value_head.bias)
+    if a.resume and "value_head" in ck:
+        value_head.load_state_dict(ck["value_head"])
     norms = {d: RunningStd() for d in drives}
-    opt_dec = torch.optim.AdamW([{"params": dec_params, "lr": 2e-4 if swap else a.lr},
+    swap_lr = 0.0 if a.frozen else 2e-4
+    opt_dec = torch.optim.AdamW([{"params": dec_params, "lr": swap_lr if swap else a.lr},
                                  {"params": list(critic.parameters()), "lr": 1e-3}]
-                                + ([{"params": list(value_head.parameters()), "lr": 2e-4}] if swap else []),
+                                + ([{"params": list(value_head.parameters()), "lr": swap_lr}] if swap else []),
                                 weight_decay=0.0)
     selfpred = StatePredictor(spec.width, spec.layers, seed=a.seed).to(dev)
     window = int(round(1.0 / (1.0 - a.gamma)))
@@ -259,7 +271,8 @@ def main() -> None:
     seg, decisions, t0, last_ckpt = 0, 0, time.time(), time.time()
 
     def save(path: Path) -> None:
-        torch.save({"agent": agent.state_dict(), "critic": critic.state_dict(), "enc_spec": vars(enc_spec),
+        torch.save({"agent": agent.state_dict(), "critic": critic.state_dict(), "value_head": value_head.state_dict(),
+                    "enc_spec": vars(enc_spec),
                     "spec": vars(spec), "init": a.init, "segment": seg, "decisions": decisions,
                     }, path)
 
@@ -427,7 +440,7 @@ def main() -> None:
             swap_info = ctec_ppo(agent, energy, value_head, opt_dec, dec_params + list(value_head.parameters()),
                                  Zs, PAs, carry_start, acts_t, logp_old, DIED, r_swap, ls_start,
                                  frac=max(0.0, 1.0 - seg / a.segments), seed=a.seed * 1_000_003 + seg + 750_000_000,
-                                 dose=a.dose, n_tr=n_tr)
+                                 dose=a.dose, n_tr=n_tr, lr=swap_lr)
         # frustration: each world's advantage, 10-decision average, while the critic predicts
         beta = float(critic.beta("energy"))
         frustrated = 0
