@@ -372,6 +372,10 @@ def main() -> None:
         g_buf, r_buf, d_buf, v_buf, lp_buf = (torch.zeros(T, n, device=dev) for _ in range(5))
         a_buf = torch.zeros(T, n, dtype=torch.long, device=dev)
         rs_buf = torch.zeros(T, n, dtype=torch.bool, device=dev)
+        # --twitch: invalid-action masking (Huang & Ontanon 2020): the actions Twitch blocked at each step, and
+        # the steps where it forced one; the learner sees the same mask, a forced step trains no policy term
+        mask_buf = torch.zeros(T, n, n_act, dtype=torch.bool, device=dev) if twitch else None
+        forced_buf = torch.zeros(T, n, dtype=torch.bool, device=dev) if twitch else None
         h0 = h.clone()
         hist = np.zeros(n_act, np.int64)
         died_n = forced = blocked = 0
@@ -395,17 +399,22 @@ def main() -> None:
                 if twitch:  # the agent's Twitch: tired actions masked, a fired one taken; logp stays the policy's own
                     lg_all = logits[0].float().cpu()
                     act_c = torch.empty(n, dtype=torch.long)
+                    masked = torch.empty_like(lg_all)
                     for b in range(n):
                         lg, take = twitch[b].adjust(lg_all[b].clone())
+                        masked[b] = lg
                         if take is not None:
                             act_c[b] = take
                             twitch[b].took(take)
                             forced += 1
+                            forced_buf[t, b] = True
                         else:
                             act_c[b] = int(torch.multinomial(torch.softmax(lg, -1), 1))
                         blocked += len(twitch[b].blocked)
                         twitch[b].end_decision({int(act_c[b]): 1.0}, DECISION_S, charge=True, scale=0.0)
                     act = act_c.to(dev)
+                    mask_buf[t] = ~torch.isfinite(masked).to(dev)
+                    dist = torch.distributions.Categorical(logits=logits[0].masked_fill(mask_buf[t], -1e9))
                 else:
                     act = dist.sample()
                 v_buf[t], lp_buf[t] = v[0], dist.log_prob(act)
@@ -514,12 +523,19 @@ def main() -> None:
                         energy.states = rows  # every site, heads too: one row per world, carried across rollouts
                         energy.adapt_rates = epoch == 0
                     logits, v, _, y = net(o_buf[:, idx], rs_buf[:, idx], h0[idx])
+                    if mask_buf is not None:
+                        logits = logits.masked_fill(mask_buf[:, idx], -1e9)
                     dist = torch.distributions.Categorical(logits=logits)
                     lp = dist.log_prob(a_buf[:, idx])
                     ratio = (lp - lp_buf[:, idx]).exp()
                     ad = adv[:, idx]
                     ad = (ad - ad.mean()) / (ad.std() + 1e-8)
-                    pg = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad).mean()
+                    pg_t = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad)
+                    if forced_buf is not None:  # a forced action was not the policy's choice
+                        chose = (~forced_buf[:, idx]).float()
+                        pg = (pg_t * chose).sum() / chose.sum().clamp(min=1.0)
+                    else:
+                        pg = pg_t.mean()
                     vo = v_buf[:, idx]
                     v_clip = vo + (v - vo).clamp(-a.clip, a.clip)
                     vl = 0.5 * torch.max((v - ret[:, idx]).pow(2), (v_clip - ret[:, idx]).pow(2)).mean()

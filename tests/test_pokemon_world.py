@@ -19,6 +19,7 @@ class FakeGame:
 def _world(mem):
     w = P.PokemonWorlds.__new__(P.PokemonWorlds)
     w.games, w.coverage, w.was_box, w.was_battle = [FakeGame(mem)], [P.PokemonCoverage()], [False], [False]
+    w.was_clear = [False]
     return w
 
 
@@ -41,7 +42,7 @@ def test_talked_counts_a_new_box_after_a_outside_battle_once():
     w._read(0, pressed_a=False)  # a box, but not after A (e.g. a cutscene)
     assert w.coverage[0].talked == set()
     mem[row] = 0
-    w._read(0, pressed_a=False)
+    w._read(0, pressed_a=False)  # a clear screen
     mem[row] = P.BOX_TOP[0]
     w._read(0, pressed_a=True)
     w._read(0, pressed_a=True)  # the same box still open: counted once
@@ -51,6 +52,12 @@ def test_talked_counts_a_new_box_after_a_outside_battle_once():
     mem[P.IN_BATTLE], mem[row] = 1, P.BOX_TOP[0]
     w._read(0, pressed_a=True)  # battle text: not a conversation; a battle starts
     assert len(w.coverage[0].talked) == 1 and w.coverage[0].battles == 1
+    mem[P.IN_BATTLE], mem[row] = 0, 0
+    mem[P.TILEMAP + 30] = P.BOX_TOP[0]  # a menu on screen (e.g. the start menu)
+    w._read(0, pressed_a=False)
+    mem[row] = P.BOX_TOP[0]
+    w._read(0, pressed_a=True)  # its prompt opens after A: not a conversation
+    assert len(w.coverage[0].talked) == 1
 
 
 @pytest.mark.skipif(not os.environ.get("POKEMON_ROM"), reason="needs the user's ROM (POKEMON_ROM=path)")

@@ -23,9 +23,10 @@ RAM map of Red / Blue (US), datacrystal.tcrf.net/wiki/Pokémon_Red_and_Blue/RAM_
 - dex_seen / dex_owned: Pokédex flags set (D30A-D31C seen, D2F7-D309 owned, 151 Pokémon);
 - party / level_sum: party size (D163) and the sum of its levels (D18C, stride 0x2C);
 - events: story event flags set (pret wEventFlags, D747-D886: trainers beaten, items taken, key events);
-- talked: distinct people and signs talked to: a text box opened (pret wTileMap C3A0, its top border at
-  row 12) right after A, outside a battle (D057 = 0), keyed by the map and the tile the player faces (pret
-  facing direction C109: 0 down, 4 up, 8 left, 12 right);
+- talked: distinct people, signs and objects talked to: a text box opened (pret wTileMap C3A0, its top
+  border at row 12) right after A, from a screen with no box or menu on it (no box corner anywhere in the
+  tile map: the start menu's own prompts do not count), outside a battle (D057 = 0), keyed by the map and
+  the tile the player faces (pret facing direction C109: 0 down, 4 up, 8 left, 12 right);
 - battles: battles started (D057 going from 0 to nonzero).
 """
 
@@ -73,6 +74,11 @@ class PokemonCoverage:
                 "battles": self.battles, "steps": self.steps}
 
 
+def any_box(mem) -> bool:
+    """A box or menu anywhere on screen: a top-left box corner in the 20 x 18 tile map."""
+    return any(mem[TILEMAP + k] == BOX_TOP[0] for k in range(20 * 18))
+
+
 def text_box_open(mem) -> bool:
     row = TILEMAP + 12 * 20
     return mem[row] == BOX_TOP[0] and mem[row + 1] == BOX_TOP[1] and mem[row + 19] == BOX_TOP[2]
@@ -97,6 +103,7 @@ class PokemonWorlds:
             self.games.append(g)
         self.coverage = [PokemonCoverage() for _ in range(n)]
         self.was_box = [False] * n
+        self.was_clear = [False] * n  # no box or menu on screen at the last read
         self.was_battle = [False] * n
         for i in range(n):
             self._read(i, pressed_a=False)
@@ -123,10 +130,10 @@ class PokemonWorlds:
         if battle and not self.was_battle[i]:
             c.battles += 1
         box = text_box_open(mem)
-        if box and not self.was_box[i] and pressed_a and not battle:
+        if box and not self.was_box[i] and pressed_a and self.was_clear[i] and not battle:
             dx, dy = FACE.get(mem[FACING], (0, 0))
             c.talked.add((m, x + dx, y + dy))
-        self.was_box[i], self.was_battle[i] = box, battle
+        self.was_box[i], self.was_battle[i], self.was_clear[i] = box, battle, not any_box(mem)
 
     def step(self, actions: np.ndarray) -> dict:
         before = self.frames
