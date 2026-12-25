@@ -91,6 +91,9 @@ TONIC_AGENT = {"agent_tonic": "--init lecun --tonic"}
 LONG_COLS = {"long_gru": "", "long_gru_no_reset": "--no-reset",
              "long_hybrid_ctx1024": "--core hybrid --context 16",
              "long_hybrid_ctx1024_ebptt": "--core hybrid --context 16 --ebptt"}
+# --matrix idm: inverse dynamics / latent state filtering (user 2026-12-25): ICM as published, RND-style novelty
+# against an inverse-dynamics-trained target, and an inverse-dynamics loss on C-TeC-columns' own columns
+IDM = {"icm": "--method icm", "idm_target": "--method idm_target", "cols_idm": "--critic columns --idm-aux"}
 NOVELTY = {"frozen_target": "--method frozen_target", "jepa_target": "--method jepa_target",
            "jepa_vicreg_target": "--method jepa_vicreg_target"}
 CONTROL = {
@@ -109,7 +112,7 @@ def main() -> None:
     ap.add_argument("--runner", type=Path, default=Path(__file__).resolve().parent / "run_queue.py")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--seeds", default="0,1,2")
-    ap.add_argument("--matrix", choices=("first", "plus", "scale", "novelty", "tonic", "long"), default="first")
+    ap.add_argument("--matrix", choices=("first", "plus", "scale", "novelty", "tonic", "long", "idm"), default="first")
     ap.add_argument("--only", default="", help="comma list: submit only these arms")
     ap.add_argument("--skip", default="", help="name:seed,... already run elsewhere")
     ap.add_argument("--order0", type=float, default=1000)
@@ -124,8 +127,8 @@ def main() -> None:
     jobs = []
     cols = {"plus": PLUS_COLS, "scale": SCALE_COLS, "tonic": TONIC_COLS, "long": LONG_COLS}.get(a.matrix)
     control = {k: f"--critic columns {v}".strip() for k, v in cols.items()} if cols else (
-        NOVELTY if a.matrix == "novelty" else CONTROL)
-    agent = {"plus": PLUS_AGENT, "scale": {}, "novelty": {}, "tonic": TONIC_AGENT, "long": {}}.get(a.matrix, AGENT)
+        {"novelty": NOVELTY, "idm": IDM}.get(a.matrix, CONTROL))
+    agent = {"plus": PLUS_AGENT, "scale": {}, "novelty": {}, "tonic": TONIC_AGENT, "long": {}, "idm": {}}.get(a.matrix, AGENT)
     if a.only:
         keep = set(a.only.split(","))
         control = {k: v for k, v in control.items() if k in keep}

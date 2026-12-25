@@ -307,11 +307,15 @@ class LearnedTargetNovelty(nn.Module):
     f's batch, weights 25 / 25 / 1 as the agent's merger. Novelty = the RND predictor's squared error against
     f (detached), the same reward as FrozenTargetNovelty's."""
 
-    def __init__(self, obs_dim: int, n_actions: int, vicreg: bool, hidden: int = 256, dim: int = 512):
+    def __init__(self, obs_dim: int, n_actions: int, vicreg: bool, hidden: int = 256, dim: int = 512,
+                 idm: bool = False):
+        """idm: the target trained by inverse dynamics instead ([f(s_t), f(s_t+1)] -> a_t, cross-entropy):
+        --method idm_target."""
         super().__init__()
-        self.n_actions, self.vicreg = n_actions, vicreg
+        self.n_actions, self.vicreg, self.idm = n_actions, vicreg, idm
         self.target, self.pred = _mlp(obs_dim, hidden, 2, dim), _mlp(obs_dim, hidden, 2, dim)
         self.jepa = nn.Sequential(nn.Linear(dim + n_actions, dim), nn.SiLU(), nn.Linear(dim, dim))
+        self.inverse = nn.Sequential(nn.Linear(2 * dim, hidden), nn.SiLU(), nn.Linear(hidden, n_actions)) if idm else None
 
     def error(self, obs: torch.Tensor) -> torch.Tensor:
         return (self.pred(obs) - self.target(obs).detach()).pow(2).mean(-1)
@@ -321,11 +325,44 @@ class LearnedTargetNovelty(nn.Module):
         from sili_quartz.agent.agent import covariance_term, variance_term
 
         z = self.target(obs)
+        if self.idm:
+            inv = F.cross_entropy(self.inverse(torch.cat([z, self.target(nxt)], -1)), act, reduction="none")
+            return (inv * live).sum() / live.sum().clamp(min=1.0)
         zp = self.jepa(torch.cat([z, F.one_hot(act, self.n_actions).float()], -1))
         pred_l = ((zp - self.target(nxt).detach()).pow(2).mean(-1) * live).sum() / live.sum().clamp(min=1.0)
         if not self.vicreg:
             return pred_l
         return 25 * pred_l + 25 * variance_term(z) + covariance_term(z)
+
+
+class InverseDynamicsCuriosity(nn.Module):
+    """--method icm: ICM (Pathak et al. 2017). Features phi(s) (an MLP 256-256 (SiLU) to 256 on the observation)
+    learned only by an inverse model g([phi(s_t), phi(s_t+1)]) -> a_t (cross-entropy): they keep what the action
+    changes and filter out what it does not (latent state filtering). A forward model f([phi(s_t), one-hot a_t])
+    predicts phi(s_t+1) (detached); the curiosity reward is its error, 1/2 ||f - phi(s_t+1)||^2. Loss
+    (1 - beta) L_inverse + beta L_forward, beta = 0.2 as published; pairs within a life only."""
+
+    def __init__(self, obs_dim: int, n_actions: int, hidden: int = 256, dim: int = 256, beta: float = 0.2):
+        super().__init__()
+        self.n_actions, self.beta = n_actions, beta
+        self.phi = _mlp(obs_dim, hidden, 2, dim)
+        self.inverse = nn.Sequential(nn.Linear(2 * dim, hidden), nn.SiLU(), nn.Linear(hidden, n_actions))
+        self.forward_model = nn.Sequential(nn.Linear(dim + n_actions, hidden), nn.SiLU(), nn.Linear(hidden, dim))
+
+    def _fwd_err(self, obs, act, nxt):
+        z, zn = self.phi(obs), self.phi(nxt).detach()
+        pred = self.forward_model(torch.cat([z.detach(), F.one_hot(act, self.n_actions).float()], -1))
+        return 0.5 * (pred - zn).pow(2).sum(-1), z, self.phi(nxt)
+
+    def reward(self, obs, act, nxt) -> torch.Tensor:
+        with torch.no_grad():
+            return self._fwd_err(obs, act, nxt)[0]
+
+    def loss(self, obs, act, nxt, live) -> torch.Tensor:
+        err, z, zn = self._fwd_err(obs, act, nxt)
+        inv = F.cross_entropy(self.inverse(torch.cat([z, zn], -1)), act, reduction="none")
+        w = live.sum().clamp(min=1.0)
+        return ((1 - self.beta) * (inv * live).sum() + self.beta * (err * live).sum()) / w
 
 
 class ColumnHeads(nn.Module):
@@ -368,7 +405,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--uniform-policy", action="store_true", help="every action equally likely, no learning")
-    ap.add_argument("--method", choices=("ctec", "frozen_target", "jepa_target", "jepa_vicreg_target"), default="ctec",
+    ap.add_argument("--method", choices=("ctec", "frozen_target", "jepa_target", "jepa_vicreg_target", "idm_target",
+                                         "icm"), default="ctec",
                     help="the intrinsic reward (the *_target methods: RND's predictor error against a frozen random, "
                          "a JEPA-trained, or a JEPA+VICReg-trained target network)")
     ap.add_argument("--gamma-cl", type=float, default=0.3, help="C-TeC's positive-sampling and reward discount")
@@ -404,6 +442,9 @@ def main() -> None:
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--layer-size", type=int, default=512)
     ap.add_argument("--checkpoint-every", type=int, default=100, help="updates between ckpt.pt saves (0: none)")
+    ap.add_argument("--mem-profile", action="store_true",
+                    help="log each phase's peak GPU memory (GiB, allocated / reserved) per update: acting, rewards, "
+                         "learning forward / backward / e-BPTT credit (max over minibatches), the trace update")
     ap.add_argument("--layers", type=int, default=None,
                     help="core depth: GRU layers stacked (default 1) or hybrid decoder layers (default 4); the heads "
                          "read the depth-averaged column")
@@ -441,6 +482,10 @@ def main() -> None:
                     "running std: episodic, progress, noop_dev (with its predictor), energy (needs --energy)")
     ap.add_argument("--w-pred", type=float, default=1.0, help="noop_dev's predictor loss weight")
     ap.add_argument("--health", action="store_true", help="the agent's participation-ratio dual on the GRU output")
+    ap.add_argument("--idm-aux", action="store_true",
+                    help="--critic columns: an inverse-dynamics loss on the columns ([y_t, y_t+1] -> a_t, cross-entropy, "
+                         "within a life) added to the PPO loss: the shared trunk keeps what the action changes")
+    ap.add_argument("--w-idm", type=float, default=1.0)
     ap.add_argument("--w-health", type=float, default=1.0)
     a = ap.parse_args()
     if a.frozen:
@@ -451,7 +496,7 @@ def main() -> None:
     assert a.init == "orthogonal" or a.energy, "a zero-init network needs --energy to move"
     assert "energy" not in drives or a.energy, "the energy drive needs --energy"
     pieces = (a.energy or a.init != "orthogonal" or a.twitch or drives or a.health or a.act != "relu" or a.tonic
-              or a.frustration)
+              or a.frustration or a.idm_aux)
     assert not pieces or (a.critic == "columns" and not a.uniform_policy), "the pieces go onto --critic columns"
     assert a.context == 1 or (a.core == "hybrid" and not a.energy), "--context: the hybrid core, without --energy"
     assert not a.ebptt or (a.core == "hybrid" and not a.energy), "--ebptt: the hybrid core, without --energy"
@@ -487,14 +532,21 @@ def main() -> None:
             critic = TemporalCritic(obs_dim, n_act).to(dev)
         elif a.method == "frozen_target":
             critic = FrozenTargetNovelty(obs_dim).to(dev)
+        elif a.method == "icm":
+            critic = InverseDynamicsCuriosity(obs_dim, n_act).to(dev)
         else:
-            critic = LearnedTargetNovelty(obs_dim, n_act, vicreg=a.method == "jepa_vicreg_target").to(dev)
+            critic = LearnedTargetNovelty(obs_dim, n_act, vicreg=a.method == "jepa_vicreg_target",
+                                          idm=a.method == "idm_target").to(dev)
         copt = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=a.crl_lr, eps=1e-5)
     if a.resume:
         ck = torch.load(a.resume, map_location=dev)
         net.load_state_dict(ck["policy"])
         critic.load_state_dict(ck["critic"])
     gen = torch.Generator().manual_seed(a.seed)
+    idm_head = None
+    if a.idm_aux:
+        idm_head = nn.Sequential(nn.Linear(2 * a.layer_size, a.layer_size), nn.SiLU(), nn.Linear(a.layer_size, n_act)).to(dev)
+        opt.add_param_group({"params": list(idm_head.parameters())})
     pred = None
     if "noop_dev" in drives:
         def encode(o, net=net, energy_ref=lambda: energy):
@@ -581,6 +633,21 @@ def main() -> None:
             energy.adapt_rates, energy.trace_sites = False, None
             for s_ in energy.sites:
                 s_.dose_mult = torch.tensor(a.wake_base, device=dev)
+        memp: dict = {}
+
+        def mp(phase=None):
+            """--mem-profile: close the running phase (record its peak), start the next."""
+            if not a.mem_profile or dev.type != "cuda":
+                return
+            if mp.cur is not None:
+                al, rs = torch.cuda.max_memory_allocated(dev) / 2**30, torch.cuda.max_memory_reserved(dev) / 2**30
+                old = memp.get(mp.cur, (0.0, 0.0))
+                memp[mp.cur] = (round(max(old[0], al), 3), round(max(old[1], rs), 3))
+            mp.cur = phase
+            if phase is not None:
+                torch.cuda.reset_peak_memory_stats(dev)
+        mp.cur = None
+        mp("act")
         rec_ctx = EB.record(net.decoder) if (prefix and a.ebptt) else contextlib.nullcontext()
         recs = rec_ctx.__enter__()  # e-BPTT: the window's writes over the rollout's calls (prefix included)
         for t in range(T):
@@ -641,6 +708,7 @@ def main() -> None:
             died_n += int(out["died"].sum())
             decisions += 1
         rec_ctx.__exit__(None, None, None)
+        mp("rewards")
         if shown is not None:  # one batch per rollout: StreamDisplay spreads it over the time to the next one
             if shown.exited():
                 shown = None
@@ -668,6 +736,8 @@ def main() -> None:
             if a.method == "ctec":
                 with _Quiet(energy):
                         raw = mc_reward(critic, y_buf if merged else o_buf, a_buf, d_buf, a.gamma_cl)
+            elif a.method == "icm":
+                raw = critic.reward(o_buf, a_buf, nxt)
             else:
                 with torch.no_grad():
                     raw = critic.error(nxt)
@@ -755,6 +825,7 @@ def main() -> None:
             for g in opt.param_groups:
                 g["lr"] = a.lr * frac
             per = n // a.minibatches
+            mp("learn_forward")
             stats = []
             if energy is not None:
                 start_states = list(learner_states)
@@ -804,6 +875,11 @@ def main() -> None:
                         p_, q_ = critic.encode(y.transpose(0, 1), a_buf[:, idx].T, yf.transpose(0, 1))
                         cl, cacc = infonce(p_.flatten(0, 1), q_.flatten(0, 1), critic.log_temp)
                         loss = loss + a.w_cl * cl
+                    if idm_head is not None:  # [y_t, y_t+1] -> a_t within the rollout and the life
+                        lv = 1.0 - d_buf[:-1, idx]
+                        lg_i = idm_head(torch.cat([y[:-1], y[1:]], -1))
+                        l_idm = F.cross_entropy(lg_i.flatten(0, 1), a_buf[:-1, idx].flatten(), reduction="none")
+                        loss = loss + a.w_idm * (l_idm * lv.flatten()).sum() / lv.sum().clamp(min=1.0)
                     if pred is not None:
                         live = (1.0 - d_buf[:, idx])[..., None]
                         lp_ = ((pred(y, a_buf[:, idx]) - pred.target(o_next[:, idx])).pow(2) * live).mean()
@@ -820,9 +896,12 @@ def main() -> None:
                                     learner_states[i] = torch.zeros(st.numel() * n // len(idx), device=dev)
                                 learner_states[i].view(n, -1)[idx] = st.detach().view(len(idx), -1)
                     opt.zero_grad(set_to_none=True)
+                    mp("learn_backward")
                     loss.backward()
                     if leaves:  # e-BPTT: the credit through the detached window start, before clipping
+                        mp("learn_credit")
                         EB.credit(net.decoder, wtr.select(idx), leaves)
+                    mp("learn_forward")
                     gn = nn.utils.clip_grad_norm_(net.parameters(), a.max_grad_norm)
                     opt.step()
                     if merged:
@@ -832,6 +911,10 @@ def main() -> None:
                         cl, cacc = critic.loss(o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), fo.flatten(0, 1))
                     elif a.method == "frozen_target":
                         cl, cacc = critic.error(nxt[:, idx].flatten(0, 1)).mean(), 0.0
+                    elif a.method == "icm":
+                        cl = critic.loss(o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), nxt[:, idx].flatten(0, 1),
+                                         (1.0 - d_buf[:, idx]).flatten())
+                        cacc = 0.0
                     else:  # the RND predictor, and the target network by JEPA (+ VICReg)
                         cl = critic.error(nxt[:, idx].flatten(0, 1)).mean() + critic.target_loss(
                             o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), nxt[:, idx].flatten(0, 1),
@@ -858,6 +941,9 @@ def main() -> None:
                        lr=a.lr * frac)
         row["life_game_return"] = float(np.mean(rets[-100:])) if rets else None  # evaluation only
         row["coverage"] = worlds.report()["mean"]
+        mp(None)
+        if memp:
+            row["mem"] = {k: list(v) for k, v in memp.items()}
         log.write(json.dumps(row) + "\n")
         log.flush()
         if upd % 10 == 0:
@@ -867,7 +953,15 @@ def main() -> None:
             ctx_hist.append(((o_buf * 255.0).round().to(torch.uint8), h0, trc))
             ctx_hist = ctx_hist[-(a.context - 1):]
         if a.ebptt and recs:  # the traces at the next rollout's start: this rollout's writes added
+            if a.mem_profile and dev.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(dev)
             trc = EB.update(trc, recs, net.decoder, start=P)
+            if a.mem_profile and dev.type == "cuda":  # logged with the next update
+                tr_peak = (round(torch.cuda.max_memory_allocated(dev) / 2**30, 3),
+                           round(torch.cuda.max_memory_reserved(dev) / 2**30, 3))
+                log.write(json.dumps({"update": upd, "mem_trace_update": list(tr_peak),
+                                      "trace_gib": round(sum(v.numel() * 4 for d in (trc.ev, trc.ek) for v in d.values()) / 2**30, 3),
+                                      "recs_gib": round(sum(x.numel() * 4 for r in recs.values() for x in r.values() if torch.is_tensor(x)) / 2**30, 3)}) + "\n")
         upd += 1
         if not a.uniform_policy and a.checkpoint_every and upd % a.checkpoint_every == 0:  # a long run survives a crash
             torch.save({"policy": net.state_dict(), "critic": critic.state_dict(), "update": upd}, a.out / "ckpt.pt")

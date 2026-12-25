@@ -19,8 +19,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from craftax_ablations import (AGENT, CONTROL, LONG_COLS, NOVELTY, PLUS_AGENT, PLUS_COLS, SCALE_COLS,  # noqa: E402
-                               TONIC_AGENT, TONIC_COLS)
+from craftax_ablations import (AGENT, CONTROL, IDM, LONG_COLS, NOVELTY, PLUS_AGENT, PLUS_COLS,  # noqa: E402
+                               SCALE_COLS, TONIC_AGENT, TONIC_COLS)
 
 OLD_DIR = {"full_lecun": "full_random", "ctec_drive_lecun": "ctec_drive_random", "frozen_target": "rnd",
            "uniform_policy": "random"}
@@ -54,6 +54,9 @@ def runs(root: Path):
         for name, args in cols.items():
             for s in range(5):
                 yield name, s, "ctec", f"--critic columns {args}".strip(), root / sub / f"{name}_s{s}", f"ABL_{name}_s{s}"
+    for name, args in IDM.items():
+        for s in range(5):
+            yield name, s, "ctec", args, root / "idm" / f"{name}_s{s}", f"ABL_{name}_s{s}"
     for name, args in TONIC_AGENT.items():
         for s in range(5):
             yield name, s, "agent", args, root / "tonic" / f"{name}_s{s}", f"ABL_{name}_s{s}"
