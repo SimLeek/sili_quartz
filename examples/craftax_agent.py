@@ -272,6 +272,7 @@ def main() -> None:
             shown = StreamDisplay(a.out.name, shared=True)
         except TypeError:
             shown = StreamDisplay(a.out.name)
+    show_buf: list = []
 
     prev_frame = cur_frame = to_tensor(worlds.frames, dev)
     prev_action = torch.full((B,), spec.n_actions, dtype=torch.long, device=dev)  # none yet
@@ -332,8 +333,14 @@ def main() -> None:
             clip.append(to_tensor(res["frames"], dev))
             prev_action = acts.to(dev)
             decisions += 1
-            if shown is not None and decisions % a.show_every == 0 and not shown.exited():
-                shown.send([tile(res["frames"], 1)])  # one frame; scale 1: several runs share one window
+            if shown is not None and decisions % a.show_every == 0:
+                show_buf.append(tile(res["frames"], 1))  # scale 1: several runs share one window
+        if shown is not None:  # one batch per rollout: StreamDisplay spreads it over the time to the next one
+            if shown.exited():
+                shown = None
+            elif show_buf:
+                shown.send(show_buf)
+            show_buf = []
         actor_states = list(energy.states)
         carry = out["carry"].next()  # the stream the actor played: the next segment's start
         energy.end_step()

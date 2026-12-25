@@ -539,6 +539,7 @@ def main() -> None:
             shown = StreamDisplay(a.out.name, shared=True)
         except TypeError:
             shown = StreamDisplay(a.out.name)
+    show_buf: list = []
     h = None if a.core == "hybrid" else torch.zeros(n, a.layer_size * a.layers, device=dev)
     prefix = a.core == "hybrid"  # the hybrid acts on a cached window (attention sees what the learner will)
     ctx_hist: list = []  # --context: the last context - 1 rollouts' frames (uint8), start carries and traces
@@ -626,10 +627,7 @@ def main() -> None:
                 v_buf[t], lp_buf[t] = v[0], dist.log_prob(act)
             out = worlds.step(act.cpu().numpy())
             if shown is not None and t % a.show_every == 0:
-                if shown.exited():
-                    shown = None
-                else:
-                    shown.send([tile(out["frames"], 1)])  # scale 1: several runs share one window
+                show_buf.append(tile(out["frames"], 1))  # scale 1: several runs share one window
             o_buf[t], a_buf[t], rs_buf[t] = o, act, last_reset
             g_buf[t] = torch.from_numpy(out["reward"]).to(dev)  # the game's reward: logged, never trained on
             d = torch.from_numpy(out["died"]).to(dev)
@@ -643,6 +641,12 @@ def main() -> None:
             died_n += int(out["died"].sum())
             decisions += 1
         rec_ctx.__exit__(None, None, None)
+        if shown is not None:  # one batch per rollout: StreamDisplay spreads it over the time to the next one
+            if shown.exited():
+                shown = None
+            elif show_buf:
+                shown.send(show_buf)
+            show_buf = []
         if prefix:  # the carry after the rollout, without the cache: the next rollout's start
             h = Carry(len(net.decoder.layers), cc.conv_in, cc.rec_in)
             boot = None
