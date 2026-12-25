@@ -12,6 +12,13 @@ Our agent (examples/craftax_agent.py), each arm one change from the full agent (
 Controls (examples/craftax_ctec.py), never trained on the game's reward: ctec (as published), ctec_columns
 (its critic as heads on its own GRU), frozen_target (frozen-target novelty, i.e. RND), uniform_policy (every action equally likely, CPU only).
 
+--matrix plus (2026-12-25): the agent's pieces added one at a time to C-TeC with its critic on its own GRU
+(the best arm above), seeds 0-4: cols (as is), cols_silu (SiLU for ReLU), cols_energy (SiLU + the agent's
+energy at each weight's input), cols_energy_zero (and zero init), cols_twitch, cols_episodic, cols_progress,
+cols_noop_dev (with its next-frame predictor), cols_energy_drive (cols_energy + the energy reward),
+cols_health; and the agent with C-TeC's learner (agent_ctec_learner) next to the agent as is (full_lecun,
+seeds 3-4 here, 0-2 in the first matrix).
+
 A seed sets the worlds and the model's initialization alike, so arms with the same seed play the same worlds.
 Order: seed-major (a whole seed of every arm before the next seed), controls first within a seed.
 """
@@ -40,6 +47,19 @@ AGENT = {
     "ctec_drive_zero": f"--init zero --reward {CTEC_ONLY}",
     "ctec_drive_no_energy": f"--init lecun --reward {CTEC_ONLY} --no-decoder-energy --w-health 0",
 }
+PLUS_COLS = {
+    "cols": "",
+    "cols_silu": "--act silu",
+    "cols_energy": "--act silu --energy",
+    "cols_energy_zero": "--act silu --energy --init zero",
+    "cols_twitch": "--twitch",
+    "cols_episodic": "--drives episodic",
+    "cols_progress": "--drives progress",
+    "cols_noop_dev": "--drives noop_dev",
+    "cols_energy_drive": "--act silu --energy --drives energy",
+    "cols_health": "--health",
+}
+PLUS_AGENT = {"agent_ctec_learner": "--init lecun --learner ctec", "full_lecun": "--init lecun"}
 CONTROL = {
     "ctec": "",
     "ctec_columns": "--critic columns",
@@ -56,32 +76,37 @@ def main() -> None:
     ap.add_argument("--runner", type=Path, default=Path(__file__).resolve().parent / "run_queue.py")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--matrix", choices=("first", "plus"), default="first")
     ap.add_argument("--skip", default="", help="name:seed,... already run elsewhere")
     ap.add_argument("--order0", type=float, default=1000)
     ap.add_argument("--agent-mem", type=float, default=6.5)
     ap.add_argument("--control-mem", type=float, default=1.5)
+    ap.add_argument("--extra", default="", help="flags added to every run, e.g. the chat trap: '--trap-every 2500'")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     code, out = a.code.expanduser(), a.out.expanduser()
     skip = {tuple(x.split(":")) for x in a.skip.split(",") if x}
     py = f"env nice -n 19 {a.python}"
     jobs = []
+    control = {k: f"--critic columns {v}".strip() for k, v in PLUS_COLS.items()} if a.matrix == "plus" else CONTROL
+    agent = PLUS_AGENT if a.matrix == "plus" else AGENT
     for si, seed in enumerate(int(s) for s in a.seeds.split(",")):
         k = 0
-        for name, args in CONTROL.items():
+        for name, args in control.items():
             k += 1
             run = out / f"{name}_s{seed}"
-            cmd = f"{py} examples/craftax_ctec.py {args} --seed {seed} --total-steps 1e6 --out {run} > {run}.out 2>&1"
+            cmd = f"{py} examples/craftax_ctec.py {args} {a.extra} --seed {seed} --total-steps 1e6 --out {run} > {run}.out 2>&1"
             if name == "uniform_policy":
                 jobs.append((name, seed, k, "", 0.0, 1.0, cmd.replace(" > ", " --device cpu > ", 1)))
             else:
                 cmd = cmd.replace(" > ", " --device cuda:0 > ", 1)
-                jobs.append((name, seed, k, "2060,P40", a.control_mem, 2.0,
+                mem = a.control_mem + (0.5 if "--energy" in args else 0.0)
+                jobs.append((name, seed, k, "2060,P40", mem, 2.0,
                              f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {cmd}"))
-        for name, args in AGENT.items():
+        for name, args in agent.items():
             k += 1
             run = out / f"{name}_s{seed}"
-            cmd = (f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {py} examples/craftax_agent.py {args} {STEPS} "
+            cmd = (f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {py} examples/craftax_agent.py {args} {a.extra} {STEPS} "
                    f"--seed {seed} --device cuda:0 --silent --out {run} > {run}.out 2>&1")
             jobs.append((name, seed, k, "P40", a.agent_mem, 2.0, cmd))
     out.mkdir(parents=True, exist_ok=True)

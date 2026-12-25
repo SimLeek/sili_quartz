@@ -61,6 +61,7 @@ from sili_quartz.rl.ctec import infonce, sample_futures  # noqa: E402
 from sili_quartz.rl.twitch import Twitch  # noqa: E402
 from sili_quartz.rl.ctec import mc_reward as ctec_mc  # noqa: E402
 from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
+from sili_quartz.worlds.trap import TrappedWorlds  # noqa: E402
 
 
 def _orth(layer: nn.Linear, gain: float) -> nn.Linear:
@@ -278,6 +279,9 @@ def main() -> None:
                     help="all worlds' steps: the run stops there (or at --seconds) and the lr anneals over them")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--no-dig", action="store_true")
+    ap.add_argument("--trap-every", type=int, default=0,
+                    help="a chat trap (sili_quartz/worlds/trap.py) about every N decisions per world (0: none)")
+    ap.add_argument("--trap-timeout", type=int, default=1000)
     ap.add_argument("--num-steps", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--minibatches", type=int, default=8)
@@ -320,6 +324,8 @@ def main() -> None:
     rng = np.random.default_rng(a.seed)
     dev = torch.device(a.device)
     worlds = CraftaxWorlds(a.worlds, a.seed, dig_saplings=not a.no_dig)
+    if a.trap_every:
+        worlds = TrappedWorlds(worlds, a.trap_every, a.trap_timeout, seed=a.seed)
     n, n_act = a.worlds, worlds.n_actions
     obs_dim = int(np.prod(worlds.frames.shape[1:]))
     net = ActorCriticRNN(obs_dim, n_act, a.layer_size, a.act, a.init).to(dev)

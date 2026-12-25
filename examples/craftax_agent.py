@@ -45,6 +45,7 @@ from sili_quartz.rl.ctec import mc_reward as ctec_mc  # noqa: E402
 from sili_quartz.rl.twitch import FrustrationBursts, Twitch  # noqa: E402
 from sili_quartz.vision.column_encoder import EncoderSpec, clear_energy_logs  # noqa: E402
 from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
+from sili_quartz.worlds.trap import TrappedWorlds  # noqa: E402
 from sili_quartz.worlds.tiles import tile  # noqa: E402
 
 DRIVES = ("energy", "episodic", "progress", "noop_dev", "ctec")
@@ -185,6 +186,9 @@ def main() -> None:
     ap.add_argument("--checkpoint-every", type=float, default=1800.0)
     ap.add_argument("--old-gpu", choices=("auto", "on", "off"), default="auto")
     ap.add_argument("--silent", action="store_true")
+    ap.add_argument("--trap-every", type=int, default=0,
+                    help="a chat trap (sili_quartz/worlds/trap.py) about every N decisions per world (0: none)")
+    ap.add_argument("--trap-timeout", type=int, default=1000)
     ap.add_argument("--show-every", type=int, default=2, help="decisions between display frames")
     a = ap.parse_args()
     drives = [d for d in a.reward.split(",") if d]
@@ -199,6 +203,8 @@ def main() -> None:
     log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}}) + "\n")
 
     worlds = CraftaxWorlds(a.worlds, seed=a.seed, dig_saplings=not a.no_dig)
+    if a.trap_every:
+        worlds = TrappedWorlds(worlds, a.trap_every, a.trap_timeout, seed=a.seed)
     B, T = a.worlds, a.segment
     enc_spec, spec = EncoderSpec(), AgentSpec(n_actions=worlds.n_actions, noop=worlds.noop)
     agent = Agent(enc_spec, spec, a.init, a.seed, old_gpu=old, ctec="ctec" in drives).to(dev)

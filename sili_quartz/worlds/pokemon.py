@@ -27,7 +27,11 @@ RAM map of Red / Blue (US), datacrystal.tcrf.net/wiki/Pokémon_Red_and_Blue/RAM_
   border at row 12) right after A, from a screen with no box or menu on it (no box corner anywhere in the
   tile map: the start menu's own prompts do not count), outside a battle (D057 = 0), keyed by the map and
   the tile the player faces (pret facing direction C109: 0 down, 4 up, 8 left, 12 right);
-- battles: battles started (D057 going from 0 to nonzero).
+- battles: battles started (D057 going from 0 to nonzero);
+- menus: the game's own trap (Minecraft's chat, built in): a box or menu opened from a clear screen outside a
+  battle (the start menu, a talk, the PC, the naming screen...), where the buttons move a highlight and open
+  more menus instead of walking; menu_opens counts them (start_opens: those opened by START), menu_steps the
+  decisions spent in one, menu_median / menu_longest the decisions each took to get back to a clear screen.
 """
 
 from __future__ import annotations
@@ -66,12 +70,20 @@ class PokemonCoverage:
     events: int = 0
     battles: int = 0
     steps: int = 0
+    menu_opens: int = 0
+    start_opens: int = 0
+    menu_steps: int = 0
+    menu_now: int = 0  # decisions in the current menu (0: none open)
+    menu_lengths: list = field(default_factory=list)
 
     def report(self) -> dict:
         return {"maps": len(self.maps), "tiles": len(self.tiles), "talked": len(self.talked),
                 "badges": self.badges, "dex_seen": self.dex_seen, "dex_owned": self.dex_owned,
                 "party": self.party, "level_sum": self.level_sum, "events": self.events,
-                "battles": self.battles, "steps": self.steps}
+                "battles": self.battles, "steps": self.steps, "menu_opens": self.menu_opens,
+                "start_opens": self.start_opens, "menu_steps": self.menu_steps,
+                "menu_median": float(np.median(self.menu_lengths)) if self.menu_lengths else float("nan"),
+                "menu_longest": max(self.menu_lengths + [self.menu_now], default=0)}
 
 
 def any_box(mem) -> bool:
@@ -106,7 +118,7 @@ class PokemonWorlds:
         self.was_clear = [False] * n  # no box or menu on screen at the last read
         self.was_battle = [False] * n
         for i in range(n):
-            self._read(i, pressed_a=False)
+            self._read(i, pressed="noop")
         self.frames = self._render()
 
     def _render(self) -> np.ndarray:
@@ -114,7 +126,7 @@ class PokemonWorlds:
             g.tick(1, True)
         return np.stack([np.asarray(g.screen.ndarray)[..., :3] for g in self.games]).copy()
 
-    def _read(self, i: int, pressed_a: bool) -> None:
+    def _read(self, i: int, pressed: str) -> None:
         mem, c = self.games[i].memory, self.coverage[i]
         m, x, y = mem[MAP], mem[X], mem[Y]
         battle = mem[IN_BATTLE] != 0
@@ -130,10 +142,23 @@ class PokemonWorlds:
         if battle and not self.was_battle[i]:
             c.battles += 1
         box = text_box_open(mem)
+        pressed_a = pressed == "a"
         if box and not self.was_box[i] and pressed_a and self.was_clear[i] and not battle:
             dx, dy = FACE.get(mem[FACING], (0, 0))
             c.talked.add((m, x + dx, y + dy))
-        self.was_box[i], self.was_battle[i], self.was_clear[i] = box, battle, not any_box(mem)
+        clear = not any_box(mem)
+        if not battle:
+            if not clear:
+                if c.menu_now == 0 and self.was_clear[i]:
+                    c.menu_opens += 1
+                    c.start_opens += pressed == "start"
+                if c.menu_now or self.was_clear[i]:
+                    c.menu_now += 1
+                    c.menu_steps += 1
+            elif c.menu_now:
+                c.menu_lengths.append(c.menu_now)
+                c.menu_now = 0
+        self.was_box[i], self.was_battle[i], self.was_clear[i] = box, battle, clear
 
     def step(self, actions: np.ndarray) -> dict:
         before = self.frames
@@ -143,7 +168,7 @@ class PokemonWorlds:
                 g.button(name, self.press)
             g.tick(self.fpa - 1, False)
             self.coverage[i].steps += 1
-            self._read(i, pressed_a=name == "a")
+            self._read(i, pressed=name)
         self.frames = self._render()
         changed = (self.frames != before).reshape(self.n, -1).any(1)
         return {"frames": self.frames, "changed": changed, "died": np.zeros(self.n, bool),
