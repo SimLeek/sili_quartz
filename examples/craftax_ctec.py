@@ -86,10 +86,11 @@ class ActorCriticRNN(nn.Module):
     """act: "relu" (as published) or "silu" (energy needs a smooth activation). init: "orthogonal" (as
     published) or "zero" (every weight 0; needs --energy to move)."""
 
-    def __init__(self, obs_dim: int, n_actions: int, size: int = 512, act: str = "relu", init: str = "orthogonal"):
+    def __init__(self, obs_dim: int, n_actions: int, size: int = 512, act: str = "relu", init: str = "orthogonal",
+                 layers: int = 1):
         super().__init__()
         A = nn.ReLU if act == "relu" else nn.SiLU
-        self.size = size
+        self.size, self.n_layers = size, layers
         self.emb = _orth(nn.Linear(obs_dim, size), math.sqrt(2))
         self.emb_act = TimeMajor(A())
         self.gru = nn.GRUCell(size, size)
@@ -98,6 +99,14 @@ class ActorCriticRNN(nn.Module):
         nn.init.zeros_(self.gru.bias_ih)
         nn.init.zeros_(self.gru.bias_hh)
         self.h_site = nn.Identity()  # the GRU state: an energy site (it feeds the heads and the next step)
+        # --gru-layers: more GRUs stacked on the first (layer 0 keeps its names: older checkpoints load)
+        self.gru_more = nn.ModuleList(nn.GRUCell(size, size) for _ in range(layers - 1))
+        for g in self.gru_more:
+            nn.init.orthogonal_(g.weight_hh)
+            nn.init.xavier_normal_(g.weight_ih)
+            nn.init.zeros_(g.bias_ih)
+            nn.init.zeros_(g.bias_hh)
+        self.h_site_more = nn.ModuleList(nn.Identity() for _ in range(layers - 1))
         self.actor = nn.Sequential(_orth(nn.Linear(size, size), 2.0), TimeMajor(A()), _orth(nn.Linear(size, size), 2.0),
                                    TimeMajor(A()), _orth(nn.Linear(size, n_actions), 0.01))
         self.critic = nn.Sequential(_orth(nn.Linear(size, size), 2.0), TimeMajor(A()), _orth(nn.Linear(size, size), 2.0),
@@ -110,20 +119,80 @@ class ActorCriticRNN(nn.Module):
     def energy_sites(self) -> list[tuple[nn.Module, str, int]]:
         """Each weight's input after the observation: (module, kind, layer) as HybridDecoder.energy_sites()."""
         return [(self.emb_act.inner, "silu", 0), (self.h_site, "linear", 1),
+                *[(s_, "linear", 1) for s_ in self.h_site_more],
                 (self.actor[1].inner, "silu", 2), (self.actor[3].inner, "silu", 3),
                 (self.critic[1].inner, "silu", 2), (self.critic[3].inner, "silu", 3)]
 
     def forward(self, obs: torch.Tensor, resets: torch.Tensor, h: torch.Tensor):
-        """obs (T, B, D), resets (T, B) bool (a new life starts at this step), h (B, size) ->
-        logits (T, B, A), values (T, B), h after, the GRU outputs y (T, B, size)."""
+        """obs (T, B, D), resets (T, B) bool (a new life starts at this step), h (B, layers x size) ->
+        logits (T, B, A), values (T, B), h after, the column y (T, B, size): the GRU outputs averaged over
+        depth (one layer: its output). The policy and value read the top layer."""
         x = self.emb_act(self.emb(obs))
-        ys = []
+        cells, sites = [self.gru, *self.gru_more], [self.h_site, *self.h_site_more]
+        hs = list(h.split(self.size, -1))
+        tops, cols = [], []
         for t in range(x.shape[0]):
-            h = torch.where(resets[t, :, None], torch.zeros_like(h), h)
-            h = self.h_site(self.gru(x[t], h))
-            ys.append(h)
-        y = torch.stack(ys)
-        return self.actor(y), self.critic(y).squeeze(-1), h, y
+            inp = x[t]
+            for l_, (cell, site) in enumerate(zip(cells, sites)):
+                hl = torch.where(resets[t, :, None], torch.zeros_like(hs[l_]), hs[l_])
+                hs[l_] = inp = site(cell(inp, hl))
+            tops.append(inp)
+            cols.append(inp if len(hs) == 1 else torch.stack(hs).mean(0))
+        top, y = torch.stack(tops), torch.stack(cols)
+        return self.actor(top), self.critic(top).squeeze(-1), torch.cat(hs, -1), y
+
+
+def _pick(state, idx: torch.Tensor):
+    """The core's state for the worlds idx: a GRU state's rows, a hybrid carry's selection, or None."""
+    if state is None:
+        return None
+    return state[idx] if torch.is_tensor(state) else state.select(idx)
+
+
+class HybridActorCritic(nn.Module):
+    """--core hybrid: ActorCriticRNN with sili_quartz's Qwen3.5-style hybrid decoder (agent/hybrid.py: Gated
+    DeltaNet layers, every 4th full attention, SiLU MLPs) for the GRU. Same embedding (SiLU), policy and value
+    MLPs on the top layer; the column y (each layer's output averaged over depth) for C-TeC's heads. Its state
+    is the decoder's carry (the Gated DeltaNet states), detached between rollouts; attention sees one call's
+    tokens, so acting reruns the rollout so far. A death does not reset it (resets are ignored)."""
+
+    def __init__(self, obs_dim: int, n_actions: int, size: int = 512, init: str = "orthogonal", layers: int = 4,
+                 seed: int = 0):
+        super().__init__()
+        from sili_quartz.agent.hybrid import HybridDecoder, hybrid_config
+
+        self.size = size
+        self.emb = _orth(nn.Linear(obs_dim, size), math.sqrt(2))
+        self.emb_act = TimeMajor(nn.SiLU())
+        heads = max(2, size // 128)
+        self.decoder = HybridDecoder(hybrid_config(size, layers, heads, max(1, heads // 2), 3 * size, 4),
+                                     "zero" if init == "zero" else "lecun", seed)
+        self.actor = nn.Sequential(_orth(nn.Linear(size, size), 2.0), TimeMajor(nn.SiLU()),
+                                   _orth(nn.Linear(size, size), 2.0), TimeMajor(nn.SiLU()),
+                                   _orth(nn.Linear(size, n_actions), 0.01))
+        self.critic = nn.Sequential(_orth(nn.Linear(size, size), 2.0), TimeMajor(nn.SiLU()),
+                                    _orth(nn.Linear(size, size), 2.0), TimeMajor(nn.SiLU()),
+                                    _orth(nn.Linear(size, 1), 1.0))
+        if init == "zero":
+            with torch.no_grad():
+                for m in (self.emb, self.actor, self.critic):
+                    for p in m.parameters():
+                        p.zero_()
+
+    def energy_sites(self) -> list[tuple[nn.Module, str, int]]:
+        n = len(self.decoder.layers)
+        return [(self.emb_act.inner, "silu", 0), *self.decoder.energy_sites(),
+                (self.actor[1].inner, "silu", n), (self.actor[3].inner, "silu", n),
+                (self.critic[1].inner, "silu", n), (self.critic[3].inner, "silu", n)]
+
+    def forward(self, obs: torch.Tensor, resets: torch.Tensor, carry):
+        """obs (T, B, D) from the carry (None: fresh) -> logits (T, B, A), values (T, B), the carry after (detached:
+        the next rollout's start), the column y (T, B, size)."""
+        x = self.emb_act(self.emb(obs)).transpose(0, 1)  # (B, T, size)
+        top, outs, c = self.decoder(x, carry)
+        top = top.transpose(0, 1)
+        y = torch.stack(outs).mean(0).transpose(0, 1)
+        return self.actor(top), self.critic(top).squeeze(-1), c.next(), y
 
 
 class NextFramePredictor(nn.Module):
@@ -295,6 +364,13 @@ def main() -> None:
     ap.add_argument("--vf", type=float, default=0.5)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--layer-size", type=int, default=512)
+    ap.add_argument("--layers", type=int, default=None,
+                    help="core depth: GRU layers stacked (default 1) or hybrid decoder layers (default 4); the heads "
+                         "read the depth-averaged column")
+    ap.add_argument("--core", choices=("gru", "hybrid"), default="gru",
+                    help="hybrid: sili_quartz's Qwen3.5-style decoder (3 Gated DeltaNet : 1 attention) for the GRU")
+    ap.add_argument("--no-reset", action="store_true",
+                    help="the GRU keeps its state across deaths (as the hybrid core always does)")
     # the agent's pieces, each addable to --critic columns (KISS: one per arm)
     ap.add_argument("--act", choices=("relu", "silu"), default="relu", help="the network's activation")
     ap.add_argument("--init", choices=("orthogonal", "zero"), default="orthogonal",
@@ -332,7 +408,12 @@ def main() -> None:
         worlds = TrappedWorlds(worlds, a.trap_every, a.trap_timeout, seed=a.seed)
     n, n_act = a.worlds, worlds.n_actions
     obs_dim = int(np.prod(worlds.frames.shape[1:]))
-    net = ActorCriticRNN(obs_dim, n_act, a.layer_size, a.act, a.init).to(dev)
+    if a.layers is None:
+        a.layers = 4 if a.core == "hybrid" else 1
+    if a.core == "hybrid":
+        net = HybridActorCritic(obs_dim, n_act, a.layer_size, a.init, a.layers, a.seed).to(dev)
+    else:
+        net = ActorCriticRNN(obs_dim, n_act, a.layer_size, a.act, a.init, a.layers).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
     merged = a.critic == "columns"
     assert not merged or a.method == "ctec", "--critic columns is C-TeC's critic on the actor's own GRU"
@@ -376,7 +457,8 @@ def main() -> None:
     def obs_now() -> torch.Tensor:
         return torch.from_numpy(worlds.frames).to(dev).float().flatten(1) / 255.0
 
-    h = torch.zeros(n, a.layer_size, device=dev)
+    h = None if a.core == "hybrid" else torch.zeros(n, a.layer_size * a.layers, device=dev)
+    prefix = a.core == "hybrid"  # acting reruns the rollout so far (attention sees what the learner will)
     last_reset = torch.ones(n, dtype=torch.bool, device=dev)  # a life starts at the first step
     t0, upd, life_ret, rets = time.time(), 0, np.zeros(n), []
     while (not a.seconds or time.time() - t0 < a.seconds) and worlds.coverage[0].steps * n < a.total_steps:
@@ -390,13 +472,14 @@ def main() -> None:
         # the steps where it forced one; the learner sees the same mask, a forced step trains no policy term
         mask_buf = torch.zeros(T, n, n_act, dtype=torch.bool, device=dev) if twitch else None
         forced_buf = torch.zeros(T, n, dtype=torch.bool, device=dev) if twitch else None
-        h0 = h.clone()
+        h0 = h.clone() if torch.is_tensor(h) else h
         hist = np.zeros(n_act, np.int64)
         died_n = forced = blocked = 0
         if energy is not None:
             energy.states = actor_states
             energy.begin_step(seed=a.seed * 1_000_003 + upd, at_rest=False)
-            energy.step_seed = None  # one call per site per step: no recompute snapshots
+            if not prefix:  # the GRU calls its sites once per step; the hybrid replays the rollout (snapshots)
+                energy.step_seed = None
             energy.set_dose(cost_scale=a.actor_dose, noise_scale=a.actor_dose)
             energy.adapt_rates, energy.trace_sites = False, None
             for s_ in energy.sites:
@@ -407,7 +490,12 @@ def main() -> None:
                 act = torch.from_numpy(rng.integers(0, n_act, n)).to(dev)
             else:
                 with torch.no_grad():
-                    logits, v, h, y = net(o[None], last_reset[None], h)
+                    if prefix:
+                        o_buf[t] = o
+                        lg_, v_, h, y_ = net(o_buf[:t + 1], rs_buf[:t + 1] | last_reset[None], h0)
+                        logits, v, y = lg_[-1:], v_[-1:], y_[-1:]
+                    else:
+                        logits, v, h, y = net(o[None], last_reset[None] & ~torch.tensor(a.no_reset, device=dev), h)
                 y_buf[t] = y[0]
                 dist = torch.distributions.Categorical(logits=logits[0])
                 if twitch:  # the agent's Twitch: tired actions masked, a fired one taken; logp stays the policy's own
@@ -454,7 +542,11 @@ def main() -> None:
                "died": died_n, "forced": forced, "blocked": blocked, "game_reward": float(g_buf.sum() / n), "actions": hist.tolist()}
         if not a.uniform_policy:
             with torch.no_grad(), _Quiet(energy):
-                _, last_v, _, _ = net(obs_now()[None], last_reset[None], h)
+                if prefix:
+                    _, lv_, _, _ = net(torch.cat([o_buf, obs_now()[None]]), torch.cat([rs_buf, last_reset[None]]), h0)
+                    last_v = lv_[-1:]
+                else:
+                    _, last_v, _, _ = net(obs_now()[None], last_reset[None], h)
             nxt = torch.cat([o_buf[1:], obs_now()[None]])  # the observation each step's action led to
             if a.method == "ctec":
                 with _Quiet(energy):
@@ -473,7 +565,11 @@ def main() -> None:
             o_next = nxt  # the observation each step's action led to (for noop_dev's predictor)
             extra = {}
             with torch.no_grad(), _Quiet(energy):
-                _, _, _, y_last = net(obs_now()[None], last_reset[None], h)
+                if prefix:
+                    _, _, _, yl_ = net(torch.cat([o_buf, obs_now()[None]]), torch.cat([rs_buf, last_reset[None]]), h0)
+                    y_last = yl_[-1:]
+                else:
+                    _, _, _, y_last = net(obs_now()[None], last_reset[None], h)
             y_all = torch.cat([y_buf, y_last])  # (T + 1, n, size): the state each action led to is y_all[t + 1]
             if "episodic" in drives:
                 ids = list(range(decisions - T + 1, decisions + 1))
@@ -536,7 +632,8 @@ def main() -> None:
                         rows = _rows(start_states, idx, n)
                         energy.states = rows  # every site, heads too: one row per world, carried across rollouts
                         energy.adapt_rates = epoch == 0
-                    logits, v, _, y = net(o_buf[:, idx], rs_buf[:, idx], h0[idx])
+                    rs_mb = rs_buf[:, idx] & ~torch.tensor(a.no_reset, device=dev)
+                    logits, v, _, y = net(o_buf[:, idx], rs_mb, _pick(h0, idx))
                     if mask_buf is not None:
                         logits = logits.masked_fill(mask_buf[:, idx], -1e9)
                     dist = torch.distributions.Categorical(logits=logits)

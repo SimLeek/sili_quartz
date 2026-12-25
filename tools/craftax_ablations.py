@@ -19,6 +19,12 @@ cols_noop_dev (with its next-frame predictor), cols_energy_drive (cols_energy + 
 cols_health; and the agent with C-TeC's learner (agent_ctec_learner) next to the agent as is (full_lecun,
 seeds 3-4 here, 0-2 in the first matrix).
 
+--matrix scale (2026-12-25): C-TeC-columns scaled (user: columns mean less duplication, leave performance to
+scale), seeds 0-4: GRU width 1024 / 2048 / 4096 (one layer), GRU depth 2 / 4 / 8 (width 512), the GRU keeping
+its state across deaths (no_reset: the hybrid core's matched control), and the hybrid decoder core (3 Gated
+DeltaNet : 1 attention) at 4 layers x 512, 8 x 512 and 4 x 1024. The base (one GRU layer, 512) is "cols" in
+--matrix plus.
+
 A seed sets the worlds and the model's initialization alike, so arms with the same seed play the same worlds.
 Order: seed-major (a whole seed of every arm before the next seed), controls first within a seed.
 """
@@ -59,6 +65,18 @@ PLUS_COLS = {
     "cols_energy_drive": "--act silu --energy --drives energy",
     "cols_health": "--health",
 }
+SCALE_COLS = {
+    "gru_w1024": "--layer-size 1024",
+    "gru_w2048": "--layer-size 2048",
+    "gru_w4096": "--layer-size 4096",
+    "gru_d2": "--layers 2",
+    "gru_d4": "--layers 4",
+    "gru_d8": "--layers 8",
+    "gru_no_reset": "--no-reset",
+    "hybrid_d4": "--core hybrid --layers 4",
+    "hybrid_d8": "--core hybrid --layers 8",
+    "hybrid_d4_w1024": "--core hybrid --layers 4 --layer-size 1024",
+}
 PLUS_AGENT = {"agent_ctec_learner": "--init lecun --learner ctec", "full_lecun": "--init lecun"}
 CONTROL = {
     "ctec": "",
@@ -76,7 +94,7 @@ def main() -> None:
     ap.add_argument("--runner", type=Path, default=Path(__file__).resolve().parent / "run_queue.py")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--seeds", default="0,1,2")
-    ap.add_argument("--matrix", choices=("first", "plus"), default="first")
+    ap.add_argument("--matrix", choices=("first", "plus", "scale"), default="first")
     ap.add_argument("--skip", default="", help="name:seed,... already run elsewhere")
     ap.add_argument("--order0", type=float, default=1000)
     ap.add_argument("--agent-mem", type=float, default=6.5)
@@ -88,8 +106,9 @@ def main() -> None:
     skip = {tuple(x.split(":")) for x in a.skip.split(",") if x}
     py = f"env nice -n 19 {a.python}"
     jobs = []
-    control = {k: f"--critic columns {v}".strip() for k, v in PLUS_COLS.items()} if a.matrix == "plus" else CONTROL
-    agent = PLUS_AGENT if a.matrix == "plus" else AGENT
+    cols = {"plus": PLUS_COLS, "scale": SCALE_COLS}.get(a.matrix)
+    control = {k: f"--critic columns {v}".strip() for k, v in cols.items()} if cols else CONTROL
+    agent = {"plus": PLUS_AGENT, "scale": {}}.get(a.matrix, AGENT)
     for si, seed in enumerate(int(s) for s in a.seeds.split(",")):
         k = 0
         for name, args in control.items():
@@ -100,7 +119,7 @@ def main() -> None:
                 jobs.append((name, seed, k, "", 0.0, 1.0, cmd.replace(" > ", " --device cpu > ", 1)))
             else:
                 cmd = cmd.replace(" > ", " --device cuda:0 > ", 1)
-                mem = a.control_mem + (0.5 if "--energy" in args else 0.0)
+                mem = a.control_mem + (0.5 if "--energy" in args else 0.0) + (4.0 if "4096" in args else 0.0)
                 jobs.append((name, seed, k, "2060,P40", mem, 2.0,
                              f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {cmd}"))
         for name, args in agent.items():
