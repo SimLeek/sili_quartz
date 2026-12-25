@@ -488,8 +488,9 @@ def main() -> None:
     args = ap.parse_args()
     path = args.queue.expanduser()
 
-    if getattr(args, "hosts", None) or os.environ.get("RUN_QUEUE_HOSTS"):
-        HOSTS.update(json.loads(Path(os.path.expanduser(str(args.hosts or os.environ["RUN_QUEUE_HOSTS"]))).read_text()))
+    hosts_file = getattr(args, "hosts", None) or os.environ.get("RUN_QUEUE_HOSTS")
+    if hosts_file:  # run --hosts, or RUN_QUEUE_HOSTS for list / stop (remote jobs)
+        HOSTS.update(json.loads(Path(os.path.expanduser(str(hosts_file))).read_text()))
     if args.op == "run":
         LOCAL_ENV.update(kv.split("=", 1) for kv in args.env.split(",") if kv)
         caps = {k: float(v) for k, v in (kv.split("=") for kv in args.gpu_mem.split(",") if kv)}
