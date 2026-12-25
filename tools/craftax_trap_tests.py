@@ -108,6 +108,7 @@ def main() -> None:
                 continue
             argv = [a.python, str(a.runner), "--queue", str(a.queue.expanduser()), "add", "--id", jid, "--order",
                     str(a.order0 + k), "--cwd", str(code), "--gpu-any", gpus, "--mem", str(mem), "--cpu", str(cpu),
+                    "--ram", "4.5" if script == "agent" else "2.5",
                     "--cmd", cmd, "--note", f"Craftax trap test: {name} seed {seed}, {mode}"]
             if after:
                 argv += ["--after", after]

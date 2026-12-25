@@ -161,6 +161,7 @@ def main() -> None:
         order = a.order0 + 100 * seed + k
         argv = [a.python, str(a.runner), "--queue", str(a.queue.expanduser()), "add", "--id", jid, "--order",
                 str(order), "--cwd", str(code), "--gpu-any", gpus, "--mem", str(mem), "--cpu", str(cpu),
+                "--ram", "4.5" if "craftax_agent.py" in cmd else "2.5",  # host RAM, measured on ai0
                 "--cmd", cmd, "--note", f"Craftax ablation {name} seed {seed}"]
         print(jid, order, gpus or "cpu", mem, cpu)
         if not a.dry_run:
