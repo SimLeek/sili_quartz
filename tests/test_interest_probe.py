@@ -88,7 +88,7 @@ def test_progress_settles_to_noise_at_the_linear_floor():
     torch.manual_seed(0)
     d = 16
     A = torch.linalg.qr(torch.randn(d, d))[0] * 0.9
-    sp = SelfPredictor(d_model=d, n_layers=8, groups=8, dim=4, seed=0)
+    sp = SelfPredictor(d_model=d, n_layers=8, groups=8, dim=d, seed=0)  # dim = d: no averaging (not this test's subject)
     meter = ProgressMeter(windows=(10,))
     x = torch.randn(d)
     prog = []

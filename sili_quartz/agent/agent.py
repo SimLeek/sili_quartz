@@ -110,22 +110,21 @@ def decoder_energy(dec: HybridDecoder, dose: float = 0.33, rate_tau: float = 1e3
 
 
 class StatePredictor(nn.Module):
-    """actor_objective.SelfPredictor over many transitions at once: a decision's state is each decoder layer's
-    output at the decision query (one group per layer), each projected to `dim` by a fixed random matrix and
-    scaled to unit RMS; a linear map predicts the next decision's state, trained on its own (inputs detached).
-    step() returns each transition's error before the update; its fall is the learning progress."""
+    """actor_objective.SelfPredictor over many transitions at once: a decision's state is every decoder layer's
+    output at the decision query, as it is (no compression: a fixed random projection here was a frozen random
+    target, user 2026-12-25), scaled to unit RMS; a linear map predicts the next decision's state, trained on
+    its own (inputs detached). step() returns each transition's error before the update; its fall is the
+    learning progress."""
 
-    def __init__(self, width: int, layers: int, dim: int = 64, lr: float = 1e-3, seed: int = 0):
+    def __init__(self, width: int, layers: int, lr: float = 1e-3, seed: int = 0):
         super().__init__()
-        g = torch.Generator().manual_seed(seed)
-        self.register_buffer("proj", torch.randn(width, dim, generator=g) / dim ** 0.5)
-        self.lin = nn.Linear(layers * dim, layers * dim)
+        self.lin = nn.Linear(layers * width, layers * width)
         self.opt = torch.optim.Adam(self.lin.parameters(), lr=lr)
 
     @torch.no_grad()
     def state(self, q_layers: Tensor) -> Tensor:
-        """(layers, N, width) -> (N, layers * dim)."""
-        x = (q_layers.float() @ self.proj).permute(1, 0, 2).flatten(1)
+        """(layers, N, width) -> (N, layers * width)."""
+        x = q_layers.float().permute(1, 0, 2).flatten(1)
         return x / (x.pow(2).mean(-1, keepdim=True).sqrt() + 1e-6)
 
     def step(self, qa: Tensor, qb: Tensor) -> Tensor:

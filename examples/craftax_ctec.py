@@ -196,19 +196,20 @@ class HybridActorCritic(nn.Module):
 
 
 class NextFramePredictor(nn.Module):
-    """--drives noop_dev: predicts a fixed random projection of the next frame from the GRU output and the
-    action (trained in the PPO loss, weight --w-pred, so it shapes the trunk as the agent's predictor does)."""
+    """--drives noop_dev: predicts the network's own embedding of the next frame (its input layer, detached: a
+    JEPA target from the model's own encoder, not a frozen random projection) from the column and the action
+    (trained in the PPO loss, weight --w-pred, so it shapes the trunk as the agent's predictor does)."""
 
-    def __init__(self, size: int, n_actions: int, obs_dim: int, dim: int = 256, act: str = "relu", seed: int = 0):
+    def __init__(self, size: int, n_actions: int, encode, act: str = "relu"):
         super().__init__()
         A = nn.ReLU if act == "relu" else nn.SiLU
         self.n_actions = n_actions
-        g = torch.Generator().manual_seed(seed + 7)
-        self.register_buffer("proj", torch.randn(obs_dim, dim, generator=g) / obs_dim ** 0.5)
-        self.net = nn.Sequential(nn.Linear(size + n_actions, size), A(), nn.Linear(size, dim))
+        self.encode = encode  # obs (..., D) -> the network's input embedding (..., size)
+        self.net = nn.Sequential(nn.Linear(size + n_actions, size), A(), nn.Linear(size, size))
 
+    @torch.no_grad()
     def target(self, obs: torch.Tensor) -> torch.Tensor:
-        return obs @ self.proj
+        return self.encode(obs)
 
     def forward(self, y: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
         return self.net(torch.cat([y, F.one_hot(act, self.n_actions).float()], -1))
@@ -294,6 +295,35 @@ class FrozenTargetNovelty(nn.Module):
         return (self.pred(obs) - self.target(obs)).pow(2).mean(-1)
 
 
+class LearnedTargetNovelty(nn.Module):
+    """--method jepa_target / jepa_vicreg_target: FrozenTargetNovelty with a learned target network in place of
+    the frozen random one (user, 2026-12-25: no fixed random compression). The target f (MLP 256-256 (SiLU) to
+    512, as RND's) is trained by JEPA: a predictor head maps [f(s_t), one-hot a_t] to f(s_t+1), the target
+    side detached (pairs within a life only); jepa_vicreg_target adds VICReg's variance and covariance terms on
+    f's batch, weights 25 / 25 / 1 as the agent's merger. Novelty = the RND predictor's squared error against
+    f (detached), the same reward as FrozenTargetNovelty's."""
+
+    def __init__(self, obs_dim: int, n_actions: int, vicreg: bool, hidden: int = 256, dim: int = 512):
+        super().__init__()
+        self.n_actions, self.vicreg = n_actions, vicreg
+        self.target, self.pred = _mlp(obs_dim, hidden, 2, dim), _mlp(obs_dim, hidden, 2, dim)
+        self.jepa = nn.Sequential(nn.Linear(dim + n_actions, dim), nn.SiLU(), nn.Linear(dim, dim))
+
+    def error(self, obs: torch.Tensor) -> torch.Tensor:
+        return (self.pred(obs) - self.target(obs).detach()).pow(2).mean(-1)
+
+    def target_loss(self, obs, act, nxt, live) -> torch.Tensor:
+        """obs, nxt (N, D), act (N,), live (N,) 1 where nxt is the same life's next frame."""
+        from sili_quartz.agent.agent import covariance_term, variance_term
+
+        z = self.target(obs)
+        zp = self.jepa(torch.cat([z, F.one_hot(act, self.n_actions).float()], -1))
+        pred_l = ((zp - self.target(nxt).detach()).pow(2).mean(-1) * live).sum() / live.sum().clamp(min=1.0)
+        if not self.vicreg:
+            return pred_l
+        return 25 * pred_l + 25 * variance_term(z) + covariance_term(z)
+
+
 class ColumnHeads(nn.Module):
     """C-TeC's critic merged into the actor (--critic columns): phi(s, a) = a linear map of [the GRU output,
     one-hot action], psi(s_f) = a linear map of the GRU output at the future step, unit vectors, similarity
@@ -334,7 +364,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--uniform-policy", action="store_true", help="every action equally likely, no learning")
-    ap.add_argument("--method", choices=("ctec", "frozen_target"), default="ctec", help="the intrinsic reward")
+    ap.add_argument("--method", choices=("ctec", "frozen_target", "jepa_target", "jepa_vicreg_target"), default="ctec",
+                    help="the intrinsic reward (the *_target methods: RND's predictor error against a frozen random, "
+                         "a JEPA-trained, or a JEPA+VICReg-trained target network)")
     ap.add_argument("--gamma-cl", type=float, default=0.3, help="C-TeC's positive-sampling and reward discount")
     ap.add_argument("--crl-lr", type=float, default=3e-4)
     ap.add_argument("--critic", choices=("separate", "columns"), default="separate",
@@ -426,7 +458,12 @@ def main() -> None:
         opt.add_param_group({"params": list(critic.parameters())})
         copt = None
     else:
-        critic = (TemporalCritic(obs_dim, n_act) if a.method == "ctec" else FrozenTargetNovelty(obs_dim)).to(dev)
+        if a.method == "ctec":
+            critic = TemporalCritic(obs_dim, n_act).to(dev)
+        elif a.method == "frozen_target":
+            critic = FrozenTargetNovelty(obs_dim).to(dev)
+        else:
+            critic = LearnedTargetNovelty(obs_dim, n_act, vicreg=a.method == "jepa_vicreg_target").to(dev)
         copt = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=a.crl_lr, eps=1e-5)
     if a.resume:
         ck = torch.load(a.resume, map_location=dev)
@@ -435,7 +472,11 @@ def main() -> None:
     gen = torch.Generator().manual_seed(a.seed)
     pred = None
     if "noop_dev" in drives:
-        pred = NextFramePredictor(a.layer_size, n_act, obs_dim, act=a.act, seed=a.seed).to(dev)
+        def encode(o, net=net, energy_ref=lambda: energy):
+            with _Quiet(energy_ref()):
+                return net.emb_act(net.emb(o))
+
+        pred = NextFramePredictor(a.layer_size, n_act, encode, act=a.act).to(dev)
         opt.add_param_group({"params": list(pred.parameters())})
     energy, actor_states, learner_states, body = None, [], [], set()
     if a.energy:  # zero-init heads need sites on their outputs: a distance between two zero vectors has no gradient
@@ -685,8 +726,13 @@ def main() -> None:
                     elif a.method == "ctec":
                         fo = o_buf[:, idx].gather(0, fut[:, idx, None].expand(-1, -1, obs_dim))
                         cl, cacc = critic.loss(o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), fo.flatten(0, 1))
-                    else:
+                    elif a.method == "frozen_target":
                         cl, cacc = critic.error(nxt[:, idx].flatten(0, 1)).mean(), 0.0
+                    else:  # the RND predictor, and the target network by JEPA (+ VICReg)
+                        cl = critic.error(nxt[:, idx].flatten(0, 1)).mean() + critic.target_loss(
+                            o_buf[:, idx].flatten(0, 1), a_buf[:, idx].flatten(), nxt[:, idx].flatten(0, 1),
+                            (1.0 - d_buf[:, idx]).flatten())
+                        cacc = 0.0
                     if not merged:
                         copt.zero_grad(set_to_none=True)
                         cl.backward()

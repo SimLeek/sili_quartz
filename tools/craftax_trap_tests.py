@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from craftax_ablations import AGENT, CONTROL, PLUS_AGENT, PLUS_COLS  # noqa: E402
+from craftax_ablations import AGENT, CONTROL, NOVELTY, PLUS_AGENT, PLUS_COLS, SCALE_COLS  # noqa: E402
 
 OLD_DIR = {"full_lecun": "full_random", "ctec_drive_lecun": "ctec_drive_random", "frozen_target": "rnd",
            "uniform_policy": "random"}
@@ -43,9 +43,15 @@ def runs(root: Path):
             yield name, s, "ctec", f"--critic columns {args}".strip(), root / "plus" / f"{name}_s{s}", f"ABL_{name}_s{s}"
     for name, args in PLUS_AGENT.items():
         for s in range(5):
-            if name == "full_lecun" and s < 3:
-                continue  # the first matrix's
             yield name, s, "agent", args, root / "plus" / f"{name}_s{s}", f"ABL_{name}_s{s}"
+    for name, args in NOVELTY.items():
+        for s in range(5):
+            if name == "frozen_target" and s < 3:
+                continue  # the first matrix's (as above)
+            yield name, s, "ctec", args, root / "novelty" / f"{name}_s{s}", f"ABL_{name}_s{s}"
+    for name, args in SCALE_COLS.items():
+        for s in range(5):
+            yield name, s, "ctec", f"--critic columns {args}", root / "scale" / f"{name}_s{s}", f"ABL_{name}_s{s}"
 
 
 def main() -> None:
@@ -57,13 +63,17 @@ def main() -> None:
     ap.add_argument("--runner", type=Path, default=Path(__file__).resolve().parent / "run_queue.py")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--order0", type=float, default=3000)
+    ap.add_argument("--only", default="", help="comma list: these arms' tests only")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     code, out, root = a.code.expanduser(), a.out.expanduser(), a.root.expanduser()
     py = f"env nice -n 19 {a.python}"
     out.mkdir(parents=True, exist_ok=True)
     k = 0
+    keep = set(a.only.split(",")) if a.only else None
     for name, seed, script, args, run, after in runs(root):
+        if keep is not None and name not in keep:
+            continue
         modes = ("none",) if name == "uniform_policy" else ("frozen", "learning")
         for mode in modes:
             k += 1

@@ -19,6 +19,9 @@ cols_noop_dev (with its next-frame predictor), cols_energy_drive (cols_energy + 
 cols_health; and the agent with C-TeC's learner (agent_ctec_learner) next to the agent as is (full_lecun,
 seeds 3-4 here, 0-2 in the first matrix).
 
+--matrix novelty (2026-12-25): frozen-target novelty (RND) next to the same with a learned target network,
+by JEPA (jepa_target) or JEPA + VICReg (jepa_vicreg_target), seeds 0-4 (frozen_target 0-2 in the first matrix).
+
 --matrix scale (2026-12-25): C-TeC-columns scaled (user: columns mean less duplication, leave performance to
 scale), seeds 0-4: GRU width 1024 / 2048 / 4096 (one layer), GRU depth 2 / 4 / 8 (width 512), the GRU keeping
 its state across deaths (no_reset: the hybrid core's matched control), and the hybrid decoder core (3 Gated
@@ -77,7 +80,11 @@ SCALE_COLS = {
     "hybrid_d8": "--core hybrid --layers 8",
     "hybrid_d4_w1024": "--core hybrid --layers 4 --layer-size 1024",
 }
-PLUS_AGENT = {"agent_ctec_learner": "--init lecun --learner ctec", "full_lecun": "--init lecun"}
+# agent_lecun: the full agent (as full_lecun in the first matrix) after the progress drive's random projection
+# was removed (2026-12-25), all 5 seeds here
+PLUS_AGENT = {"agent_ctec_learner": "--init lecun --learner ctec", "agent_lecun": "--init lecun"}
+NOVELTY = {"frozen_target": "--method frozen_target", "jepa_target": "--method jepa_target",
+           "jepa_vicreg_target": "--method jepa_vicreg_target"}
 CONTROL = {
     "ctec": "",
     "ctec_columns": "--critic columns",
@@ -94,7 +101,8 @@ def main() -> None:
     ap.add_argument("--runner", type=Path, default=Path(__file__).resolve().parent / "run_queue.py")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--seeds", default="0,1,2")
-    ap.add_argument("--matrix", choices=("first", "plus", "scale"), default="first")
+    ap.add_argument("--matrix", choices=("first", "plus", "scale", "novelty"), default="first")
+    ap.add_argument("--only", default="", help="comma list: submit only these arms")
     ap.add_argument("--skip", default="", help="name:seed,... already run elsewhere")
     ap.add_argument("--order0", type=float, default=1000)
     ap.add_argument("--agent-mem", type=float, default=6.5)
@@ -107,8 +115,13 @@ def main() -> None:
     py = f"env nice -n 19 {a.python}"
     jobs = []
     cols = {"plus": PLUS_COLS, "scale": SCALE_COLS}.get(a.matrix)
-    control = {k: f"--critic columns {v}".strip() for k, v in cols.items()} if cols else CONTROL
-    agent = {"plus": PLUS_AGENT, "scale": {}}.get(a.matrix, AGENT)
+    control = {k: f"--critic columns {v}".strip() for k, v in cols.items()} if cols else (
+        NOVELTY if a.matrix == "novelty" else CONTROL)
+    agent = {"plus": PLUS_AGENT, "scale": {}, "novelty": {}}.get(a.matrix, AGENT)
+    if a.only:
+        keep = set(a.only.split(","))
+        control = {k: v for k, v in control.items() if k in keep}
+        agent = {k: v for k, v in agent.items() if k in keep}
     for si, seed in enumerate(int(s) for s in a.seeds.split(",")):
         k = 0
         for name, args in control.items():
