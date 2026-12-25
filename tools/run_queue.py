@@ -365,11 +365,14 @@ def launch_remote(j: dict, logdir: Path, table: dict) -> bool:
            "OPENBLAS_NUM_THREADS": n, "XLA_FLAGS": f"--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads={n}",
            "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "QUEUE_GPU": j["gpu"], "CUDA_VISIBLE_DEVICES": str(table[j["gpu"]][0]),
            **h.get("env", {})}
-    rlog, rrc = f"{logs}/{j['id']}.log", f"{logs}/{j['id']}.rc"
+    tag = time.strftime("%Y%m%dT%H%M%S", time.gmtime())  # per launch: a killed earlier launch cannot write this rc
+    rlog, rrc = f"{logs}/{j['id']}.{tag}.log", f"{logs}/{j['id']}.{tag}.rc"
     cmd = remap(h, j["cmd"])
     envs = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())  # single quotes: nothing expands early
     inner = f"( {cmd} ); echo $? > {rrc}"
-    start = (f"rm -f {rrc}; cd {rcwd} && setsid nohup env {envs} bash -c {shlex.quote(inner)} "
+    # only the setsid command goes to the background: backgrounding "cd && setsid ..." leaves a subshell holding
+    # ssh's output until the job ends (ssh then times out and the job looked unstarted: it was started again)
+    start = (f"cd {rcwd} || exit 1; setsid nohup env {envs} bash -c {shlex.quote(inner)} "
              f"> {rlog} 2>&1 < /dev/null & echo $!")
     try:
         r = _ssh(h, start, timeout=60)
