@@ -109,6 +109,7 @@ REQUEUE = 75  # exit code: a batch-wide prerequisite is missing; back to pending
 
 
 HOSTS: dict = {}  # name -> host config (run --hosts)
+LOCAL_ENV: dict = {}  # extra environment for jobs on this machine (run --env, e.g. the display)
 REMOTE_STARTED: dict = {}  # host -> [(time, ram GiB)] of jobs started there lately
 
 
@@ -400,6 +401,7 @@ def launch(j: dict, logdir: Path, table: dict | None = None) -> None:
             env["CUDA_VISIBLE_DEVICES"] = str(find_gpu(table or {}, j["gpu"])[0])
         else:
             env["CUDA_VISIBLE_DEVICES"] = ""  # CPU only
+    env.update(LOCAL_ENV)
     p = subprocess.Popen(["bash", "-c", script], stdout=open(log, "ab"), stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, start_new_session=True,
                          cwd=os.path.expanduser("~"), env=env)
@@ -481,12 +483,14 @@ def main() -> None:
     ru.add_argument("--gpu-mem", default="", help="packed jobs' capacity per GPU, e.g. P40=22,2060=5.2 (GiB)")
     ru.add_argument("--cpu-slots", type=float, default=float("inf"), help="packed jobs' total CPU slots (this machine)")
     ru.add_argument("--hosts", type=Path, default=None, help="remote hosts (JSON, see the module docstring)")
+    ru.add_argument("--env", default="", help="KEY=VALUE,... for every job on this machine (e.g. DISPLAY=:0,QUEUE_SHOW=1)")
     args = ap.parse_args()
     path = args.queue.expanduser()
 
     if getattr(args, "hosts", None) or os.environ.get("RUN_QUEUE_HOSTS"):
         HOSTS.update(json.loads(Path(os.path.expanduser(str(args.hosts or os.environ["RUN_QUEUE_HOSTS"]))).read_text()))
     if args.op == "run":
+        LOCAL_ENV.update(kv.split("=", 1) for kv in args.env.split(",") if kv)
         caps = {k: float(v) for k, v in (kv.split("=") for kv in args.gpu_mem.split(",") if kv)}
         run(path, args.poll, args.stop_file or path.with_suffix(".stop"), args.once, caps, args.cpu_slots)
         return
