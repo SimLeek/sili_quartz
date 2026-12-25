@@ -333,7 +333,7 @@ def main() -> None:
             prev_action = acts.to(dev)
             decisions += 1
             if shown is not None and decisions % a.show_every == 0 and not shown.exited():
-                shown.send([tile(res["frames"])])  # a list of frames (one here)
+                shown.send([tile(res["frames"], 1)])  # one frame; scale 1: several runs share one window
         actor_states = list(energy.states)
         carry = out["carry"].next()  # the stream the actor played: the next segment's start
         energy.end_step()

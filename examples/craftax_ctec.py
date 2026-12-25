@@ -629,7 +629,7 @@ def main() -> None:
                 if shown.exited():
                     shown = None
                 else:
-                    shown.send([tile(out["frames"], 2)])
+                    shown.send([tile(out["frames"], 1)])  # scale 1: several runs share one window
             o_buf[t], a_buf[t], rs_buf[t] = o, act, last_reset
             g_buf[t] = torch.from_numpy(out["reward"]).to(dev)  # the game's reward: logged, never trained on
             d = torch.from_numpy(out["died"]).to(dev)
