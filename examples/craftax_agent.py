@@ -32,6 +32,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -44,22 +45,93 @@ from sili_quartz.rl.ctec import mc_reward as ctec_mc  # noqa: E402
 from sili_quartz.rl.twitch import FrustrationBursts, Twitch  # noqa: E402
 from sili_quartz.vision.column_encoder import EncoderSpec, clear_energy_logs  # noqa: E402
 from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
+from sili_quartz.worlds.tiles import tile  # noqa: E402
 
 DRIVES = ("energy", "episodic", "progress", "noop_dev", "ctec")
 
 
-def tile(frames: np.ndarray, scale: int = 2) -> np.ndarray:
-    """(n, H, W, 3) uint8 RGB -> one BGR image, the screens in a near-square grid with 1-pixel white borders."""
-    n, h, w, _ = frames.shape
-    cols = int(math.ceil(math.sqrt(n)))
-    rows = int(math.ceil(n / cols))
-    big = np.kron(frames, np.ones((1, scale, scale, 1), np.uint8))
-    hh, ww = h * scale, w * scale
-    out = np.full((rows * (hh + 1) + 1, cols * (ww + 1) + 1, 3), 255, np.uint8)
-    for i in range(n):
-        r, c = divmod(i, cols)
-        out[1 + r * (hh + 1):1 + r * (hh + 1) + hh, 1 + c * (ww + 1):1 + c * (ww + 1) + ww] = big[i]
-    return out[..., ::-1]
+class RunningStd:
+    """Running variance of every value seen (batched Welford); scale(x) = x / std (C-TeC's reward scaling)."""
+
+    def __init__(self):
+        self.n, self.mean, self.m2 = 0, 0.0, 0.0
+
+    def scale(self, x: torch.Tensor) -> torch.Tensor:
+        k = x.numel()
+        bm, bv = float(x.mean()), float(x.var(unbiased=False))
+        tot = self.n + k
+        d = bm - self.mean
+        self.mean += d * k / tot
+        self.m2 += bv * k + d * d * self.n * k / tot
+        self.n = tot
+        return x / (math.sqrt(self.m2 / self.n) + 1e-8)
+
+
+def _rows(states: list, idx: torch.Tensor, n: int) -> list:
+    """Energy states (each (n * width,) world-major, or None) for the worlds idx."""
+    return [None if st is None or st.numel() % n else st.view(n, -1)[idx].reshape(-1).clone() for st in states]
+
+
+def ctec_ppo(agent, energy, value_head, opt, params, Zs, PAs, carry_start, acts_t, logp_old, died, r, start_states,
+             frac: float, seed: int, dose: float, n_tr: int, epochs: int = 4, minibatches: int = 8,
+             gamma: float = 0.99, lam: float = 0.8, clip: float = 0.2, ent_w: float = 0.01, vf: float = 0.5,
+             lr: float = 2e-4) -> dict:
+    """--learner ctec: C-TeC's PPO (examples/craftax_ctec.py) on one segment. r (B, n_tr): the summed,
+    normalized drives for transitions t -> t + 1. Each minibatch reruns the decoder on its worlds from the
+    segment's start (its carry and the learner's energy rows), with gradients."""
+    B = Zs.shape[0]
+    dones = torch.stack(died).float().T[:, :n_tr]  # (B, n_tr): the step's action ended the life
+    with torch.no_grad():
+        energy.enabled = False  # reading the values: no energy, no state advance
+        h_all = agent.run(Zs, PAs, carry_start)["h"]
+        energy.enabled = True
+        v_all = value_head(h_all.float()).squeeze(-1)  # (B, T)
+        adv = torch.zeros_like(r)
+        run_ = torch.zeros(B, device=r.device)
+        for t in reversed(range(n_tr)):
+            live = 1.0 - dones[:, t]
+            delta = r[:, t] + gamma * v_all[:, t + 1] * live - v_all[:, t]
+            run_ = delta + gamma * lam * live * run_
+            adv[:, t] = run_
+        ret = adv + v_all[:, :n_tr]
+    for g in opt.param_groups[:1] + opt.param_groups[2:]:
+        g["lr"] = lr * frac
+    energy.begin_step(seed=seed, at_rest=False)
+    energy.step_seed = None  # minibatches differ in their worlds: no recompute snapshots
+    energy.set_dose(cost_scale=dose, noise_scale=dose)
+    energy.adapt_rates, energy.trace_sites = False, None
+    per = B // minibatches
+    stats = []
+    for _ in range(epochs):
+        perm = torch.randperm(B, device=r.device)
+        for k in range(minibatches):
+            idx = perm[k * per:(k + 1) * per]
+            energy.states = _rows(start_states, idx, B)
+            o = agent.run(Zs[idx], PAs[idx], None if carry_start is None else carry_start.select(idx))
+            lg = o["logits"][:, :n_tr].float()
+            v = value_head(o["h"][:, :n_tr].float()).squeeze(-1)
+            dist = torch.distributions.Categorical(logits=lg)
+            ratio = (dist.log_prob(acts_t[idx, :n_tr]) - logp_old[idx, :n_tr]).exp()
+            ad = adv[idx]
+            ad = (ad - ad.mean()) / (ad.std() + 1e-8)
+            pg = -torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad).mean()
+            vo = v_all[idx, :n_tr]
+            v_c = vo + (v - vo).clamp(-clip, clip)
+            vl = 0.5 * torch.max((v - ret[idx]).pow(2), (v_c - ret[idx]).pow(2)).mean()
+            ent = dist.entropy().mean()
+            loss = pg + vf * vl - ent_w * ent
+            opt.zero_grad(set_to_none=True)
+            if not bool(torch.isfinite(loss)):
+                continue
+            loss.backward()
+            gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
+            if math.isfinite(gn):
+                opt.step()
+            stats.append((float(pg), float(vl), float(ent), gn))
+    energy.end_step()
+    s = np.mean(stats, 0) if stats else [float("nan")] * 4
+    return {"swap_pg": round(float(s[0]), 4), "swap_v": round(float(s[1]), 4), "swap_entropy": round(float(s[2]), 4),
+            "swap_gn": round(float(s[3]), 3), "swap_lr": lr * frac}
 
 
 def to_tensor(frames: np.ndarray, device) -> torch.Tensor:
@@ -97,6 +169,12 @@ def main() -> None:
                          "it still keeps its states. Pair with --w-health 0 for no energy health at all")
     ap.add_argument("--gamma", type=float, default=0.9)
     ap.add_argument("--ppo-eps", type=float, default=0.2)
+    ap.add_argument("--learner", choices=("agent", "ctec"), default="agent",
+                    help="ctec: C-TeC's PPO in place of ours (examples/craftax_ctec.py's settings): each drive over "
+                         "its running std, summed (no RewardMix); a value head with GAE; 4 epochs x 8 minibatches "
+                         "of whole worlds per segment; entropy 0.01, value 0.5 (clipped), advantages normalized "
+                         "per minibatch; the decoder's lr from 2e-4 annealed to 0 over --segments. No frustration "
+                         "bursts (they read the warm critic's advantages)")
     ap.add_argument("--w-health", type=float, default=1.0)
     ap.add_argument("--w-pred", type=float, default=1.0)
     ap.add_argument("--twitch-rate", type=float, default=10.0)
@@ -132,8 +210,17 @@ def main() -> None:
                   + (list(ctec_heads.parameters()) if ctec_heads is not None else []))
     opt_enc = torch.optim.AdamW(enc_params, lr=a.enc_lr, weight_decay=0.0)
     critic = WarmCritic(spec.width, ["energy"], a.gamma).to(dev)
-    opt_dec = torch.optim.AdamW([{"params": dec_params, "lr": a.lr},
-                                 {"params": list(critic.parameters()), "lr": 1e-3}], weight_decay=0.0)
+    swap = a.learner == "ctec"
+    assert not swap or a.segments, "--learner ctec anneals its lr over --segments"
+    value_head = nn.Linear(spec.width, 1).to(dev)
+    if a.init == "zero":
+        nn.init.zeros_(value_head.weight)
+    nn.init.zeros_(value_head.bias)
+    norms = {d: RunningStd() for d in drives}
+    opt_dec = torch.optim.AdamW([{"params": dec_params, "lr": 2e-4 if swap else a.lr},
+                                 {"params": list(critic.parameters()), "lr": 1e-3}]
+                                + ([{"params": list(value_head.parameters()), "lr": 2e-4}] if swap else []),
+                                weight_decay=0.0)
     selfpred = StatePredictor(spec.width, spec.layers, seed=a.seed).to(dev)
     window = int(round(1.0 / (1.0 - a.gamma)))
     progress = [ProgressMeter(windows=(window,)) for _ in range(B)]
@@ -230,6 +317,7 @@ def main() -> None:
         Zs, PAs = torch.stack(Z, 1), torch.stack(PA, 1)
         acts_t, logp_old = torch.stack(ACT, 1), torch.stack(LOGP, 1).to(dev)
         frames = torch.stack(clip, 1)  # (B, T + 2, 3, H, W): f_{-1}, f_0 .. f_T
+        ls_start = [None if x is None else x.clone() for x in learner_states]  # --learner ctec reruns from here
         energy.states = learner_states
         energy.begin_step(seed=a.seed * 1_000_003 + seg + 500_000_000, at_rest=False)
         energy.set_dose(cost_scale=a.dose, noise_scale=a.dose)
@@ -283,7 +371,10 @@ def main() -> None:
                 per_drive["noop_dev"] = 0.5 * ((targets[:, :-1] - P_0).pow(2) / surp_v.clamp(min=1e-6)).sum((-1, -2))
         loss_pg = torch.zeros((), device=dev)
         adv_t, critic_loss, critic_info = None, None, {}
-        if per_drive and len(per_drive) == len(drives):
+        r_swap = None
+        if swap and per_drive and len(per_drive) == len(drives):  # C-TeC's learner: rewards for the PPO below
+            r_swap = sum(norms[k].scale(v.float()) for k, v in per_drive.items())  # (B, n_tr)
+        elif per_drive and len(per_drive) == len(drives):
             flat = {k: {i: float(v) for i, v in enumerate(t_.reshape(-1).tolist())} for k, t_ in per_drive.items()}
             mixed = mix(flat)
             r = torch.tensor([mixed[i] for i in range(B * n_tr)]).reshape(B, n_tr)
@@ -325,6 +416,12 @@ def main() -> None:
         forced_share = energy.forced_share()
         energy.end_step()
         energy.trace_sites = None
+        swap_info = {}
+        if r_swap is not None:
+            swap_info = ctec_ppo(agent, energy, value_head, opt_dec, dec_params + list(value_head.parameters()),
+                                 Zs, PAs, carry_start, acts_t, logp_old, DIED, r_swap, ls_start,
+                                 frac=max(0.0, 1.0 - seg / a.segments), seed=a.seed * 1_000_003 + seg + 750_000_000,
+                                 dose=a.dose, n_tr=n_tr)
         # frustration: each world's advantage, 10-decision average, while the critic predicts
         beta = float(critic.beta("energy"))
         frustrated = 0
@@ -380,7 +477,8 @@ def main() -> None:
                **{f"reward_{k}": round(float(v.mean()), 4) for k, v in per_drive.items()},
                **({"ctec_loss": round(float(loss_cl), 4), "ctec_acc": round(cl_acc, 4),
                    "ctec_temp": round(float(ctec_heads.log_temp.exp()), 4)} if loss_cl is not None else {}),
-               **{f"critic_{k}": v for k, v in critic_info.get("energy", {}).items()}}
+               **{f"critic_{k}": v for k, v in critic_info.get("energy", {}).items()},
+               **swap_info}
         if seg % a.report_every == 0 or seg == 1:
             row["coverage"] = worlds.report()["mean"]
         log.write(json.dumps(row) + "\n")

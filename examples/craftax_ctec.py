@@ -54,7 +54,11 @@ from torch import nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from sili_quartz.agent.agent import DECISION_S, StatePredictor, decoder_energy  # noqa: E402
+from sili_quartz.energy.controllers import ProgressMeter  # noqa: E402
+from sili_quartz.rl.actor_objective import Dual, EpisodicNovelty, participation_ratio  # noqa: E402
 from sili_quartz.rl.ctec import infonce, sample_futures  # noqa: E402
+from sili_quartz.rl.twitch import Twitch  # noqa: E402
 from sili_quartz.rl.ctec import mc_reward as ctec_mc  # noqa: E402
 from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
 
@@ -65,32 +69,116 @@ def _orth(layer: nn.Linear, gain: float) -> nn.Linear:
     return layer
 
 
-class ActorCriticRNN(nn.Module):
-    def __init__(self, obs_dim: int, n_actions: int, size: int = 512):
+class TimeMajor(nn.Module):
+    """`inner` run batch-major: (T, B, n) in and out, (B, T, n) inside, so an energy site on `inner` scans
+    along time per world."""
+
+    def __init__(self, inner: nn.Module):
         super().__init__()
+        self.inner = inner
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.inner(x.transpose(0, 1)).transpose(0, 1)
+
+
+class ActorCriticRNN(nn.Module):
+    """act: "relu" (as published) or "silu" (energy needs a smooth activation). init: "orthogonal" (as
+    published) or "zero" (every weight 0; needs --energy to move)."""
+
+    def __init__(self, obs_dim: int, n_actions: int, size: int = 512, act: str = "relu", init: str = "orthogonal"):
+        super().__init__()
+        A = nn.ReLU if act == "relu" else nn.SiLU
         self.size = size
         self.emb = _orth(nn.Linear(obs_dim, size), math.sqrt(2))
+        self.emb_act = TimeMajor(A())
         self.gru = nn.GRUCell(size, size)
         nn.init.orthogonal_(self.gru.weight_hh)
         nn.init.xavier_normal_(self.gru.weight_ih)  # flax GRUCell: lecun-normal input, orthogonal recurrent
         nn.init.zeros_(self.gru.bias_ih)
         nn.init.zeros_(self.gru.bias_hh)
-        self.actor = nn.Sequential(_orth(nn.Linear(size, size), 2.0), nn.ReLU(), _orth(nn.Linear(size, size), 2.0),
-                                   nn.ReLU(), _orth(nn.Linear(size, n_actions), 0.01))
-        self.critic = nn.Sequential(_orth(nn.Linear(size, size), 2.0), nn.ReLU(), _orth(nn.Linear(size, size), 2.0),
-                                    nn.ReLU(), _orth(nn.Linear(size, 1), 1.0))
+        self.h_site = nn.Identity()  # the GRU state: an energy site (it feeds the heads and the next step)
+        self.actor = nn.Sequential(_orth(nn.Linear(size, size), 2.0), TimeMajor(A()), _orth(nn.Linear(size, size), 2.0),
+                                   TimeMajor(A()), _orth(nn.Linear(size, n_actions), 0.01))
+        self.critic = nn.Sequential(_orth(nn.Linear(size, size), 2.0), TimeMajor(A()), _orth(nn.Linear(size, size), 2.0),
+                                    TimeMajor(A()), _orth(nn.Linear(size, 1), 1.0))
+        if init == "zero":
+            with torch.no_grad():
+                for p in self.parameters():
+                    p.zero_()
+
+    def energy_sites(self) -> list[tuple[nn.Module, str, int]]:
+        """Each weight's input after the observation: (module, kind, layer) as HybridDecoder.energy_sites()."""
+        return [(self.emb_act.inner, "silu", 0), (self.h_site, "linear", 1),
+                (self.actor[1].inner, "silu", 2), (self.actor[3].inner, "silu", 3),
+                (self.critic[1].inner, "silu", 2), (self.critic[3].inner, "silu", 3)]
 
     def forward(self, obs: torch.Tensor, resets: torch.Tensor, h: torch.Tensor):
         """obs (T, B, D), resets (T, B) bool (a new life starts at this step), h (B, size) ->
         logits (T, B, A), values (T, B), h after, the GRU outputs y (T, B, size)."""
-        x = F.relu(self.emb(obs))
+        x = self.emb_act(self.emb(obs))
         ys = []
         for t in range(x.shape[0]):
             h = torch.where(resets[t, :, None], torch.zeros_like(h), h)
-            h = self.gru(x[t], h)
+            h = self.h_site(self.gru(x[t], h))
             ys.append(h)
         y = torch.stack(ys)
         return self.actor(y), self.critic(y).squeeze(-1), h, y
+
+
+class NextFramePredictor(nn.Module):
+    """--drives noop_dev: predicts a fixed random projection of the next frame from the GRU output and the
+    action (trained in the PPO loss, weight --w-pred, so it shapes the trunk as the agent's predictor does)."""
+
+    def __init__(self, size: int, n_actions: int, obs_dim: int, dim: int = 256, act: str = "relu", seed: int = 0):
+        super().__init__()
+        A = nn.ReLU if act == "relu" else nn.SiLU
+        self.n_actions = n_actions
+        g = torch.Generator().manual_seed(seed + 7)
+        self.register_buffer("proj", torch.randn(obs_dim, dim, generator=g) / obs_dim ** 0.5)
+        self.net = nn.Sequential(nn.Linear(size + n_actions, size), A(), nn.Linear(size, dim))
+
+    def target(self, obs: torch.Tensor) -> torch.Tensor:
+        return obs @ self.proj
+
+    def forward(self, y: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat([y, F.one_hot(act, self.n_actions).float()], -1))
+
+
+class RunningStd:
+    """Running variance of every value seen (batched Welford); scale(x) = x / std."""
+
+    def __init__(self):
+        self.n, self.mean, self.m2 = 0, 0.0, 0.0
+
+    def scale(self, x: torch.Tensor) -> torch.Tensor:
+        k = x.numel()
+        bm, bv = float(x.mean()), float(x.var(unbiased=False))
+        tot = self.n + k
+        d = bm - self.mean
+        self.mean += d * k / tot
+        self.m2 += bv * k + d * d * self.n * k / tot
+        self.n = tot
+        return x / (math.sqrt(self.m2 / self.n) + 1e-8)
+
+
+class _Quiet:
+    """Energy off for a forward that only reads the network (a bootstrap value, a reward): no state advance."""
+
+    def __init__(self, energy):
+        self.energy = energy
+
+    def __enter__(self):
+        if self.energy is not None:
+            self.energy.enabled = False
+
+    def __exit__(self, *exc):
+        if self.energy is not None:
+            self.energy.enabled = True
+
+
+def _rows(states: list, idx: torch.Tensor, n: int) -> list:
+    """Energy states (each (n * width,) world-major, or None) for the worlds idx."""
+    return [None if st is None or st.numel() % n else st.view(n, -1)[idx].reshape(-1).clone() for st in states]
 
 
 def _mlp(d_in: int, hidden: int, layers: int, d_out: int) -> nn.Sequential:
@@ -201,7 +289,31 @@ def main() -> None:
     ap.add_argument("--vf", type=float, default=0.5)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--layer-size", type=int, default=512)
+    # the agent's pieces, each addable to --critic columns (KISS: one per arm)
+    ap.add_argument("--act", choices=("relu", "silu"), default="relu", help="the network's activation")
+    ap.add_argument("--init", choices=("orthogonal", "zero"), default="orthogonal",
+                    help="zero: every actor weight (and the heads) 0; needs --energy")
+    ap.add_argument("--energy", action="store_true",
+                    help="the agent's energy (decoder_energy) at each weight's input after the observation; needs --act silu")
+    ap.add_argument("--dose", type=float, default=0.33, help="--energy: the learner's dose")
+    ap.add_argument("--actor-dose", type=float, default=1.0)
+    ap.add_argument("--wake-base", type=float, default=0.002, help="--energy: the acting dose multiplier")
+    ap.add_argument("--twitch", action="store_true", help="the agent's Twitch on action selection")
+    ap.add_argument("--twitch-rate", type=float, default=10.0)
+    ap.add_argument("--twitch-hold-s", type=float, default=6.0)
+    ap.add_argument("--drives", default="", help="agent drives added to C-TeC's reward, each over its own "
+                    "running std: episodic, progress, noop_dev (with its predictor), energy (needs --energy)")
+    ap.add_argument("--w-pred", type=float, default=1.0, help="noop_dev's predictor loss weight")
+    ap.add_argument("--health", action="store_true", help="the agent's participation-ratio dual on the GRU output")
+    ap.add_argument("--w-health", type=float, default=1.0)
     a = ap.parse_args()
+    drives = [d for d in a.drives.split(",") if d]
+    assert set(drives) <= {"episodic", "progress", "noop_dev", "energy"}, drives
+    assert not a.energy or a.act == "silu", "energy needs a smooth activation (--act silu)"
+    assert a.init == "orthogonal" or a.energy, "a zero-init network needs --energy to move"
+    assert "energy" not in drives or a.energy, "the energy drive needs --energy"
+    pieces = a.energy or a.init != "orthogonal" or a.twitch or drives or a.health or a.act != "relu"
+    assert not pieces or (a.critic == "columns" and not a.uniform_policy), "the pieces go onto --critic columns"
     assert a.worlds % a.minibatches == 0, "worlds split evenly between minibatches"
     a.out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(a.seed)
@@ -210,18 +322,38 @@ def main() -> None:
     worlds = CraftaxWorlds(a.worlds, a.seed, dig_saplings=not a.no_dig)
     n, n_act = a.worlds, worlds.n_actions
     obs_dim = int(np.prod(worlds.frames.shape[1:]))
-    net = ActorCriticRNN(obs_dim, n_act, a.layer_size).to(dev)
+    net = ActorCriticRNN(obs_dim, n_act, a.layer_size, a.act, a.init).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
     merged = a.critic == "columns"
     assert not merged or a.method == "ctec", "--critic columns is C-TeC's critic on the actor's own GRU"
     if merged:
         critic = ColumnHeads(a.layer_size, n_act).to(dev)
+        if a.init == "zero":
+            with torch.no_grad():
+                critic.phi.weight.zero_(), critic.phi.bias.zero_(), critic.psi.weight.zero_(), critic.psi.bias.zero_()
         opt.add_param_group({"params": list(critic.parameters())})
         copt = None
     else:
         critic = (TemporalCritic(obs_dim, n_act) if a.method == "ctec" else FrozenTargetNovelty(obs_dim)).to(dev)
         copt = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=a.crl_lr, eps=1e-5)
     gen = torch.Generator().manual_seed(a.seed)
+    pred = None
+    if "noop_dev" in drives:
+        pred = NextFramePredictor(a.layer_size, n_act, obs_dim, act=a.act, seed=a.seed).to(dev)
+        opt.add_param_group({"params": list(pred.parameters())})
+    energy, actor_states, learner_states, body = None, [], [], set()
+    if a.energy:  # zero-init heads need sites on their outputs: a distance between two zero vectors has no gradient
+        energy = decoder_energy(net, dose=a.dose, extra=[(critic.phi, "head", 4), (critic.psi, "head", 4)])
+        body = {i for i, s_ in enumerate(energy.sites) if s_.kind != "head"}  # the energy drive's sites
+        actor_states, learner_states = [None] * len(energy.sites), [None] * len(energy.sites)
+    twitch = [Twitch([[j] for j in range(n_act)], a.twitch_rate, a.twitch_hold_s, seed=a.seed * 101 + b)
+              for b in range(n)] if a.twitch else []
+    episodic = [EpisodicNovelty() for _ in range(n)] if "episodic" in drives else []
+    selfpred = StatePredictor(a.layer_size, 1, seed=a.seed).to(dev) if "progress" in drives else None
+    progress = [ProgressMeter(windows=(10,)) for _ in range(n)] if "progress" in drives else []
+    dual = Dual(two_sided=True) if a.health else None
+    norms = {d: RunningStd() for d in drives}
+    surp_v, surp_n, decisions = None, 0, 0
     r_count, r_mean, r_m2 = 0, 0.0, 0.0  # running mean / variance of the intrinsic reward (Welford, batched)
     n_updates = max(1, int(a.total_steps) // (a.num_steps * n))
     log = (a.out / "log.jsonl").open("w")
@@ -242,7 +374,15 @@ def main() -> None:
         rs_buf = torch.zeros(T, n, dtype=torch.bool, device=dev)
         h0 = h.clone()
         hist = np.zeros(n_act, np.int64)
-        died_n = 0
+        died_n = forced = blocked = 0
+        if energy is not None:
+            energy.states = actor_states
+            energy.begin_step(seed=a.seed * 1_000_003 + upd, at_rest=False)
+            energy.step_seed = None  # one call per site per step: no recompute snapshots
+            energy.set_dose(cost_scale=a.actor_dose, noise_scale=a.actor_dose)
+            energy.adapt_rates, energy.trace_sites = False, None
+            for s_ in energy.sites:
+                s_.dose_mult = torch.tensor(a.wake_base, device=dev)
         for t in range(T):
             o = obs_now()
             if a.uniform_policy:
@@ -252,7 +392,22 @@ def main() -> None:
                     logits, v, h, y = net(o[None], last_reset[None], h)
                 y_buf[t] = y[0]
                 dist = torch.distributions.Categorical(logits=logits[0])
-                act = dist.sample()
+                if twitch:  # the agent's Twitch: tired actions masked, a fired one taken; logp stays the policy's own
+                    lg_all = logits[0].float().cpu()
+                    act_c = torch.empty(n, dtype=torch.long)
+                    for b in range(n):
+                        lg, take = twitch[b].adjust(lg_all[b].clone())
+                        if take is not None:
+                            act_c[b] = take
+                            twitch[b].took(take)
+                            forced += 1
+                        else:
+                            act_c[b] = int(torch.multinomial(torch.softmax(lg, -1), 1))
+                        blocked += len(twitch[b].blocked)
+                        twitch[b].end_decision({int(act_c[b]): 1.0}, DECISION_S, charge=True, scale=0.0)
+                    act = act_c.to(dev)
+                else:
+                    act = dist.sample()
                 v_buf[t], lp_buf[t] = v[0], dist.log_prob(act)
             out = worlds.step(act.cpu().numpy())
             o_buf[t], a_buf[t], rs_buf[t] = o, act, last_reset
@@ -266,14 +421,21 @@ def main() -> None:
                 rets.append(float(life_ret[i]))
                 life_ret[i] = 0.0
             died_n += int(out["died"].sum())
+            decisions += 1
+        if energy is not None:
+            actor_states = list(energy.states)
+            energy.end_step()
+            for s_ in energy.sites:
+                s_.dose_mult = None
         row = {"update": upd, "steps": int(worlds.coverage[0].steps), "t": round(time.time() - t0, 1),
-               "died": died_n, "game_reward": float(g_buf.sum() / n), "actions": hist.tolist()}
+               "died": died_n, "forced": forced, "blocked": blocked, "game_reward": float(g_buf.sum() / n), "actions": hist.tolist()}
         if not a.uniform_policy:
-            with torch.no_grad():
+            with torch.no_grad(), _Quiet(energy):
                 _, last_v, _, _ = net(obs_now()[None], last_reset[None], h)
             nxt = torch.cat([o_buf[1:], obs_now()[None]])  # the observation each step's action led to
             if a.method == "ctec":
-                raw = mc_reward(critic, y_buf if merged else o_buf, a_buf, d_buf, a.gamma_cl)
+                with _Quiet(energy):
+                        raw = mc_reward(critic, y_buf if merged else o_buf, a_buf, d_buf, a.gamma_cl)
             else:
                 with torch.no_grad():
                     raw = critic.error(nxt)
@@ -285,6 +447,51 @@ def main() -> None:
             r_m2 += bv * k + delta * delta * r_count * k / tot
             r_count = tot
             r_buf = raw / (math.sqrt(r_m2 / r_count) + 1e-8)
+            o_next = nxt  # the observation each step's action led to (for noop_dev's predictor)
+            extra = {}
+            with torch.no_grad(), _Quiet(energy):
+                _, _, _, y_last = net(obs_now()[None], last_reset[None], h)
+            y_all = torch.cat([y_buf, y_last])  # (T + 1, n, size): the state each action led to is y_all[t + 1]
+            if "episodic" in drives:
+                ids = list(range(decisions - T + 1, decisions + 1))
+                extra["episodic"] = torch.tensor([episodic[b](y_all[1:, b], ids) for b in range(n)],
+                                                 device=dev, dtype=torch.float32).T
+            if "progress" in drives:
+                err = selfpred.step(y_all[None, :-1].reshape(1, -1, a.layer_size), y_all[None, 1:].reshape(1, -1, a.layer_size))
+                err = err.reshape(T, n).cpu()
+                prog = torch.zeros(T, n)
+                for b in range(n):
+                    for t in range(T):
+                        progress[b].update(float(err[t, b]))
+                        prog[t, b] = progress[b].progress(10)
+                extra["progress"] = prog.to(dev)
+            if "noop_dev" in drives:
+                with torch.no_grad():
+                    tgt = pred.target(o_next)
+                    res_ = (pred(y_buf, a_buf) - tgt).pow(2).mean((0, 1))
+                    surp_n += 1
+                    alpha = max(1.0 / surp_n, 0.01)
+                    surp_v = res_.clone() if surp_v is None else (1 - alpha) * surp_v + alpha * res_
+                    p0 = pred(y_buf, torch.zeros_like(a_buf))  # action 0 is NOOP
+                    extra["noop_dev"] = (0.5 * ((tgt - p0).pow(2) / surp_v.clamp(min=1e-6)).sum(-1)
+                                         * (1.0 - d_buf)) if surp_n > 2 else torch.zeros_like(r_buf)
+            if "energy" in drives:  # the fall of the energy's setpoint gap, the learner's dose, no gradient
+                saved = list(learner_states)
+                energy.states = list(saved)
+                energy.begin_step(seed=a.seed * 1_000_003 + upd + 250_000_000, at_rest=False)
+                energy.step_seed = None
+                energy.set_dose(cost_scale=a.dose, noise_scale=a.dose)
+                energy.adapt_rates = False
+                energy.trace_sites, energy.trace_mode, energy.trace_rows = body, "setpoint", True
+                energy.trace, energy.trace_signed = {}, {}
+                with torch.no_grad():
+                    net(torch.cat([o_buf, obs_now()[None]]), torch.cat([rs_buf, last_reset[None]]), h0)
+                gap = torch.stack([tr for tr in energy.trace.values() if tr.shape == (T + 1, n)]).mean(0)
+                extra["energy"] = (gap[:-1] - gap[1:]).float()
+                energy.trace_sites = None
+                energy.end_step()
+            for d_, v_ in extra.items():
+                r_buf = r_buf + norms[d_].scale(v_)
             fut = sample_futures(d_buf, a.gamma_cl, gen)
             adv, ret = gae(r_buf, v_buf, d_buf, last_v[0], a.gamma, a.gae_lambda)
             frac = max(0.0, 1.0 - upd / n_updates)
@@ -292,10 +499,20 @@ def main() -> None:
                 g["lr"] = a.lr * frac
             per = n // a.minibatches
             stats = []
-            for _ in range(a.epochs):
+            if energy is not None:
+                start_states = list(learner_states)
+                energy.begin_step(seed=a.seed * 1_000_003 + upd + 500_000_000, at_rest=False)
+                energy.step_seed = None
+                energy.set_dose(cost_scale=a.dose, noise_scale=a.dose)
+            pr_vals = []
+            for epoch in range(a.epochs):
                 perm = torch.randperm(n, device=dev)
                 for k in range(a.minibatches):
                     idx = perm[k * per:(k + 1) * per]
+                    if energy is not None:  # each minibatch starts from its worlds' learner energy
+                        rows = _rows(start_states, idx, n)
+                        energy.states = rows  # every site, heads too: one row per world, carried across rollouts
+                        energy.adapt_rates = epoch == 0
                     logits, v, _, y = net(o_buf[:, idx], rs_buf[:, idx], h0[idx])
                     dist = torch.distributions.Categorical(logits=logits)
                     lp = dist.log_prob(a_buf[:, idx])
@@ -310,8 +527,25 @@ def main() -> None:
                     loss = pg + a.vf * vl - a.ent * ent
                     if merged:  # the contrastive loss trains the actor's own trunk, in the same step
                         yf = y.gather(0, fut[:, idx, None].expand(-1, -1, y.shape[-1]))
-                        cl, cacc = critic.loss(y.flatten(0, 1), a_buf[:, idx].flatten(), yf.flatten(0, 1))
+                        # world by time (B, T, .): an energy site on a head's output scans along time
+                        p_, q_ = critic.encode(y.transpose(0, 1), a_buf[:, idx].T, yf.transpose(0, 1))
+                        cl, cacc = infonce(p_.flatten(0, 1), q_.flatten(0, 1), critic.log_temp)
                         loss = loss + a.w_cl * cl
+                    if pred is not None:
+                        live = (1.0 - d_buf[:, idx])[..., None]
+                        lp_ = ((pred(y, a_buf[:, idx]) - pred.target(o_next[:, idx])).pow(2) * live).mean()
+                        loss = loss + a.w_pred * lp_
+                    if dual is not None:
+                        pr = torch.stack([participation_ratio(y[:, b]) for b in range(y.shape[1])]).mean()
+                        if bool(torch.isfinite(pr)) and float(pr) >= 1.0:
+                            loss = loss + a.w_health * dual.penalty(pr)
+                            pr_vals.append(float(pr))
+                    if energy is not None and epoch == 0:  # the learner's energy carries on from here (after every site ran)
+                        for i, st in enumerate(energy.states):
+                            if st is not None:
+                                if learner_states[i] is None or learner_states[i].numel() != st.numel() * n // len(idx):
+                                    learner_states[i] = torch.zeros(st.numel() * n // len(idx), device=dev)
+                                learner_states[i].view(n, -1)[idx] = st.detach().view(len(idx), -1)
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
                     gn = nn.utils.clip_grad_norm_(net.parameters(), a.max_grad_norm)
@@ -329,6 +563,14 @@ def main() -> None:
                         nn.utils.clip_grad_norm_(critic.parameters(), a.max_grad_norm)
                         copt.step()
                     stats.append((float(pg), float(vl), float(ent), float(gn), float(cl), cacc))
+            if energy is not None:
+                energy.end_step()
+            if dual is not None and pr_vals:
+                dual.update(float(np.mean(pr_vals)))
+                row.update(pr=round(float(np.mean(pr_vals)), 3), lam=round(dual.lam, 4))
+            row.update({f"reward_{k}": float(f"{float(v.mean()):.4g}") for k, v in extra.items()})
+            if energy is not None:
+                row["energy_forced"] = round(energy.forced_share(), 5)
             s = np.mean(stats, 0)
             row.update(loss_pg=round(s[0], 4), loss_v=round(s[1], 4), entropy=round(s[2], 4), grad_norm=round(s[3], 3),
                        crl_loss=float(f"{s[4]:.4g}"), crl_acc=round(s[5], 4), crl_temp=round(float(critic.log_temp.exp()), 4) if a.method == "ctec" else None,
