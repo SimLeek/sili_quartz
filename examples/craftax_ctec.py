@@ -364,6 +364,7 @@ def main() -> None:
     ap.add_argument("--vf", type=float, default=0.5)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--layer-size", type=int, default=512)
+    ap.add_argument("--checkpoint-every", type=int, default=100, help="updates between ckpt.pt saves (0: none)")
     ap.add_argument("--layers", type=int, default=None,
                     help="core depth: GRU layers stacked (default 1) or hybrid decoder layers (default 4); the heads "
                          "read the depth-averaged column")
@@ -452,7 +453,9 @@ def main() -> None:
     r_count, r_mean, r_m2 = 0, 0.0, 0.0  # running mean / variance of the intrinsic reward (Welford, batched)
     n_updates = max(1, int(a.total_steps) // (a.num_steps * n))
     log = (a.out / "log.jsonl").open("w")
-    log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}}) + "\n")
+    n_params = {"policy": sum(p.numel() for p in net.parameters()),
+                "critic": sum(p.numel() for p in critic.parameters())} if not a.uniform_policy else {}
+    log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "params": n_params}) + "\n")
 
     def obs_now() -> torch.Tensor:
         return torch.from_numpy(worlds.frames).to(dev).float().flatten(1) / 255.0
@@ -711,6 +714,8 @@ def main() -> None:
             print(json.dumps({k: row[k] for k in ("update", "steps", "t", "entropy", "intrinsic_raw", "crl_acc",
                                                   "life_game_return", "coverage") if k in row}), flush=True)
         upd += 1
+        if not a.uniform_policy and a.checkpoint_every and upd % a.checkpoint_every == 0:  # a long run survives a crash
+            torch.save({"policy": net.state_dict(), "critic": critic.state_dict(), "update": upd}, a.out / "ckpt.pt")
     if not a.uniform_policy:
         torch.save({"policy": net.state_dict(), "critic": critic.state_dict()}, a.out / "final.pt")
     rep = worlds.report()
