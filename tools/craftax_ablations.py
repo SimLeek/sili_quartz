@@ -83,6 +83,14 @@ SCALE_COLS = {
 # agent_lecun: the full agent (as full_lecun in the first matrix) after the progress drive's random projection
 # was removed (2026-12-25), all 5 seeds here
 PLUS_AGENT = {"agent_ctec_learner": "--init lecun --learner ctec", "agent_lecun": "--init lecun"}
+# --matrix tonic: the escape pieces from our own proofs (bend_proofs/escape_drive, empowered_escape), as the
+# Minecraft actor that won had them: Twitch with the tonic floor; floor + frustration + the effect reward
+TONIC_COLS = {"cols_tonic": "--twitch --tonic", "cols_tfn": "--twitch --tonic --frustration --drives noop_dev"}
+TONIC_AGENT = {"agent_tonic": "--init lecun --tonic"}
+# --matrix long: GRU vs the hybrid at 1024 frames of context, 10M steps, plateaus fitted (tools/learning_curves.py)
+LONG_COLS = {"long_gru": "", "long_gru_no_reset": "--no-reset",
+             "long_hybrid_ctx1024": "--core hybrid --context 16",
+             "long_hybrid_ctx1024_ebptt": "--core hybrid --context 16 --ebptt"}
 NOVELTY = {"frozen_target": "--method frozen_target", "jepa_target": "--method jepa_target",
            "jepa_vicreg_target": "--method jepa_vicreg_target"}
 CONTROL = {
@@ -101,7 +109,7 @@ def main() -> None:
     ap.add_argument("--runner", type=Path, default=Path(__file__).resolve().parent / "run_queue.py")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--seeds", default="0,1,2")
-    ap.add_argument("--matrix", choices=("first", "plus", "scale", "novelty"), default="first")
+    ap.add_argument("--matrix", choices=("first", "plus", "scale", "novelty", "tonic", "long"), default="first")
     ap.add_argument("--only", default="", help="comma list: submit only these arms")
     ap.add_argument("--skip", default="", help="name:seed,... already run elsewhere")
     ap.add_argument("--order0", type=float, default=1000)
@@ -114,10 +122,10 @@ def main() -> None:
     skip = {tuple(x.split(":")) for x in a.skip.split(",") if x}
     py = f"env nice -n 19 {a.python}"
     jobs = []
-    cols = {"plus": PLUS_COLS, "scale": SCALE_COLS}.get(a.matrix)
+    cols = {"plus": PLUS_COLS, "scale": SCALE_COLS, "tonic": TONIC_COLS, "long": LONG_COLS}.get(a.matrix)
     control = {k: f"--critic columns {v}".strip() for k, v in cols.items()} if cols else (
         NOVELTY if a.matrix == "novelty" else CONTROL)
-    agent = {"plus": PLUS_AGENT, "scale": {}, "novelty": {}}.get(a.matrix, AGENT)
+    agent = {"plus": PLUS_AGENT, "scale": {}, "novelty": {}, "tonic": TONIC_AGENT, "long": {}}.get(a.matrix, AGENT)
     if a.only:
         keep = set(a.only.split(","))
         control = {k: v for k, v in control.items() if k in keep}
@@ -127,13 +135,17 @@ def main() -> None:
         for name, args in control.items():
             k += 1
             run = out / f"{name}_s{seed}"
-            cmd = f"{py} examples/craftax_ctec.py {args} {a.extra} --seed {seed} --total-steps 1e6 --out {run} > {run}.out 2>&1"
+            steps = "1e7" if a.matrix == "long" else "1e6"
+            cmd = f"{py} examples/craftax_ctec.py {args} {a.extra} --seed {seed} --total-steps {steps} --out {run} > {run}.out 2>&1"
             if name == "uniform_policy":
                 jobs.append((name, seed, k, "", 0.0, 1.0, cmd.replace(" > ", " --device cpu > ", 1)))
             else:
                 cmd = cmd.replace(" > ", " --device cuda:0 > ", 1)
                 mem = a.control_mem + (0.5 if "--energy" in args else 0.0) + (4.0 if "4096" in args else 0.0)
-                jobs.append((name, seed, k, "2060,P40", mem, 2.0,
+                gpus = "2060,P40,1660,1080"
+                if "--context 16" in args:  # 1024 frames: 4-8 GiB
+                    mem, gpus = (9.0, "P40") if "--ebptt" in args else (5.0, "P40,1080")
+                jobs.append((name, seed, k, gpus, mem, 2.0,
                              f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {cmd}"))
         for name, args in agent.items():
             k += 1
