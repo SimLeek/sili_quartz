@@ -213,7 +213,9 @@ def stop_job(j: dict) -> None:
     if j.get("host"):
         h = HOSTS.get(j["host"])
         if h:
-            _ssh(h, f"pkill -TERM -s {j['rpid']} 2>/dev/null; kill -TERM -- -{j['rpid']} 2>/dev/null; true")
+            # the whole tree: gpu_guard puts the workload in a session of its own, which a group kill misses
+            _ssh(h, "kill_tree(){ for c in $(pgrep -P $1); do kill_tree $c; done; kill -TERM $1 2>/dev/null; }; "
+                    f"kill_tree {j['rpid']}; true")
         return
     for p in [j["pid"]] + descendants(j["pid"]):
         try:
