@@ -127,3 +127,27 @@ def test_packed_jobs_respect_free_memory_and_exclusive_jobs():
     got = {j["id"]: j["gpu"] for j in rq.next_jobs({"jobs": jobs}, caps, 14, table)}
     # the 2060 is held by an exclusive job; the P40 has 3 GiB free: p (2 + 0.5) fits, then q no longer does
     assert got == {"p": "P40"}
+
+
+def test_remote_host_packing_ram_floor_and_paths(monkeypatch):
+    import tools.run_queue as rq
+
+    monkeypatch.setattr(rq, "HOSTS", {"ai0": {"ssh": "u@h", "key": "k", "home": "/home/Bee", "root": "/r/bee",
+                                              "python": "/r/py", "gpus": {"1080": 7.0}, "cpu_slots": 4,
+                                              "ram_free_gib": 4}})
+    ram = {"v": 10.0}
+    monkeypatch.setattr(rq, "remote_ram", lambda name: ram["v"])
+    q = {"jobs": [{"id": f"J{i}", "order": i, "status": "pending", "cmd": "x", "gpu_any": ["P40", "1080"],
+                   "mem": 2.0, "cpu": 2.0, "ram": 3.0} for i in range(4)]}
+    table = {"1080": (0, 7.5)}  # no local P40 in the table: only the remote GPU can take them
+    out = rq.next_jobs(q, {"P40": 22.0}, 14, table)
+    # remote CPU slots (4) hold two 2-slot jobs; RAM 10 - 3 - 3 = 4 >= the 4 GiB floor, a third would break it
+    assert [j["id"] for j in out] == ["J0", "J1"] and all(j["gpu"] == "1080" for j in out)
+    ram["v"] = 6.5  # 6.5 - 3 < 4: nothing starts there
+    for j in q["jobs"]:
+        j.pop("gpu", None)
+    assert rq.next_jobs(q, {"P40": 22.0}, 14, table) == []
+    h = rq.HOSTS["ai0"]
+    cmd = f"bash tools/gpu_guard.sh -- {rq.sys.executable} run.py --out /home/Bee/results_data/x > /home/Bee/results_data/x.out"
+    assert rq.remap(h, cmd) == "bash tools/gpu_guard.sh -- /r/py run.py --out /r/bee/results_data/x > /r/bee/results_data/x.out"
+    assert rq.host_of("1080") == "ai0" and rq.host_of("P40") is None

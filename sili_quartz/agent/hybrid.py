@@ -76,8 +76,12 @@ class _LayerView:
 class Carry:
     """Gated DeltaNet states in (from the last segment, or None) and out (after this forward)."""
 
-    def __init__(self, n_layers: int, conv: list | None = None, rec: list | None = None):
+    def __init__(self, n_layers: int, conv: list | None = None, rec: list | None = None, kv: dict | None = None,
+                 pos0: int = 0):
+        """kv: attention keys and values kept across calls (acting step by step over a long window; None: each
+        call sees its own tokens only). pos0: tokens already fed (the rotary positions continue from there)."""
         self.n = n_layers
+        self.kv, self.pos0, self.n_tokens = kv, pos0, 0
         self.conv_in = list(conv) if conv is not None else [None] * n_layers
         self.rec_in = list(rec) if rec is not None else [None] * n_layers
         self.conv_out = list(self.conv_in)
@@ -100,16 +104,31 @@ class Carry:
         return recurrent_states
 
     def update(self, key_states: Tensor, value_states: Tensor, layer_idx: int, *_a, **_kw):
-        return key_states, value_states  # attention: this forward's tokens only
+        if self.kv is None:
+            return key_states, value_states  # attention: this forward's tokens only
+        prev = self.kv.get(layer_idx)
+        if prev is not None:
+            key_states = torch.cat([prev[0], key_states], -2)
+            value_states = torch.cat([prev[1], value_states], -2)
+        self.kv[layer_idx] = (key_states, value_states)
+        return key_states, value_states
 
     def next(self) -> "Carry":
         """The carry for the next segment: this forward's final states, detached."""
         det = lambda xs: [None if x is None else x.detach() for x in xs]  # noqa: E731
         return Carry(self.n, det(self.conv_out), det(self.rec_out))
 
+    def cont(self) -> "Carry":
+        """next(), keeping the attention cache and positions: the next call continues this one's window."""
+        c = self.next()
+        c.kv = None if self.kv is None else {i: (k.detach(), v.detach()) for i, (k, v) in self.kv.items()}
+        c.pos0 = self.pos0 + self.n_tokens
+        return c
+
     def select(self, rows: Tensor) -> "Carry":
         pick = lambda xs: [None if x is None else x[rows] for x in xs]  # noqa: E731
-        return Carry(self.n, pick(self.conv_in), pick(self.rec_in))
+        kv = None if self.kv is None else {i: (k[rows], v[rows]) for i, (k, v) in self.kv.items()}
+        return Carry(self.n, pick(self.conv_in), pick(self.rec_in), kv, self.pos0)
 
 
 def hybrid_config(width: int = 256, layers: int = 4, heads: int = 4, kv_heads: int = 2, mlp: int = 768,
@@ -192,8 +211,10 @@ class HybridDecoder(nn.Module):
 
     def forward(self, x: Tensor, carry: Carry | None = None) -> tuple[Tensor, list[Tensor], Carry]:
         b, l, _ = x.shape
-        c = Carry(len(self.layers)) if carry is None else Carry(len(self.layers), carry.conv_in, carry.rec_in)
-        pos = torch.arange(l, device=x.device)[None].expand(b, l)
+        c = Carry(len(self.layers)) if carry is None else Carry(len(self.layers), carry.conv_in, carry.rec_in,
+                                                                carry.kv, carry.pos0)
+        c.n_tokens = l
+        pos = torch.arange(c.pos0, c.pos0 + l, device=x.device)[None].expand(b, l)
         pe = self.rotary(x, pos[None].expand(3, b, l))  # Qwen3.5's 3-axis (mrope) positions, all on one axis
         outs = []
         with torch_gated_delta(x.device.type == "cpu"):

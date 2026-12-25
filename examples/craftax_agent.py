@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -37,7 +38,7 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sili_quartz.agent.agent import DECISION_S, Agent, AgentSpec, StatePredictor, participation_ratio_np  # noqa: E402
-from sili_quartz.energy.controllers import ProgressMeter  # noqa: E402
+from sili_quartz.energy.controllers import ENGAGEMENT_NEUTRAL, ProgressMeter, engagement  # noqa: E402
 from sili_quartz.rl.actor_objective import Dual, EpisodicNovelty, RewardMix, participation_ratio  # noqa: E402
 from sili_quartz.rl.critic import WarmCritic  # noqa: E402
 from sili_quartz.rl.ctec import infonce, sample_futures  # noqa: E402
@@ -180,6 +181,11 @@ def main() -> None:
     ap.add_argument("--w-pred", type=float, default=1.0)
     ap.add_argument("--twitch-rate", type=float, default=10.0)
     ap.add_argument("--no-twitch", action="store_true", help="no Twitch: actions are the policy's own samples")
+    ap.add_argument("--tonic", action="store_true",
+                    help="the tonic floor (bend_proofs/escape_drive; the Minecraft actor's --tonic, LC tonic mode): "
+                         "each world's twitch drive and energy wake get (E0 - engagement) / E0 in [0, 1], engagement "
+                         "from the self-predictor's learning progress over 10 and 100 decisions, so twitches never stop "
+                         "while nothing is learned (frustration bursts alone fade: a stuck agent can stay stuck)")
     ap.add_argument("--twitch-hold-s", type=float, default=6.0)
     ap.add_argument("--novelty-layer", type=int, default=2)
     ap.add_argument("--report-every", type=int, default=10, help="segments between coverage reports")
@@ -242,6 +248,8 @@ def main() -> None:
     selfpred = StatePredictor(spec.width, spec.layers, seed=a.seed).to(dev)
     window = int(round(1.0 / (1.0 - a.gamma)))
     progress = [ProgressMeter(windows=(window,)) for _ in range(B)]
+    lc_meters = [ProgressMeter(windows=(10, 100)) for _ in range(B)] if a.tonic else []
+    tonic = np.zeros(B)  # each world's tonic level, set after each segment
     episodic = [EpisodicNovelty() for _ in range(B)]
     mix, dual = RewardMix(), Dual(two_sided=True)
     bursts = [FrustrationBursts() for _ in range(B)]
@@ -258,7 +266,7 @@ def main() -> None:
     surp_v, surp_n = None, 0
 
     shown = None
-    if not a.silent:
+    if not a.silent or os.environ.get("QUEUE_SHOW") == "1":  # the runner turns it on per host (run --hosts env)
         from displayarray import StreamDisplay  # moderngl branch
         try:
             shown = StreamDisplay(a.out.name, shared=True)
@@ -283,7 +291,7 @@ def main() -> None:
         energy.states = actor_states
         energy.begin_step(seed=a.seed * 1_000_003 + seg, at_rest=False)
         energy.set_dose(cost_scale=a.actor_dose, noise_scale=a.actor_dose)
-        dm = torch.tensor(a.wake_base + frust_level, dtype=torch.float32, device=dev)
+        dm = torch.tensor(a.wake_base + frust_level + tonic, dtype=torch.float32, device=dev)
         for s_ in energy.sites:
             s_.dose_mult = dm
         energy.adapt_rates = False
@@ -312,7 +320,8 @@ def main() -> None:
                 else:
                     acts[b] = int(torch.multinomial(torch.softmax(lg, -1), 1, generator=None))
                 blocked += len(twitch[b].blocked)
-                twitch[b].end_decision({int(acts[b]): 1.0}, DECISION_S, charge=True, scale=float(frust_level[b]))
+                twitch[b].end_decision({int(acts[b]): 1.0}, DECISION_S, charge=True,
+                                       scale=float(frust_level[b] + tonic[b]))
             LOGP.append(logp_all.gather(1, acts[:, None])[:, 0])  # the policy's own log-prob, twitched or not
             ACT.append(acts.to(dev))
             res = worlds.step(acts.numpy())
@@ -357,10 +366,19 @@ def main() -> None:
             reps = out["frame_layers"][a.novelty_layer].detach()  # (B, T, w)
             nov = [episodic[b](reps[b, 1:], list(range(decisions - T + 1, decisions))) for b in range(B)]
             per_drive["episodic"] = torch.tensor(nov, device=dev, dtype=torch.float32)
-        if "progress" in drives:
+        err = None
+        if "progress" in drives or a.tonic:  # one self-predictor step per segment, shared
             ql = out["q_layers"].detach()
             err = selfpred.step(ql[:, :, :-1].reshape(ql.shape[0], -1, ql.shape[-1]),
                                 ql[:, :, 1:].reshape(ql.shape[0], -1, ql.shape[-1])).reshape(B, n_tr)
+        if a.tonic:  # LC tonic mode per world, held through the next segment
+            for b in range(B):
+                for t in range(n_tr):
+                    lc_meters[b].update(float(err[b, t]))
+                u_long = lc_meters[b].utility(100)
+                eng = engagement(lc_meters[b].utility(10) - u_long * (10 / 100) ** 1.5, u_long)
+                tonic[b] = min(1.0, max(0.0, (ENGAGEMENT_NEUTRAL - eng) / ENGAGEMENT_NEUTRAL))
+        if "progress" in drives:
             prog = torch.zeros(B, n_tr)
             for b in range(B):
                 for t in range(n_tr):
@@ -493,6 +511,7 @@ def main() -> None:
                "energy_kl": None if e_kl is None else round(float(e_kl), 4),
                "gpu_gib": round(torch.cuda.max_memory_allocated(dev) / 2**30, 2) if dev.type == "cuda" else 0,
                "frustrated": frustrated, "frust_level": round(float(frust_level.mean()), 4), "beta": round(beta, 4),
+               "tonic": round(float(tonic.mean()), 4),
                **{f"reward_{k}": round(float(v.mean()), 4) for k, v in per_drive.items()},
                **({"ctec_loss": round(float(loss_cl), 4), "ctec_acc": round(cl_acc, 4),
                    "ctec_temp": round(float(ctec_heads.log_temp.exp()), 4)} if loss_cl is not None else {}),

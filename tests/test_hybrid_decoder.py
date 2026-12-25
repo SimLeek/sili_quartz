@@ -100,3 +100,21 @@ def test_a_dropped_carry_is_freed_without_a_gc_pass():
         assert all(s.untyped_storage().nbytes() == s.numel() * s.element_size() for s in nxt.conv_in if s is not None)
     finally:
         gc.enable()
+
+
+def test_cached_steps_match_one_forward():
+    # acting step by step with the attention cache (and the recurrent carry) gives the outputs of one forward
+    from sili_quartz.agent.hybrid import Carry
+
+    dec = _dec(full_every=2, layers=4)  # attention in layers 1 and 3
+    x = torch.randn(2, 14, 64, dtype=torch.float64)
+    whole, _, _ = dec(x)
+    c = Carry(len(dec.layers), kv={})
+    outs = []
+    h, _, c = dec(x[:, :6], c)  # a prefix in one call, then one token at a time
+    outs.append(h)
+    for t in range(6, 14):
+        h, _, c = dec(x[:, t:t + 1], c.cont())
+        outs.append(h)
+    stepped = torch.cat(outs, 1)
+    assert torch.allclose(whole, stepped, atol=1e-5), float((whole - stepped).abs().max())

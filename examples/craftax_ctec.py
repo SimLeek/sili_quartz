@@ -41,8 +41,10 @@ there is no time limit, DO digs up saplings, and a respawn clears hostile mobs (
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -55,10 +57,11 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sili_quartz.agent.agent import DECISION_S, StatePredictor, decoder_energy  # noqa: E402
-from sili_quartz.energy.controllers import ProgressMeter  # noqa: E402
+from sili_quartz.energy.controllers import ENGAGEMENT_NEUTRAL, ProgressMeter, engagement  # noqa: E402
+from sili_quartz.agent.hybrid import Carry  # noqa: E402
 from sili_quartz.rl.actor_objective import Dual, EpisodicNovelty, participation_ratio  # noqa: E402
 from sili_quartz.rl.ctec import infonce, sample_futures  # noqa: E402
-from sili_quartz.rl.twitch import Twitch  # noqa: E402
+from sili_quartz.rl.twitch import FrustrationBursts, Twitch  # noqa: E402
 from sili_quartz.rl.ctec import mc_reward as ctec_mc  # noqa: E402
 from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
 from sili_quartz.worlds.trap import TrappedWorlds  # noqa: E402
@@ -185,14 +188,15 @@ class HybridActorCritic(nn.Module):
                 (self.actor[1].inner, "silu", n), (self.actor[3].inner, "silu", n),
                 (self.critic[1].inner, "silu", n), (self.critic[3].inner, "silu", n)]
 
-    def forward(self, obs: torch.Tensor, resets: torch.Tensor, carry):
+    def forward(self, obs: torch.Tensor, resets: torch.Tensor, carry, keep_cache: bool = False):
         """obs (T, B, D) from the carry (None: fresh) -> logits (T, B, A), values (T, B), the carry after (detached:
-        the next rollout's start), the column y (T, B, size)."""
+        the next rollout's start; keep_cache: with the attention cache, to continue the window step by step),
+        the column y (T, B, size)."""
         x = self.emb_act(self.emb(obs)).transpose(0, 1)  # (B, T, size)
         top, outs, c = self.decoder(x, carry)
         top = top.transpose(0, 1)
         y = torch.stack(outs).mean(0).transpose(0, 1)
-        return self.actor(top), self.critic(top).squeeze(-1), c.next(), y
+        return self.actor(top), self.critic(top).squeeze(-1), (c.cont() if keep_cache else c.next()), y
 
 
 class NextFramePredictor(nn.Module):
@@ -380,6 +384,9 @@ def main() -> None:
                     help="all worlds' steps: the run stops there (or at --seconds) and the lr anneals over them")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--no-dig", action="store_true")
+    ap.add_argument("--show", action="store_true",
+                    help="every world's screen in one displayarray window (also when QUEUE_SHOW=1, set per host)")
+    ap.add_argument("--show-every", type=int, default=4, help="steps between frames shown")
     ap.add_argument("--trap-every", type=int, default=0,
                     help="a chat trap (sili_quartz/worlds/trap.py) about every N decisions per world (0: none)")
     ap.add_argument("--trap-timeout", type=int, default=1000)
@@ -402,6 +409,12 @@ def main() -> None:
                          "read the depth-averaged column")
     ap.add_argument("--core", choices=("gru", "hybrid"), default="gru",
                     help="hybrid: sili_quartz's Qwen3.5-style decoder (3 Gated DeltaNet : 1 attention) for the GRU")
+    ap.add_argument("--context", type=int, default=1,
+                    help="--core hybrid: attention also sees the last context - 1 rollouts (64 frames each) before "
+                         "the current one; the carry starts at the window's start, losses on the current rollout")
+    ap.add_argument("--ebptt", action="store_true",
+                    help="--core hybrid: e-BPTT credit across the detached window start (models/gdn_ebptt.py): the "
+                         "Gated DeltaNet states' gradient routed into in_proj_qkv through traces of earlier writes")
     ap.add_argument("--no-reset", action="store_true",
                     help="the GRU keeps its state across deaths (as the hybrid core always does)")
     # the agent's pieces, each addable to --critic columns (KISS: one per arm)
@@ -416,6 +429,14 @@ def main() -> None:
     ap.add_argument("--twitch", action="store_true", help="the agent's Twitch on action selection")
     ap.add_argument("--twitch-rate", type=float, default=10.0)
     ap.add_argument("--twitch-hold-s", type=float, default=6.0)
+    ap.add_argument("--tonic", action="store_true",
+                    help="with --twitch: the tonic floor (bend_proofs/escape_drive; LC tonic mode, Aston-Jones & Cohen "
+                         "2005, as the Minecraft actor's --tonic): each world's twitch drive gets (E0 - engagement) / E0 "
+                         "in [0, 1], engagement from a self-predictor's learning progress over 10 and 100 steps, so "
+                         "twitches never stop while nothing is learned")
+    ap.add_argument("--frustration", action="store_true",
+                    help="with --twitch: frustration bursts (rl/twitch.FrustrationBursts) when the critic predicts "
+                         "(explained variance > 0.5) and a world's 10-step average normalized advantage < -0.69")
     ap.add_argument("--drives", default="", help="agent drives added to C-TeC's reward, each over its own "
                     "running std: episodic, progress, noop_dev (with its predictor), energy (needs --energy)")
     ap.add_argument("--w-pred", type=float, default=1.0, help="noop_dev's predictor loss weight")
@@ -429,8 +450,12 @@ def main() -> None:
     assert not a.energy or a.act == "silu", "energy needs a smooth activation (--act silu)"
     assert a.init == "orthogonal" or a.energy, "a zero-init network needs --energy to move"
     assert "energy" not in drives or a.energy, "the energy drive needs --energy"
-    pieces = a.energy or a.init != "orthogonal" or a.twitch or drives or a.health or a.act != "relu"
+    pieces = (a.energy or a.init != "orthogonal" or a.twitch or drives or a.health or a.act != "relu" or a.tonic
+              or a.frustration)
     assert not pieces or (a.critic == "columns" and not a.uniform_policy), "the pieces go onto --critic columns"
+    assert a.context == 1 or (a.core == "hybrid" and not a.energy), "--context: the hybrid core, without --energy"
+    assert not a.ebptt or (a.core == "hybrid" and not a.energy), "--ebptt: the hybrid core, without --energy"
+    assert a.twitch or not (a.tonic or a.frustration), "--tonic / --frustration drive Twitch: add --twitch"
     assert a.worlds % a.minibatches == 0, "worlds split evenly between minibatches"
     a.out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(a.seed)
@@ -486,7 +511,11 @@ def main() -> None:
     twitch = [Twitch([[j] for j in range(n_act)], a.twitch_rate, a.twitch_hold_s, seed=a.seed * 101 + b)
               for b in range(n)] if a.twitch else []
     episodic = [EpisodicNovelty() for _ in range(n)] if "episodic" in drives else []
-    selfpred = StatePredictor(a.layer_size, 1, seed=a.seed).to(dev) if "progress" in drives else None
+    selfpred = StatePredictor(a.layer_size, 1, seed=a.seed).to(dev) if ("progress" in drives or a.tonic) else None
+    lc_meters = [ProgressMeter(windows=(10, 100)) for _ in range(n)] if a.tonic else []
+    tonic = np.zeros(n)  # each world's tonic level, set after each rollout
+    bursts = [FrustrationBursts() for _ in range(n)] if a.frustration else []
+    frust_level, frust_ema = np.zeros(n), [None] * n
     progress = [ProgressMeter(windows=(10,)) for _ in range(n)] if "progress" in drives else []
     dual = Dual(two_sided=True) if a.health else None
     norms = {d: RunningStd() for d in drives}
@@ -501,8 +530,21 @@ def main() -> None:
     def obs_now() -> torch.Tensor:
         return torch.from_numpy(worlds.frames).to(dev).float().flatten(1) / 255.0
 
+    shown = None
+    if a.show or os.environ.get("QUEUE_SHOW") == "1":
+        from displayarray import StreamDisplay  # moderngl branch
+
+        from sili_quartz.worlds.tiles import tile
+        try:
+            shown = StreamDisplay(a.out.name, shared=True)
+        except TypeError:
+            shown = StreamDisplay(a.out.name)
     h = None if a.core == "hybrid" else torch.zeros(n, a.layer_size * a.layers, device=dev)
-    prefix = a.core == "hybrid"  # acting reruns the rollout so far (attention sees what the learner will)
+    prefix = a.core == "hybrid"  # the hybrid acts on a cached window (attention sees what the learner will)
+    ctx_hist: list = []  # --context: the last context - 1 rollouts' frames (uint8), start carries and traces
+    if a.ebptt:
+        from sili_quartz.models import gdn_ebptt as EB
+    trc = EB.GDNTraces() if a.ebptt else None  # e-BPTT traces at the current rollout's start (h0)
     last_reset = torch.ones(n, dtype=torch.bool, device=dev)  # a life starts at the first step
     t0, upd, life_ret, rets = time.time(), 0, np.zeros(n), []
     while (not a.seconds or time.time() - t0 < a.seconds) and worlds.coverage[0].steps * n < a.total_steps:
@@ -517,26 +559,43 @@ def main() -> None:
         mask_buf = torch.zeros(T, n, n_act, dtype=torch.bool, device=dev) if twitch else None
         forced_buf = torch.zeros(T, n, dtype=torch.bool, device=dev) if twitch else None
         h0 = h.clone() if torch.is_tensor(h) else h
+        if prefix and ctx_hist:  # --context: the window starts at the oldest kept rollout, its frames a prefix
+            wc, pre, wtr = ctx_hist[0][1], torch.cat([e[0] for e in ctx_hist]).float() / 255.0, ctx_hist[0][2]
+        else:
+            wc, pre, wtr = h0, None, trc
+        recs = None
+        cc = None
+        P = 0 if pre is None else pre.shape[0]
+
+        def window(x, idx=None):
+            """The hybrid's input: the kept rollouts' frames (for the worlds idx), then x."""
+            return x if pre is None else torch.cat([pre if idx is None else pre[:, idx], x])
         hist = np.zeros(n_act, np.int64)
         died_n = forced = blocked = 0
         if energy is not None:
             energy.states = actor_states
             energy.begin_step(seed=a.seed * 1_000_003 + upd, at_rest=False)
-            if not prefix:  # the GRU calls its sites once per step; the hybrid replays the rollout (snapshots)
-                energy.step_seed = None
+            energy.step_seed = None  # each site sees one step per call (the hybrid acts on a cached window)
             energy.set_dose(cost_scale=a.actor_dose, noise_scale=a.actor_dose)
             energy.adapt_rates, energy.trace_sites = False, None
             for s_ in energy.sites:
                 s_.dose_mult = torch.tensor(a.wake_base, device=dev)
+        rec_ctx = EB.record(net.decoder) if (prefix and a.ebptt) else contextlib.nullcontext()
+        recs = rec_ctx.__enter__()  # e-BPTT: the window's writes over the rollout's calls (prefix included)
         for t in range(T):
             o = obs_now()
             if a.uniform_policy:
                 act = torch.from_numpy(rng.integers(0, n_act, n)).to(dev)
             else:
                 with torch.no_grad():
-                    if prefix:
+                    if prefix:  # the window's prefix and the first frame in one call, then a frame a call (cached)
                         o_buf[t] = o
-                        lg_, v_, h, y_ = net(o_buf[:t + 1], rs_buf[:t + 1] | last_reset[None], h0)
+                        if t == 0:
+                            cc = Carry(len(net.decoder.layers), None if wc is None else wc.conv_in,
+                                       None if wc is None else wc.rec_in, kv={})
+                            lg_, v_, cc, y_ = net(window(o_buf[:1]), None, cc, keep_cache=True)
+                        else:
+                            lg_, v_, cc, y_ = net(o_buf[t:t + 1], None, cc, keep_cache=True)
                         logits, v, y = lg_[-1:], v_[-1:], y_[-1:]
                     else:
                         logits, v, h, y = net(o[None], last_reset[None] & ~torch.tensor(a.no_reset, device=dev), h)
@@ -557,7 +616,8 @@ def main() -> None:
                         else:
                             act_c[b] = int(torch.multinomial(torch.softmax(lg, -1), 1))
                         blocked += len(twitch[b].blocked)
-                        twitch[b].end_decision({int(act_c[b]): 1.0}, DECISION_S, charge=True, scale=0.0)
+                        twitch[b].end_decision({int(act_c[b]): 1.0}, DECISION_S, charge=True,
+                                               scale=float(frust_level[b] + tonic[b]))
                     act = act_c.to(dev)
                     mask_buf[t] = ~torch.isfinite(masked).to(dev)
                     dist = torch.distributions.Categorical(logits=logits[0].masked_fill(mask_buf[t], -1e9))
@@ -565,6 +625,11 @@ def main() -> None:
                     act = dist.sample()
                 v_buf[t], lp_buf[t] = v[0], dist.log_prob(act)
             out = worlds.step(act.cpu().numpy())
+            if shown is not None and t % a.show_every == 0:
+                if shown.exited():
+                    shown = None
+                else:
+                    shown.send([tile(out["frames"], 2)])
             o_buf[t], a_buf[t], rs_buf[t] = o, act, last_reset
             g_buf[t] = torch.from_numpy(out["reward"]).to(dev)  # the game's reward: logged, never trained on
             d = torch.from_numpy(out["died"]).to(dev)
@@ -577,6 +642,10 @@ def main() -> None:
                 life_ret[i] = 0.0
             died_n += int(out["died"].sum())
             decisions += 1
+        rec_ctx.__exit__(None, None, None)
+        if prefix:  # the carry after the rollout, without the cache: the next rollout's start
+            h = Carry(len(net.decoder.layers), cc.conv_in, cc.rec_in)
+            boot = None
         if energy is not None:
             actor_states = list(energy.states)
             energy.end_step()
@@ -586,9 +655,9 @@ def main() -> None:
                "died": died_n, "forced": forced, "blocked": blocked, "game_reward": float(g_buf.sum() / n), "actions": hist.tolist()}
         if not a.uniform_policy:
             with torch.no_grad(), _Quiet(energy):
-                if prefix:
-                    _, lv_, _, _ = net(torch.cat([o_buf, obs_now()[None]]), torch.cat([rs_buf, last_reset[None]]), h0)
-                    last_v = lv_[-1:]
+                if prefix:  # one more cached step: the bootstrap value and the last column
+                    boot = net(obs_now()[None], None, cc, keep_cache=True)
+                    last_v = boot[1][-1:]
                 else:
                     _, last_v, _, _ = net(obs_now()[None], last_reset[None], h)
             nxt = torch.cat([o_buf[1:], obs_now()[None]])  # the observation each step's action led to
@@ -610,8 +679,7 @@ def main() -> None:
             extra = {}
             with torch.no_grad(), _Quiet(energy):
                 if prefix:
-                    _, _, _, yl_ = net(torch.cat([o_buf, obs_now()[None]]), torch.cat([rs_buf, last_reset[None]]), h0)
-                    y_last = yl_[-1:]
+                    y_last = boot[3][-1:]
                 else:
                     _, _, _, y_last = net(obs_now()[None], last_reset[None], h)
             y_all = torch.cat([y_buf, y_last])  # (T + 1, n, size): the state each action led to is y_all[t + 1]
@@ -619,9 +687,19 @@ def main() -> None:
                 ids = list(range(decisions - T + 1, decisions + 1))
                 extra["episodic"] = torch.tensor([episodic[b](y_all[1:, b], ids) for b in range(n)],
                                                  device=dev, dtype=torch.float32).T
+            sp_err = None
+            if selfpred is not None:  # one self-predictor step per rollout, shared by progress and the tonic floor
+                sp_err = selfpred.step(y_all[None, :-1].reshape(1, -1, a.layer_size),
+                                       y_all[None, 1:].reshape(1, -1, a.layer_size)).reshape(T, n).cpu()
+            if a.tonic:  # LC tonic mode per world, held through the next rollout
+                for b in range(n):
+                    for t in range(T):
+                        lc_meters[b].update(float(sp_err[t, b]))
+                    u_long = lc_meters[b].utility(100)
+                    eng = engagement(lc_meters[b].utility(10) - u_long * (10 / 100) ** 1.5, u_long)
+                    tonic[b] = min(1.0, max(0.0, (ENGAGEMENT_NEUTRAL - eng) / ENGAGEMENT_NEUTRAL))
             if "progress" in drives:
-                err = selfpred.step(y_all[None, :-1].reshape(1, -1, a.layer_size), y_all[None, 1:].reshape(1, -1, a.layer_size))
-                err = err.reshape(T, n).cpu()
+                err = sp_err
                 prog = torch.zeros(T, n)
                 for b in range(n):
                     for t in range(T):
@@ -657,6 +735,18 @@ def main() -> None:
                 r_buf = r_buf + norms[d_].scale(v_)
             fut = sample_futures(d_buf, a.gamma_cl, gen)
             adv, ret = gae(r_buf, v_buf, d_buf, last_v[0], a.gamma, a.gae_lambda)
+            if a.frustration:  # frustration bursts per world, read once per rollout (as the agent's)
+                ev = float(1.0 - (ret - v_buf).var() / (ret.var() + 1e-8))
+                an = ((adv - adv.mean()) / (adv.std() + 1e-8)).cpu().numpy()
+                for b in range(n):
+                    for t in range(T):
+                        x_ = float(an[t, b])
+                        frust_ema[b] = x_ if frust_ema[b] is None else 0.9 * frust_ema[b] + 0.1 * x_
+                    f_ = ev > 0.5 and frust_ema[b] < -0.69
+                    frust_level[b], _ = bursts[b].update(f_, decisions * DECISION_S, trigger=frust_ema[b])
+                row.update(critic_ev=round(ev, 4), frust_level=round(float(frust_level.mean()), 4))
+            if a.tonic:
+                row["tonic"] = round(float(tonic.mean()), 4)
             frac = max(0.0, 1.0 - upd / n_updates)
             for g in opt.param_groups:
                 g["lr"] = a.lr * frac
@@ -677,7 +767,15 @@ def main() -> None:
                         energy.states = rows  # every site, heads too: one row per world, carried across rollouts
                         energy.adapt_rates = epoch == 0
                     rs_mb = rs_buf[:, idx] & ~torch.tensor(a.no_reset, device=dev)
-                    logits, v, _, y = net(o_buf[:, idx], rs_mb, _pick(h0, idx))
+                    leaves = []
+                    if prefix:  # the window from its start carry; losses on this rollout's steps only
+                        c_mb = _pick(wc, idx)
+                        if a.ebptt and c_mb is not None:  # the start states collect dL/dS_0 for the credit
+                            leaves = EB.leaf_states(c_mb)
+                        logits, v, _, y = net(window(o_buf[:, idx], idx), None, c_mb)
+                        logits, v, y = logits[P:], v[P:], y[P:]
+                    else:
+                        logits, v, _, y = net(o_buf[:, idx], rs_mb, _pick(h0, idx))
                     if mask_buf is not None:
                         logits = logits.masked_fill(mask_buf[:, idx], -1e9)
                     dist = torch.distributions.Categorical(logits=logits)
@@ -719,6 +817,8 @@ def main() -> None:
                                 learner_states[i].view(n, -1)[idx] = st.detach().view(len(idx), -1)
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
+                    if leaves:  # e-BPTT: the credit through the detached window start, before clipping
+                        EB.credit(net.decoder, wtr.select(idx), leaves)
                     gn = nn.utils.clip_grad_norm_(net.parameters(), a.max_grad_norm)
                     opt.step()
                     if merged:
@@ -759,6 +859,11 @@ def main() -> None:
         if upd % 10 == 0:
             print(json.dumps({k: row[k] for k in ("update", "steps", "t", "entropy", "intrinsic_raw", "crl_acc",
                                                   "life_game_return", "coverage") if k in row}), flush=True)
+        if prefix and a.context > 1:
+            ctx_hist.append(((o_buf * 255.0).round().to(torch.uint8), h0, trc))
+            ctx_hist = ctx_hist[-(a.context - 1):]
+        if a.ebptt and recs:  # the traces at the next rollout's start: this rollout's writes added
+            trc = EB.update(trc, recs, net.decoder, start=P)
         upd += 1
         if not a.uniform_policy and a.checkpoint_every and upd % a.checkpoint_every == 0:  # a long run survives a crash
             torch.save({"policy": net.state_dict(), "critic": critic.state_dict(), "update": upd}, a.out / "ckpt.pt")
