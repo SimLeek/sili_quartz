@@ -52,6 +52,7 @@ import argparse
 import fcntl
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -364,9 +365,9 @@ def launch_remote(j: dict, logdir: Path, table: dict) -> bool:
            **h.get("env", {})}
     rlog, rrc = f"{logs}/{j['id']}.log", f"{logs}/{j['id']}.rc"
     cmd = remap(h, j["cmd"])
-    envs = " ".join(f"{k}={json.dumps(v)}" for k, v in env.items())
+    envs = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())  # single quotes: nothing expands early
     inner = f"( {cmd} ); echo $? > {rrc}"
-    start = (f"rm -f {rrc}; cd {rcwd} && setsid nohup env {envs} bash -c {json.dumps(inner)} "
+    start = (f"rm -f {rrc}; cd {rcwd} && setsid nohup env {envs} bash -c {shlex.quote(inner)} "
              f"> {rlog} 2>&1 < /dev/null & echo $!")
     try:
         r = _ssh(h, start, timeout=60)
