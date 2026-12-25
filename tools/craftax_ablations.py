@@ -113,7 +113,7 @@ def main() -> None:
     ap.add_argument("--only", default="", help="comma list: submit only these arms")
     ap.add_argument("--skip", default="", help="name:seed,... already run elsewhere")
     ap.add_argument("--order0", type=float, default=1000)
-    ap.add_argument("--agent-mem", type=float, default=6.5)
+    ap.add_argument("--agent-mem", type=float, default=5.0, help="after the leak fix: 3.4 GiB peak, 4.65 in nvidia-smi")
     ap.add_argument("--control-mem", type=float, default=1.5)
     ap.add_argument("--extra", default="", help="flags added to every run, e.g. the chat trap: '--trap-every 2500'")
     ap.add_argument("--dry-run", action="store_true")
@@ -152,7 +152,7 @@ def main() -> None:
             run = out / f"{name}_s{seed}"
             cmd = (f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {py} examples/craftax_agent.py {args} {a.extra} {STEPS} "
                    f"--seed {seed} --device cuda:0 --silent --out {run} > {run}.out 2>&1")
-            jobs.append((name, seed, k, "P40", a.agent_mem, 2.0, cmd))
+            jobs.append((name, seed, k, "P40,1080", a.agent_mem, 2.0, cmd))
     out.mkdir(parents=True, exist_ok=True)
     for name, seed, k, gpus, mem, cpu, cmd in jobs:
         if (name, str(seed)) in skip:
