@@ -71,6 +71,10 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     k = 0
     keep = set(a.only.split(",")) if a.only else None
+    import json
+
+    qpath = a.queue.expanduser()
+    queued = {j["id"] for j in json.loads(qpath.read_text())["jobs"]} if qpath.exists() else set()
     for name, seed, script, args, run, after in runs(root):
         if keep is not None and name not in keep:
             continue
@@ -92,6 +96,8 @@ def main() -> None:
             if gpus:
                 cmd = f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {cmd}"
             jid = f"TRAP_{name}_s{seed}_{mode}"
+            if jid in queued:
+                continue
             argv = [a.python, str(a.runner), "--queue", str(a.queue.expanduser()), "add", "--id", jid, "--order",
                     str(a.order0 + k), "--cwd", str(code), "--gpu-any", gpus, "--mem", str(mem), "--cpu", str(cpu),
                     "--cmd", cmd, "--note", f"Craftax trap test: {name} seed {seed}, {mode}"]
