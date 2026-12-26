@@ -81,3 +81,50 @@ in nats averaged over the last quarter of the run (uniform over 17 actions = 2.8
   published sees 57% of the map but earns the fewest achievements per life of the controls (2.5%).
 - Several arms have sd comparable to the gap between them (no_noop_dev, no_health, ctec_drive_lecun);
   3 seeds do not separate those.
+
+## Ability fade (added 2026-12-26)
+
+The coverage measures above are "ever" scores: they only rise, so an ability used early and lost later still
+counts. The share of each action family in the first and the last tenth of each run (`tools/ability_fade.py`;
+uniform random gives each action 1/17, DO 0.059) shows which abilities a policy keeps. Move = the 4 directions,
+place = stone / table / furnace / plant, make = the 6 tools. Seed 0 of ctec and frozen_target is the v2 rerun.
+
+| run | move | DO | place | make | sleep | noop |
+|---|---|---|---|---|---|---|
+| ctec s0 | 0.74 → 0.95 | 0.015 → 0.026 | 0.10 → 0.005 | 0.11 → 0.012 | 0.017 → 0 | 0.011 → 0.003 |
+| ctec s1 | 0.72 → 0.99 | 0.025 → 0.002 | 0.084 → 0.004 | 0.13 → 0.001 | 0.016 → 0 | 0.021 → 0 |
+| ctec s2 | 0.74 → 0.97 | 0.020 → 0.000 | 0.085 → 0.004 | 0.11 → 0.023 | 0.015 → 0 | 0.024 → 0 |
+| ctec_columns s0 | 0.45 → 0.92 | 0.052 → 0.042 | 0.13 → 0.005 | 0.29 → 0.030 | 0.052 → 0 | 0.023 → 0.001 |
+| ctec_columns s1 | 0.42 → 0.71 | 0.062 → 0.17 | 0.12 → 0.026 | 0.27 → 0.084 | 0.073 → 0 | 0.056 → 0.005 |
+| ctec_columns s2 | 0.58 → 0.90 | 0.038 → 0.055 | 0.14 → 0.012 | 0.20 → 0.028 | 0.024 → 0 | 0.012 → 0.003 |
+| cols s0-s4 (plus matrix) | 0.32-0.60 → 0.77-0.91 | 0.019-0.11 → 0.029-0.12 | 0.11-0.23 → 0.004-0.046 | 0.22-0.29 → 0.023-0.063 | → 0 | → 0.001-0.024 |
+| frozen_target s0 | 0.26 → 0.66 | 0.15 → 0.11 | 0.19 → 0.053 | 0.37 → 0.14 | 0.004 → 0 | 0.028 → 0.034 |
+| frozen_target s1 | 0.24 → 0.56 | 0.084 → 0.17 | 0.13 → 0.099 | 0.50 → 0.17 | 0.003 → 0 | 0.039 → 0.003 |
+| frozen_target s2 | 0.31 → 0.54 | 0.061 → 0.19 | 0.20 → 0.077 | 0.36 → 0.17 | 0.004 → 0 | 0.070 → 0.028 |
+| uniform_policy s1, s2 | 0.24 → 0.24 | 0.059 → 0.059 | 0.23 → 0.24 | 0.35 → 0.35 | 0.059 → 0.059 | 0.059 → 0.058 |
+
+DO read off the trained network (`tools/craftax_do_check.py`): the largest p(DO) found on any daytime, mob-free
+scene the game draws with a tree in front of the player (backprop from DO's margin to the pixels, top-16 tile
+changes rendered and evaluated per round). 1 / p is the expected wait in that best scene.
+
+| run | p(DO) facing a tree, s0 / s1 / s2 |
+|---|---|
+| ctec | 0.043 / 0.0086 / 0.0018 |
+| ctec_columns | 0.12 / 0.27 / 0.078 |
+| frozen_target | 0.76 / 0.58 / 0.79 |
+
+### Observations (no verdict)
+
+- Every C-TeC arm drifts toward movement; sleep goes to 0 in every learning arm; place and make shrink in
+  every arm, least under frozen-target novelty.
+- C-TeC as published also loses DO (seed 2: 0.0002 of actions in its last tenth, about once in 5,000 steps;
+  best-scene p(DO) 0.0018). The seeds' order is the same in play and in the network (s2 < s1 < s0).
+- With its heads on the policy's own GRU (ctec_columns, cols) C-TeC keeps DO at 0.03-0.17; frozen-target
+  novelty keeps DO and the most place and make.
+- Candidate reading (not tested): C-TeC's reward (how hard a future state is to reach) pays most for walking,
+  which changes the view most. Its separate critic has its own encoder, which may ignore the inventory row and
+  single-block changes that DO makes; on the shared columns the policy's representation must carry them.
+  Frozen-target novelty pays for any new pixels (an icon, a crafted tool, a placed block). A direct test: each
+  finished run's intrinsic reward per action family, from its saved critic.
+- A drive that keeps every action in use regardless of the reward (the tonic floor) would hold abilities
+  against this fade; the tonic matrix (cols_tonic, cols_tfn) measures that with this table.
