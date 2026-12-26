@@ -387,6 +387,8 @@ def launch_remote(j: dict, logdir: Path, table: dict) -> bool:
 
 
 def launch(j: dict, logdir: Path, table: dict | None = None) -> None:
+    for key in ("host", "rpid", "rlog", "rrc"):  # a local start: no remote leftovers from an earlier attempt
+        j.pop(key, None)
     logdir.mkdir(parents=True, exist_ok=True)
     log = Path(os.path.expanduser(j.get("log") or str(logdir / f"{j['id']}.log")))
     rc_file = logdir / f"{j['id']}.rc"
@@ -519,6 +521,9 @@ def main() -> None:
                 k, v = kv.split("=", 1)
                 j[k] = float(v) if k in ("order", "mem", "cpu", "ram") else (
                     [x for x in v.split(",") if x] if k in ("gpus", "after", "gpu_any") else v)
+                if k == "status" and v in ("pending", "hold"):  # requeued by hand: forget the last attempt's place
+                    for key in ("pid", "gpu", "host", "rpid", "rlog", "rrc", "rc", "ended"):
+                        j.pop(key, None)
         elif args.op == "stop":
             j = job(q, args.id)
             if j.get("status") == "running":
