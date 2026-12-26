@@ -13,6 +13,8 @@ dependencies = ["torch>=2.6", "numpy>=1.26"]
 dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.6"]
 # the training examples' prediction window (examples/video_column_pretrain.py; --silent runs without it)
 display = ["displayarray @ git+https://github.com/SimLeek/displayarray@moderngl"]
+# the visual research journal (tools/journal/build.py -> docs/journal/index.html)
+journal = ["plotly>=5.20", "markdown-it-py>=3", "jinja2>=3.1"]
 
 [tool.setuptools.packages.find]
 include = ["sili_quartz*"]

@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RL research journal</title>
+<meta name="claude:search" content="A visual research journal of energy-curiosity reinforcement learning experiments. Each entry has a date, a one-line result and interactive charts built from the experiment write-ups, grouped into chapters from memory models to Craftax ablations. It reads like a lab notebook or results dashboard.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --surface: #ffffff; --page: #f9f9f9; --ink: #191919; --ink-2: #666666; --line: #e7e7e7;
+    --blue: #257de0; --critical: #dc3c3d; --critical-wash: #fdecec; --good: #006c10; --warn: #8a5a00;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 15px/1.45 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; color-scheme: light; }
+  h1, h2 { font-family: "Source Serif 4", Georgia, serif; font-weight: 600; }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .errors { background: var(--critical-wash); border-bottom: 3px solid var(--critical); color: #7a1717;
+            padding: 10px 24px; }
+  .errors b { color: var(--critical); }
+  .errors li { margin: 2px 0; font-size: 13px; }
+  .errors code { white-space: pre-wrap; }
+  header { padding: 24px 24px 8px; max-width: 1180px; margin: 0 auto; }
+  h1 { font-size: 34px; line-height: 1.1; margin: 0 0 4px; }
+  .sub { color: var(--ink-2); font-size: 13px; margin: 0; }
+  nav { position: sticky; top: 0; z-index: 5; background: var(--page); border-bottom: 1px solid var(--line); }
+  nav .inner { max-width: 1180px; margin: 0 auto; padding: 8px 24px; display: flex; gap: 6px; flex-wrap: wrap; }
+  nav a { font-size: 13px; padding: 3px 10px; border-radius: 999px; background: var(--surface);
+          border: 1px solid var(--line); color: var(--ink); }
+  main { max-width: 1180px; margin: 0 auto; padding: 8px 24px 64px; }
+  section.chapter { margin-top: 28px; }
+  h2 { font-size: 23px; margin: 0 0 2px; }
+  .range { color: var(--ink-2); font-size: 13px; margin-bottom: 10px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px;
+          margin: 12px 0; }
+  .card h3 { font-size: 16px; margin: 0; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  .date { color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; font-weight: 400; }
+  .take { margin: 6px 0 10px; font-size: 15px; }
+  .take::before { content: "\2192\00a0"; color: var(--blue); font-weight: 700; }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 8px; }
+  .chart { min-height: 300px; }
+  .src { font-size: 12px; color: var(--ink-2); margin-top: 6px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .src svg { vertical-align: -2px; }
+  details.raw { font-size: 12px; color: var(--ink-2); margin-top: 4px; }
+  details.raw code { font-size: 11.5px; }
+  .gap { font-size: 13px; color: var(--warn); background: #fff6df; border-radius: 6px; padding: 6px 10px; }
+  .decisions { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 4px; }
+  .decisions li { display: flex; gap: 10px; font-size: 14px; }
+  .check { color: var(--good); font-weight: 700; }
+  table.mini { border-collapse: collapse; font-size: 14px; }
+  table.mini th, table.mini td { border-bottom: 1px solid var(--line); padding: 4px 12px; text-align: left;
+                                 font-variant-numeric: tabular-nums; }
+  table.mini th { color: var(--ink-2); font-weight: 500; }
+  ul.outcomes, ul.milestones, ul.also { list-style: none; padding: 0; margin: 0; }
+  ul.outcomes li, ul.milestones li, ul.also li { padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+  .outcome { color: var(--ink-2); margin-left: 6px; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; margin-left: 6px; }
+  .tag.bad { background: var(--critical-wash); color: #a12626; }
+  .tag.warn { background: #fff6df; color: var(--warn); }
+  .tag.good { background: #e3f5e5; color: var(--good); }
+  .pair { display: grid; grid-template-columns: 130px 1fr 1fr; gap: 10px; align-items: center; margin: 8px 0; }
+  .pair-label { font-size: 13px; color: var(--ink-2); }
+  .pair figure { margin: 0; }
+  .pair img { width: 100%; border: 1px solid var(--line); border-radius: 6px; }
+  .pair figcaption { font-size: 12px; color: var(--ink-2); text-align: center; }
+  .note { font-size: 12px; color: var(--ink-2); margin: 0 0 6px; }
+  .also-card h3 { font-size: 14px; color: var(--ink-2); }
+  @media (max-width: 640px) { .charts { grid-template-columns: 1fr; } .pair { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="errors" id="errors" {% if not errors %}hidden{% endif %}>
+  <b>&#9888; {{ errors|length }} problem{{ "s" if errors|length != 1 }} building this page</b>
+  <ul id="error-list">
+  {% for error in errors %}<li><b>{{ error.where }}</b>: <code>{{ error.message }}</code></li>{% endfor %}
+  </ul>
+</div>
+<header>
+  <h1>Energy-curiosity RL: research journal</h1>
+  <p class="sub">Results first. {{ entry_count }} entries from {{ doc_count }} write-ups, built {{ built }}
+    by <code>tools/journal/build.py</code>. Click a link for the full write-up.</p>
+  <ul class="decisions">
+  {% for date, text, link in decisions %}
+    <li><span class="check">&#10003;</span><span class="date">{{ date }}</span><a href="{{ link }}">{{ text }}</a></li>
+  {% endfor %}
+  </ul>
+</header>
+<nav><div class="inner">
+  {% for chapter in chapters %}<a href="#{{ chapter.key }}">{{ chapter.title }}</a>{% endfor %}
+  <a href="#raw-data">Raw data not on GitHub</a>
+</div></nav>
+<main>
+{% for chapter in chapters %}
+<section class="chapter" id="{{ chapter.key }}">
+  <h2>{{ chapter.title }}</h2>
+  <div class="range">{{ chapter.range }}</div>
+  {% for item in chapter.entries %}
+  <article class="card" id="{{ item.id }}">
+    <h3><span class="date">{{ item.date }}</span>{{ item.title }}</h3>
+    <p class="take">{{ item.takeaway }}</p>
+    {% for gap in item.gaps %}<p class="gap">&#9888; {{ gap }}</p>{% endfor %}
+    {% if item.blocks %}
+    <div class="charts">
+      {% for block in item.blocks %}
+        {% if block.figure %}<div class="chart" data-figure="{{ block.figure }}"></div>
+        {% else %}<div>{{ block.html|safe }}</div>{% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+    <div class="src">
+      {% for label, link in item.sources %}<a href="{{ link }}"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 1h5l3 3v7H2z" fill="none" stroke="currentColor"/></svg> {{ label }}</a>{% endfor %}
+    </div>
+    {% if item.raw %}
+    <details class="raw"><summary>&#128274; raw data: on your machine, not on GitHub ({{ item.raw|length }})</summary>
+      {% for path in item.raw %}<div><code>{{ path }}</code></div>{% endfor %}
+    </details>
+    {% endif %}
+  </article>
+  {% endfor %}
+  {% if chapter.also %}
+  <article class="card also-card">
+    <h3>Also in this stretch (write-up titles)</h3>
+    <ul class="also">
+    {% for date, title, link in chapter.also %}<li><span class="date">{{ date }}</span> <a href="{{ link }}">{{ title }}</a></li>{% endfor %}
+    </ul>
+  </article>
+  {% endif %}
+</section>
+{% endfor %}
+<section class="chapter" id="raw-data">
+  <h2>Raw data not on GitHub</h2>
+  <div class="range">Named in the write-ups as living on your machines. Push these to chart from the raw runs.</div>
+  <article class="card">
+    <ul class="also">
+    {% for path, docs in raw_index %}<li><code>{{ path }}</code> <span class="outcome">{{ docs|join(", ") }}</span></li>{% endfor %}
+    </ul>
+  </article>
+</section>
+</main>
+{% for block_id, figure_json in figures %}
+<script type="application/json" id="{{ block_id }}">{{ figure_json|safe }}</script>
+{% endfor %}
+<script src="{{ plotly_url }}" charset="utf-8"></script>
+<script>
+(function () {
+  function fail(message) {
+    var bar = document.getElementById("errors");
+    bar.hidden = false;
+    var item = document.createElement("li");
+    item.innerHTML = "<b>page</b>: <code></code>";
+    item.querySelector("code").textContent = message;
+    document.getElementById("error-list").appendChild(item);
+  }
+  if (typeof Plotly === "undefined") {
+    fail("plotly.js did not load from {{ plotly_url }}; charts need an internet connection.");
+    return;
+  }
+  var config = {displaylogo: false, responsive: true, modeBarButtonsToRemove: ["lasso2d", "select2d"]};
+  function draw(element) {
+    try {
+      var figure = JSON.parse(document.getElementById(element.dataset.figure).textContent);
+      Plotly.newPlot(element, figure.data, figure.layout, config);
+    } catch (error) {
+      fail("chart " + element.dataset.figure + ": " + error);
+    }
+  }
+  var charts = document.querySelectorAll(".chart");
+  if (!("IntersectionObserver" in window)) { charts.forEach(draw); return; }
+  var observer = new IntersectionObserver(function (seen) {
+    seen.forEach(function (entry) {
+      if (entry.isIntersecting) { observer.unobserve(entry.target); draw(entry.target); }
+    });
+  }, {rootMargin: "400px"});
+  charts.forEach(function (element) { observer.observe(element); });
+})();
+</script>
+</body>
+</html>
