@@ -145,9 +145,9 @@ def main() -> None:
             else:
                 cmd = cmd.replace(" > ", " --device cuda:0 > ", 1)
                 mem = a.control_mem + (0.5 if "--energy" in args else 0.0) + (4.0 if "4096" in args else 0.0)
-                gpus = "2060,P40,1660,1080"
+                gpus = "2060,P40,1660,1080,Ti"
                 if "--context 16" in args:  # 1024 frames: 4-8 GiB
-                    mem, gpus = (9.0, "P40") if "--ebptt" in args else (5.0, "P40,1080")
+                    mem, gpus = (9.0, "P40") if "--ebptt" in args else (5.0, "P40,1080,Ti")
                 jobs.append((name, seed, k, gpus, mem, 2.0,
                              f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {cmd}"))
         for name, args in agent.items():
@@ -155,7 +155,7 @@ def main() -> None:
             run = out / f"{name}_s{seed}"
             cmd = (f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {py} examples/craftax_agent.py {args} {a.extra} {STEPS} "
                    f"--seed {seed} --device cuda:0 --silent --out {run} > {run}.out 2>&1")
-            jobs.append((name, seed, k, "P40,1080", a.agent_mem, 2.0, cmd))
+            jobs.append((name, seed, k, "P40,1080,Ti", a.agent_mem, 2.0, cmd))
     out.mkdir(parents=True, exist_ok=True)
     for name, seed, k, gpus, mem, cpu, cmd in jobs:
         if (name, str(seed)) in skip:

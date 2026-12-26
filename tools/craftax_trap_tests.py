@@ -125,7 +125,7 @@ def main() -> None:
                 cmd = (f"{py} examples/craftax_agent.py {args} {TRAP} {resume} --seconds 0 "
                        f"--segments {DECISIONS // 32} --seed {seed + 100} --device cuda:0 --silent --out {test} "
                        f"> {test}.out 2>&1")
-                gpus, mem, cpu = "P40,1080", 5.0, 2.0
+                gpus, mem, cpu = "P40,1080,Ti", 5.0, 2.0
             if gpus:
                 cmd = f"bash tools/gpu_guard.sh --gpu $QUEUE_GPU -- {cmd}"
             jid = f"TRAP_{name}_s{seed}_{mode}"
