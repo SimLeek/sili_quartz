@@ -6,8 +6,9 @@ uniform policy has one test (nothing to freeze). A test waits for its run (the q
 
     python tools/craftax_trap_tests.py --code ~/sq_trap --out ~/results_data/craftax/traptest [--dry-run]
 
---kind do_check submits instead, per C-TeC run (GRU or hybrid core), tools/craftax_do_check.py (can the run ever take DO
-facing a tree or grass, i.e. ever fill the inventory bar: read off the network; CPU only).
+--kind do_check submits instead, per run, tools/craftax_do_check.py: the ability fade (every run) and, for C-TeC
+runs (GRU or hybrid core), whether the run can ever take DO facing a tree or grass, i.e. ever fill the inventory
+bar, read off the network (CPU only).
 
 Runs (Bee ~/results_data/craftax): the first matrix in abl/ (seeds 0-2; seed 0 of four arms in v2_*; some data
 folders keep the arms' names from before the 2026-12-25 rename), the plus matrix in plus/ (seeds 0-4).
@@ -94,9 +95,7 @@ def main() -> None:
         if keep is not None and name not in keep:
             continue
         if a.kind == "do_check":
-            if script != "ctec" or name == "uniform_policy":
-                continue  # the agent's network: not covered yet
-            k += 1
+            k += 1  # agent runs and the uniform policy: the ability fade only (the network check covers C-TeC's)
             jid = f"DOCHK_{name}_s{seed}"
             if jid in queued:
                 continue

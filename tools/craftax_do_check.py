@@ -18,6 +18,9 @@ with a tree (or grass) in front of the player:
   embedding, the GRU (its state's box iterated from the reset to a fixed point: every state reachable on
   such frames) and the policy head. Sound but loose: informative only when small.
 
+Every run also gets its ability fade (tools/ability_fade.py: each action family's share in the first and last
+tenth of training), the only reading for examples/craftax_agent.py runs and the uniform policy.
+
 A search maximum near 0 with a small bound is "never" (with these weights); a search maximum well above 0
 means the scene that drives DO exists, and 1 / p is the expected wait once in it.
 
@@ -41,7 +44,9 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "examples"))
+sys.path.insert(0, str(ROOT / "tools"))
 
+from ability_fade import fade  # noqa: E402
 from sili_quartz.rl.action_probe import ibp, max_prob  # noqa: E402
 
 TILE = 7
@@ -252,9 +257,19 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=16)
     ap.add_argument("--rounds", type=int, default=200)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--fade-only", action="store_true", help="only the ability fade (no network check)")
     a = ap.parse_args()
     dev = torch.device(a.device)
     a.out.mkdir(parents=True, exist_ok=True)
+    # ability fade (tools/ability_fade.py), from the training log: every run gets it
+    fd = fade(a.run)
+    print(json.dumps({"fade": fd}), flush=True)
+    args = json.loads((a.run / "log.jsonl").open().readline())["args"]
+    if "learner" in args or not (a.run / "final.pt").exists() or a.fade_only:  # the agent's network, no network
+        f = a.out / "do_check.json"
+        old = json.loads(f.read_text()) if f.exists() else {"run": str(a.run), "targets": None}
+        f.write_text(json.dumps(old | {"fade": fd}, indent=1))  # an earlier network check kept
+        return
     net, args = load_net(a.run, dev)
     sc = Scenes(seed=a.seed)
     rng = np.random.default_rng(a.seed)
@@ -264,7 +279,7 @@ def main() -> None:
         starts[f"real{k}"] = v
     res = {"run": str(a.run), "args": {k: args.get(k) for k in ("method", "critic", "act", "layer_size", "layers",
                                                                  "drives", "tonic", "energy", "twitch")},
-           "targets": {}}
+           "fade": fd, "targets": {}}
     for tname in ("tree", "grass"):
         target = getattr(sc.BT, tname.upper()).value
         best, out = None, []
