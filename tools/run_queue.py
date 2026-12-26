@@ -8,6 +8,16 @@
     python tools/run_queue.py --queue ~/runs/queue.json stop NAME [--requeue]    (kills it and everything below it, incl. gpu_guard workloads)
     python tools/run_queue.py --queue ~/runs/queue.json run                      (the runner; one per machine)
 
+Packed jobs (--gpu-any NAMES --mem GIB [--cpu SLOTS]) share GPUs: the runner puts each on the first listed
+GPU whose committed memory (the --mem of the packed jobs running there) plus this job's stays within that
+GPU's capacity (run --gpu-mem, e.g. P40=22,2060=5.2) and whose free memory right now (nvidia-smi, so other
+programs count) is at least --mem + 0.5 GiB; and only while the CPU slots of all running jobs (--cpu, default
+1) stay within run --cpu-slots. --gpu-any "" (none) is a CPU-only job. The job runs with QUEUE_GPU (the
+GPU's name), CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES set to that GPU (so cuda:0 is it) and
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (reserved memory stays near what is used), and its CPU
+threads (OpenMP, MKL, OpenBLAS, XLA) capped at its --cpu slots; write
+`--gpu $QUEUE_GPU` for gpu_guard. A job with --gpus instead has its GPUs to itself (no packed job beside it).
+
 order: lower runs sooner; any number, so a new job goes between two others by picking a value
 between theirs (25 between 20 and 30). The runner re-reads the file every --poll seconds, so
 hand edits and `set` take effect without restarting it. It starts the lowest-order pending job
@@ -15,6 +25,20 @@ whose GPUs are all free and whose `after` jobs are done, records pid / start / e
 and keeps waiting for new jobs until the stop file exists (it then exits once the running jobs
 finish; --once exits when nothing is running or pending). Status: pending, running, done, failed, hold (skipped until set back
 to pending). Reads and writes take a lock and replace the file atomically.
+
+Remote hosts (run --hosts FILE, a JSON object per host): another machine's GPUs join the packing under their
+own names (e.g. 1080, 1660), so a job may run there when its --gpu-any lists one. Each host:
+
+    {"ai0": {"ssh": "simleek@192.168.1.2", "key": "~/.ssh/id_ed25519_ai0", "home": "/home/Bee",
+             "root": "/home/simleek/claude_code/bee", "python": "/home/simleek/claude_code/venv_quartz/bin/python",
+             "gpus": {"1080": 7.0, "1660": 5.0}, "cpu_slots": 6, "ram_free_gib": 4, "env": {"DISPLAY": ":0"}}}
+
+A job placed there: its cwd (and any --resume file) is copied to the host under root (paths under `home` map to
+root, the local python to the host's), the results tree's folders are made there, and the job starts over ssh,
+detached, with the local jobs' environment plus `env`. It starts only while the host's available memory less
+the job's --ram (and the --ram of its jobs started in the last 3 minutes) stays at least ram_free_gib. Each
+poll one ssh call reads every remote job's state; a finished job's results (root/results_data) are copied
+back into ~/results_data. stop kills the remote process group.
 
 Pause: while the pause file (queue.pause, beside the queue) exists, the runner starts nothing but
 keeps running, and resumes when the file is removed. A job that finds a prerequisite of the whole
@@ -28,6 +52,7 @@ import argparse
 import fcntl
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -84,10 +109,73 @@ def alive(pid: int) -> bool:
 REQUEUE = 75  # exit code: a batch-wide prerequisite is missing; back to pending (the job paused the queue)
 
 
+HOSTS: dict = {}  # name -> host config (run --hosts)
+LOCAL_ENV: dict = {}  # extra environment for jobs on this machine (run --env, e.g. the display)
+REMOTE_STARTED: dict = {}  # host -> [(time, ram GiB)] of jobs started there lately
+
+
+def _ssh(host: dict, cmd: str, timeout: float = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(["ssh", "-i", os.path.expanduser(host["key"]), "-o", "BatchMode=yes", "-o",
+                           "ConnectTimeout=10", host["ssh"], cmd], capture_output=True, text=True, timeout=timeout)
+
+
+def _rsync(host: dict, src: str, dst: str, extra: list | None = None, timeout: float = 600) -> bool:
+    cmd = ["rsync", "-a", *(extra or []), "-e", f"ssh -i {os.path.expanduser(host['key'])} -o BatchMode=yes", src, dst]
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout).returncode == 0
+    except subprocess.SubprocessError:
+        return False
+
+
+def host_of(gpu: str | None) -> str | None:
+    """The remote host whose GPU this is (None: this machine)."""
+    for name, h in HOSTS.items():
+        if gpu in h.get("gpus", {}):
+            return name
+    return None
+
+
+def remap(host: dict, text: str) -> str:
+    """Local paths in a command to the host's: the python first, then home -> root."""
+    text = text.replace(sys.executable, host["python"])
+    return text.replace(host["home"].rstrip("/") + "/", host["root"].rstrip("/") + "/")
+
+
+def refresh_remote(q: dict) -> None:
+    """Remote running jobs: done / failed from their rc file (one ssh per host); results copied back."""
+    for name, h in HOSTS.items():
+        jobs = [j for j in q["jobs"] if j.get("status") == "running" and j.get("host") == name]
+        if not jobs:
+            continue
+        probe = "; ".join(f"echo {j['id']} $(cat {j['rrc']} 2>/dev/null || echo -) "
+                          f"$(kill -0 {j['rpid']} 2>/dev/null && echo alive || echo gone)" for j in jobs)
+        try:
+            out = _ssh(h, probe).stdout
+        except subprocess.SubprocessError:
+            continue  # host unreachable: try again next poll
+        state = {ln.split()[0]: ln.split()[1:] for ln in out.strip().splitlines() if ln.split()}
+        finished = []
+        for j in jobs:
+            rc_s, live = state.get(j["id"], ["-", "alive"])
+            if rc_s != "-" or live == "gone":
+                rc = int(rc_s) if rc_s not in ("-", "") else None
+                j["rc"], j["ended"] = rc, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                j["status"] = "done" if rc == 0 else "failed"
+                finished.append(j)
+        if finished:
+            res = os.path.expanduser("~/results_data/")
+            _rsync(h, f"{h['ssh']}:{h['root'].rstrip('/')}/results_data/", res, ["--update"])
+            for j in finished:
+                _rsync(h, f"{h['ssh']}:{j['rlog']}", j["log"])
+
+
 def refresh(q: dict) -> None:
     """Mark running jobs whose process ended as done / failed (exit code from the rc file); exit code
     REQUEUE puts the job back to pending."""
+    refresh_remote(q)
     for j in q["jobs"]:
+        if j.get("host"):
+            continue
         if j.get("status") == "running" and "pid" in j and not alive(j["pid"]):
             rc_file = Path(j["rc_file"])
             rc = int(rc_file.read_text().strip()) if rc_file.exists() and rc_file.read_text().strip() else None
@@ -122,6 +210,13 @@ def descendants(pid: int) -> list[int]:
 
 def stop_job(j: dict) -> None:
     """Kill a running job and everything below it (workloads in their own process group too)."""
+    if j.get("host"):
+        h = HOSTS.get(j["host"])
+        if h:
+            # the whole tree: gpu_guard puts the workload in a session of its own, which a group kill misses
+            _ssh(h, "kill_tree(){ for c in $(pgrep -P $1); do kill_tree $c; done; kill -TERM $1 2>/dev/null; }; "
+                    f"kill_tree {j['rpid']}; true")
+        return
     for p in [j["pid"]] + descendants(j["pid"]):
         try:
             os.kill(p, signal.SIGTERM)
@@ -129,33 +224,201 @@ def stop_job(j: dict) -> None:
             pass
 
 
-def next_jobs(q: dict) -> list[dict]:
-    busy = {g for j in q["jobs"] if j.get("status") == "running" for g in j.get("gpus", [])}
+def gpu_table() -> dict[str, tuple[int, float]]:
+    """GPU name substring -> (nvidia-smi index (PCI order), free GiB now): this machine's, and each remote
+    host's under its own names (a host that does not answer has none). Empty without nvidia-smi."""
+    q_ = ["nvidia-smi", "--query-gpu=index,name,memory.free", "--format=csv,noheader,nounits"]
+    rows = {}
+    for name, h in HOSTS.items():
+        try:
+            r = _ssh(h, " ".join(q_), timeout=30)
+        except subprocess.SubprocessError:
+            continue
+        for line in r.stdout.strip().splitlines():
+            i, gname, free = (x.strip() for x in line.split(","))
+            for short in h.get("gpus", {}):
+                if short in gname:
+                    rows[short] = (int(i), float(free) / 1024)
+    try:
+        out = subprocess.run(q_, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return rows
+    for line in out.strip().splitlines():
+        i, name, free = (x.strip() for x in line.split(","))
+        rows[name] = (int(i), float(free) / 1024)
+    return rows
+
+
+def find_gpu(table: dict, want: str) -> tuple[int, float] | None:
+    for name, v in table.items():
+        if want in name:
+            return v
+    return None
+
+
+def packed(j: dict) -> bool:
+    return "gpu_any" in j
+
+
+def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = float("inf"),
+              table: dict | None = None) -> list[dict]:
+    """Pending jobs to start now, each packed job with its "gpu" chosen (None: CPU only)."""
+    caps = caps or {}
+    running = [j for j in q["jobs"] if j.get("status") == "running"]
+    excl = {g for j in running if not packed(j) for g in j.get("gpus", [])}
+    used = {}  # GPU -> committed GiB of packed jobs
+    for j in running:
+        if packed(j) and j.get("gpu"):
+            used[j["gpu"]] = used.get(j["gpu"], 0.0) + float(j.get("mem", 0))
+    cpu = sum(float(j.get("cpu", 1)) for j in running if packed(j) and not j.get("host"))
+    host_cpu = {n: sum(float(j.get("cpu", 1)) for j in running if j.get("host") == n) for n in HOSTS}
+    host_ram = {}  # host -> available GiB less what is committed to recent / this pass's jobs
+    free_now = {}  # GPU -> free GiB, less what this pass already placed
     done = {j["id"] for j in q["jobs"] if j.get("status") == "done"}
     out = []
     for j in sorted((j for j in q["jobs"] if j.get("status", "pending") == "pending"), key=lambda j: j["order"]):
-        gpus = set(j.get("gpus", []))
-        if gpus & busy or not set(j.get("after") or []) <= done:
+        if not set(j.get("after") or []) <= done:
             continue
+        if not packed(j):
+            gpus = set(j.get("gpus", []))
+            if gpus & excl or gpus & {g for g, m in used.items() if m > 0}:
+                continue
+            out.append(j)
+            excl |= gpus
+            continue
+        need_cpu = float(j.get("cpu", 1))
+        mem, pick = float(j.get("mem", 0)), None
+        for g in j["gpu_any"]:
+            hn = host_of(g)
+            if hn is None and cpu + need_cpu > cpu_slots:
+                continue
+            if hn is not None:
+                h = HOSTS[hn]
+                if host_cpu[hn] + need_cpu > h.get("cpu_slots", float("inf")):
+                    continue
+                if hn not in host_ram:
+                    host_ram[hn] = remote_ram(hn)
+                if host_ram[hn] - float(j.get("ram", 2.0)) < h.get("ram_free_gib", 4.0):
+                    continue
+            if g in excl or used.get(g, 0.0) + mem > {**caps, **(HOSTS[hn]["gpus"] if hn else {})}.get(g, 0.0):
+                continue
+            if g not in free_now:
+                row = find_gpu(table or {}, g)
+                free_now[g] = row[1] if row else -1.0
+            if free_now[g] >= mem + 0.5:
+                pick = g
+                break
+        if j["gpu_any"] and pick is None:
+            continue
+        if not j["gpu_any"] and cpu + need_cpu > cpu_slots:
+            continue
+        j["gpu"] = pick
+        if pick:
+            used[pick] = used.get(pick, 0.0) + mem
+            free_now[pick] -= mem
+        hn = host_of(pick)
+        if hn is None:
+            cpu += need_cpu
+        else:
+            host_cpu[hn] += need_cpu
+            host_ram[hn] -= float(j.get("ram", 2.0))
         out.append(j)
-        busy |= gpus
     return out
 
 
-def launch(j: dict, logdir: Path) -> None:
+def remote_ram(name: str) -> float:
+    """The host's available memory (GiB) less the --ram of its jobs started in the last 3 minutes."""
+    try:
+        out = _ssh(HOSTS[name], "grep MemAvailable /proc/meminfo", timeout=30).stdout.split()
+        avail = float(out[1]) / 2**20
+    except (subprocess.SubprocessError, IndexError, ValueError):
+        return -1.0  # unreachable: start nothing there
+    recent = [(t, r) for t, r in REMOTE_STARTED.get(name, []) if time.time() - t < 180]
+    REMOTE_STARTED[name] = recent
+    return avail - sum(r for _, r in recent)
+
+
+def launch_remote(j: dict, logdir: Path, table: dict) -> bool:
+    """Start a job on its GPU's host (see the module docstring). False if the host refused it."""
+    hn = host_of(j["gpu"])
+    h = HOSTS[hn]
+    root = h["root"].rstrip("/")
+    cwd = os.path.expanduser(j.get("cwd", "~")).rstrip("/")
+    rcwd = remap(h, cwd + "/")
+    res = os.path.expanduser("~/results_data/")
+    logs = f"{root}/runs/queue_logs"
+    try:
+        _ssh(h, f"mkdir -p {rcwd} {logs} {root}/results_data", timeout=30)
+    except subprocess.SubprocessError:
+        return False
+    ok = _rsync(h, cwd + "/", f"{h['ssh']}:{rcwd}", ["--delete", "--exclude", ".git", "--exclude", ".venv*"])
+    ok = ok and _rsync(h, res, f"{h['ssh']}:{root}/results_data/", ["-f", "+ */", "-f", "- *"])  # folders only
+    parts = j["cmd"].split()
+    for k, tok in enumerate(parts[:-1]):  # inputs the job reads from the results tree
+        if tok == "--resume":
+            src = os.path.expanduser(parts[k + 1])
+            ok = ok and _rsync(h, src, f"{h['ssh']}:{remap(h, src)}")
+    if not ok:
+        return False
+    n = str(max(1, int(round(float(j.get("cpu", 1))))))
+    env = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "OMP_NUM_THREADS": n, "MKL_NUM_THREADS": n,
+           "OPENBLAS_NUM_THREADS": n, "XLA_FLAGS": f"--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads={n}",
+           "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "QUEUE_GPU": j["gpu"], "CUDA_VISIBLE_DEVICES": str(table[j["gpu"]][0]),
+           **h.get("env", {})}
+    tag = time.strftime("%Y%m%dT%H%M%S", time.gmtime())  # per launch: a killed earlier launch cannot write this rc
+    rlog, rrc = f"{logs}/{j['id']}.{tag}.log", f"{logs}/{j['id']}.{tag}.rc"
+    cmd = remap(h, j["cmd"])
+    envs = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())  # single quotes: nothing expands early
+    inner = f"( {cmd} ); echo $? > {rrc}"
+    # only the setsid command goes to the background: backgrounding "cd && setsid ..." leaves a subshell holding
+    # ssh's output until the job ends (ssh then times out and the job looked unstarted: it was started again)
+    start = (f"cd {rcwd} || exit 1; setsid nohup env {envs} bash -c {shlex.quote(inner)} "
+             f"> {rlog} 2>&1 < /dev/null & echo $!")
+    try:
+        r = _ssh(h, start, timeout=60)
+        rpid = int(r.stdout.strip().splitlines()[-1])
+    except (subprocess.SubprocessError, ValueError, IndexError):
+        return False
+    logdir.mkdir(parents=True, exist_ok=True)
+    REMOTE_STARTED.setdefault(hn, []).append((time.time(), float(j.get("ram", 2.0))))
+    j.update(status="running", host=hn, rpid=rpid, rlog=rlog, rrc=rrc, log=str(logdir / f"{j['id']}.log"),
+             started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    return True
+
+
+def launch(j: dict, logdir: Path, table: dict | None = None) -> None:
+    for key in ("host", "rpid", "rlog", "rrc"):  # a local start: no remote leftovers from an earlier attempt
+        j.pop(key, None)
     logdir.mkdir(parents=True, exist_ok=True)
     log = Path(os.path.expanduser(j.get("log") or str(logdir / f"{j['id']}.log")))
     rc_file = logdir / f"{j['id']}.rc"
     rc_file.unlink(missing_ok=True)
     script = f"cd {j.get('cwd', '~')} && ( {j['cmd']} ); echo $? > {rc_file}"
+    env = os.environ.copy()
+    if packed(j):
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        # threads = its CPU slots: JAX (XLA) and torch otherwise start one per core in every job
+        n = str(max(1, int(round(float(j.get("cpu", 1))))))
+        for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            env[k] = n
+        env["XLA_FLAGS"] = (env.get("XLA_FLAGS", "") + f" --xla_cpu_multi_thread_eigen=false "
+                            f"intra_op_parallelism_threads={n}").strip()
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if j.get("gpu"):
+            env["QUEUE_GPU"] = j["gpu"]
+            env["CUDA_VISIBLE_DEVICES"] = str(find_gpu(table or {}, j["gpu"])[0])
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = ""  # CPU only
+    env.update(LOCAL_ENV)
     p = subprocess.Popen(["bash", "-c", script], stdout=open(log, "ab"), stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, start_new_session=True,
-                         cwd=os.path.expanduser("~"), env=os.environ.copy())
+                         cwd=os.path.expanduser("~"), env=env)
     j.update(status="running", pid=p.pid, log=str(log), rc_file=str(rc_file),
              started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
 
 
-def run(path: Path, poll: float, stop: Path, once: bool = False) -> None:
+def run(path: Path, poll: float, stop: Path, once: bool = False, caps: dict | None = None,
+        cpu_slots: float = float("inf")) -> None:
     logdir = path.parent / "queue_logs"
     pause = path.with_suffix(".pause")
     was_paused = False
@@ -171,9 +434,15 @@ def run(path: Path, poll: float, stop: Path, once: bool = False) -> None:
             refresh(q)
             started = []
             if not stop.exists() and not paused:
-                for j in next_jobs(q):
-                    launch(j, logdir)
-                    started.append(j["id"])
+                table = gpu_table()
+                for j in next_jobs(q, caps, cpu_slots, table):
+                    if host_of(j.get("gpu")):
+                        if not launch_remote(j, logdir, table):
+                            j.pop("gpu", None)  # the host refused or did not answer: back to waiting
+                            continue
+                    else:
+                        launch(j, logdir, table)
+                    started.append(j["id"] + (f"@{j['gpu']}" if j.get("gpu") else ""))
             save(path, q)
             running = [j["id"] for j in q["jobs"] if j.get("status") == "running"]
             pending = [j["id"] for j in q["jobs"] if j.get("status", "pending") == "pending"]
@@ -195,7 +464,12 @@ def main() -> None:
     a = sub.add_parser("add")
     a.add_argument("--id", required=True)
     a.add_argument("--order", type=float, required=True)
-    a.add_argument("--gpus", default="", help="comma list, e.g. P40 or P40,2060")
+    a.add_argument("--gpus", default="", help="comma list, e.g. P40 or P40,2060: these GPUs to itself")
+    a.add_argument("--gpu-any", default=None,
+                   help="packed: comma list of GPUs it may share, in order of preference ('' = CPU only)")
+    a.add_argument("--mem", type=float, default=0.0, help="packed: GiB it needs on its GPU")
+    a.add_argument("--cpu", type=float, default=1.0, help="packed: CPU slots it takes")
+    a.add_argument("--ram", type=float, default=2.0, help="packed: GiB of host memory it takes (remote hosts' floor)")
     a.add_argument("--cwd", default="~")
     a.add_argument("--cmd", required=True)
     a.add_argument("--after", default="", help="comma list of job ids that must be done first")
@@ -214,11 +488,20 @@ def main() -> None:
     ru.add_argument("--poll", type=float, default=30.0)
     ru.add_argument("--stop-file", type=Path, default=None)
     ru.add_argument("--once", action="store_true", help="exit when nothing is running or pending (default: wait for new jobs)")
+    ru.add_argument("--gpu-mem", default="", help="packed jobs' capacity per GPU, e.g. P40=22,2060=5.2 (GiB)")
+    ru.add_argument("--cpu-slots", type=float, default=float("inf"), help="packed jobs' total CPU slots (this machine)")
+    ru.add_argument("--hosts", type=Path, default=None, help="remote hosts (JSON, see the module docstring)")
+    ru.add_argument("--env", default="", help="KEY=VALUE,... for every job on this machine (e.g. DISPLAY=:0,QUEUE_SHOW=1)")
     args = ap.parse_args()
     path = args.queue.expanduser()
 
+    hosts_file = getattr(args, "hosts", None) or os.environ.get("RUN_QUEUE_HOSTS")
+    if hosts_file:  # run --hosts, or RUN_QUEUE_HOSTS for list / stop (remote jobs)
+        HOSTS.update(json.loads(Path(os.path.expanduser(str(hosts_file))).read_text()))
     if args.op == "run":
-        run(path, args.poll, args.stop_file or path.with_suffix(".stop"), args.once)
+        LOCAL_ENV.update(kv.split("=", 1) for kv in args.env.split(",") if kv)
+        caps = {k: float(v) for k, v in (kv.split("=") for kv in args.gpu_mem.split(",") if kv)}
+        run(path, args.poll, args.stop_file or path.with_suffix(".stop"), args.once, caps, args.cpu_slots)
         return
     with locked(path):
         q = load(path)
@@ -229,23 +512,33 @@ def main() -> None:
                               "cwd": args.cwd, "cmd": args.cmd, "after": [x for x in args.after.split(",") if x],
                               "note": args.note, "status": "hold" if args.hold else "pending",
                               "added": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            if args.gpu_any is not None:
+                q["jobs"][-1].update(gpu_any=[g for g in args.gpu_any.split(",") if g], mem=args.mem, cpu=args.cpu,
+                                     ram=args.ram)
         elif args.op == "set":
             j = job(q, args.id)
             for kv in args.fields:
                 k, v = kv.split("=", 1)
-                j[k] = float(v) if k == "order" else ([x for x in v.split(",") if x] if k in ("gpus", "after") else v)
+                j[k] = float(v) if k in ("order", "mem", "cpu", "ram") else (
+                    [x for x in v.split(",") if x] if k in ("gpus", "after", "gpu_any") else v)
+                if k == "status" and v in ("pending", "hold"):  # requeued by hand: forget the last attempt's place
+                    for key in ("pid", "gpu", "host", "rpid", "rlog", "rrc", "rc", "ended"):
+                        j.pop(key, None)
         elif args.op == "stop":
             j = job(q, args.id)
             if j.get("status") == "running":
                 stop_job(j)
             j["status"] = "pending" if args.requeue else "hold"
-            j.pop("pid", None)
+            for key in ("pid", "gpu", "host", "rpid", "rlog", "rrc"):
+                j.pop(key, None)
         elif args.op == "remove":
             q["jobs"] = [j for j in q["jobs"] if j["id"] != args.id]
         elif args.op == "list":
             refresh(q)
             for j in sorted(q["jobs"], key=lambda j: (j.get("status") != "running", j["order"])):
-                print(f"{j['order']:>7g}  {j.get('status', 'pending'):8s} {','.join(j.get('gpus', [])):9s} "
+                where = j.get("gpu") or ("cpu" if packed(j) and j.get("status") == "running" else
+                                         "|".join(j.get("gpu_any", [])) if packed(j) else ",".join(j.get("gpus", [])))
+                print(f"{j['order']:>7g}  {j.get('status', 'pending'):8s} {where[:9]:9s} "
                       f"{j['id']:32s} {j.get('note', '')[:60]}")
         save(path, q)
 

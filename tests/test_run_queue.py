@@ -88,3 +88,66 @@ def test_requeue_exit_pauses_the_batch_and_the_job_runs_again_after(tmp_path):
     jobs = {j["id"]: j for j in json.loads(path.read_text())["jobs"]}
     assert jobs["session"]["status"] == "done" and jobs["next"]["status"] == "done"
     assert out.read_text().split() == ["ran", "next"]
+
+
+def _rq():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_queue", TOOL)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_packing_fills_gpus_by_memory_cpu_and_free_memory():
+    rq = _rq()
+    table = {"Tesla P40": (0, 22.0), "NVIDIA GeForce RTX 2060": (1, 5.8)}
+    caps = {"P40": 22.0, "2060": 5.2}
+    pend = lambda i, **kw: {"id": i, "order": len(i), "status": "pending", **kw}  # noqa: E731
+    jobs = [pend("a1", gpu_any=["P40"], mem=7, cpu=2), pend("a22", gpu_any=["P40"], mem=7, cpu=2),
+            pend("a333", gpu_any=["P40"], mem=7, cpu=2), pend("a4444", gpu_any=["P40"], mem=7, cpu=2),
+            pend("c55555", gpu_any=["2060", "P40"], mem=1.5, cpu=2),
+            pend("c666666", gpu_any=["2060", "P40"], mem=1.5, cpu=2),
+            pend("c7777777", gpu_any=["2060", "P40"], mem=1.5, cpu=2),
+            pend("r88888888", gpu_any=[], cpu=1)]
+    got = {j["id"]: j["gpu"] for j in rq.next_jobs({"jobs": jobs}, caps, 14, table)}
+    # three agents fill the P40 (a fourth would pass 22 GiB); three 1.5 GiB controls fit the 2060 (capacity 4.5
+    # of 5.2; free 5.8 -> 4.3 -> 2.8, still >= 1.5 + 0.5 for the third); CPU 6 + 6 + 1 = 13 <= 14
+    assert got == {"a1": "P40", "a22": "P40", "a333": "P40", "c55555": "2060", "c666666": "2060",
+                   "c7777777": "2060", "r88888888": None}
+
+
+def test_packed_jobs_respect_free_memory_and_exclusive_jobs():
+    rq = _rq()
+    table = {"Tesla P40": (0, 3.0), "NVIDIA GeForce RTX 2060": (1, 5.8)}
+    caps = {"P40": 22.0, "2060": 5.2}
+    jobs = [{"id": "x", "order": 1, "status": "running", "gpus": ["2060"], "pid": 1},
+            {"id": "p", "order": 2, "status": "pending", "gpu_any": ["2060", "P40"], "mem": 2.0},
+            {"id": "q", "order": 3, "status": "pending", "gpu_any": ["P40"], "mem": 3.0}]
+    got = {j["id"]: j["gpu"] for j in rq.next_jobs({"jobs": jobs}, caps, 14, table)}
+    # the 2060 is held by an exclusive job; the P40 has 3 GiB free: p (2 + 0.5) fits, then q no longer does
+    assert got == {"p": "P40"}
+
+
+def test_remote_host_packing_ram_floor_and_paths(monkeypatch):
+    import tools.run_queue as rq
+
+    monkeypatch.setattr(rq, "HOSTS", {"ai0": {"ssh": "u@h", "key": "k", "home": "/home/Bee", "root": "/r/bee",
+                                              "python": "/r/py", "gpus": {"1080": 7.0}, "cpu_slots": 4,
+                                              "ram_free_gib": 4}})
+    ram = {"v": 10.0}
+    monkeypatch.setattr(rq, "remote_ram", lambda name: ram["v"])
+    q = {"jobs": [{"id": f"J{i}", "order": i, "status": "pending", "cmd": "x", "gpu_any": ["P40", "1080"],
+                   "mem": 2.0, "cpu": 2.0, "ram": 3.0} for i in range(4)]}
+    table = {"1080": (0, 7.5)}  # no local P40 in the table: only the remote GPU can take them
+    out = rq.next_jobs(q, {"P40": 22.0}, 14, table)
+    # remote CPU slots (4) hold two 2-slot jobs; RAM 10 - 3 - 3 = 4 >= the 4 GiB floor, a third would break it
+    assert [j["id"] for j in out] == ["J0", "J1"] and all(j["gpu"] == "1080" for j in out)
+    ram["v"] = 6.5  # 6.5 - 3 < 4: nothing starts there
+    for j in q["jobs"]:
+        j.pop("gpu", None)
+    assert rq.next_jobs(q, {"P40": 22.0}, 14, table) == []
+    h = rq.HOSTS["ai0"]
+    cmd = f"bash tools/gpu_guard.sh -- {rq.sys.executable} run.py --out /home/Bee/results_data/x > /home/Bee/results_data/x.out"
+    assert rq.remap(h, cmd) == "bash tools/gpu_guard.sh -- /r/py run.py --out /r/bee/results_data/x > /r/bee/results_data/x.out"
+    assert rq.host_of("1080") == "ai0" and rq.host_of("P40") is None

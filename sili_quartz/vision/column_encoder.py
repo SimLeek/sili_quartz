@@ -1,4 +1,4 @@
-"""A small Qwen3.5 vision tower, zero- or random-init, trained by column-average next-input prediction.
+"""A small Qwen3.5 vision tower, zero- or LeCun-init, trained by column-average next-input prediction.
 
 The encoder is transformers' `Qwen3_5VisionModel` (a ViT: one patch convolution over `temporal` frames,
 `depth` blocks, then a 2 x 2 merger), at a small width. Nothing pretrained.
@@ -144,7 +144,8 @@ def lecun_init_(model: nn.Module) -> None:
 def build_encoder(spec: EncoderSpec, init: str, seed: int = 0) -> nn.Module:
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
 
-    assert init in ("random", "zero"), init
+    init = {"random": "lecun"}.get(init, init)  # checkpoints saved before the rename
+    assert init in ("lecun", "zero"), init
     torch.manual_seed(seed)
     model = Qwen3_5VisionModel._from_config(vision_config(spec), attn_implementation="sdpa")
     if init == "zero":

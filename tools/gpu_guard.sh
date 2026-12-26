@@ -10,7 +10,12 @@
 # though nothing trips. So experiments get an external guard with real
 # margin instead of trusting the card to save itself.
 #
-# Default abort is 80C, 12C below the P40's slowdown point.
+# Cooling first, stopping last (user, 2026-12-26: runs should stop less):
+# at 12C below the card's own slowdown point (nvidia-smi's "GPU Slowdown
+# Temp") the guard lowers the card's power limit 10W (at most once a minute,
+# never below the card's minimum; needs root or passwordless sudo, else it
+# only warns). The workload is stopped only 3C below slowdown: P40 89C,
+# 2060 87C, 1080 93C, 1660 Super 90C. 80C if slowdown cannot be read.
 #
 # Also refuses to run if the temperature cannot be READ -- running a long
 # job blind on this card is the exact thing this script prevents.
@@ -21,7 +26,7 @@
 #
 #   --gpu N|NAME       GPU to watch: an nvidia-smi index, or a name
 #                      substring like "P40" (PREFERRED -- see note below)
-#   --max-temp C       abort the workload at/above this (default 80)
+#   --max-temp C       abort the workload at/above this (default: slowdown - 3)
 #   --power-limit W    cap board power before running; restored on exit.
 #                      Needs root. P40 accepts 125-250W, default 250W.
 #   --poll S           seconds between samples (default 5)
@@ -32,7 +37,7 @@
 #       3 if the GPU could not be read.
 set -uo pipefail
 
-GPU=0; MAX_TEMP=80; POLL=5; LOG=""; PLIMIT=""; WATCH=0
+GPU=0; MAX_TEMP=""; POLL=5; LOG=""; PLIMIT=""; WATCH=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --gpu) GPU="$2"; shift 2;;
@@ -78,6 +83,11 @@ if [[ -n "$GPU" && $GPU_IS_INDEX -eq 0 ]]; then
   GPU="$(cut -d, -f1 <<<"$MATCHES" | tr -dc '0-9')"
   echo "resolved --gpu to nvidia-smi index $GPU"
 fi
+if [[ -z "$MAX_TEMP" ]]; then
+  SLOW="$(nvidia-smi -i "$GPU" -q -d TEMPERATURE 2>/dev/null | grep -m1 'GPU Slowdown Temp' | tr -dc '0-9')"
+  if [[ -n "$SLOW" ]]; then MAX_TEMP=$((SLOW - 3)); else MAX_TEMP=80; fi
+  echo "max temp ${MAX_TEMP}C (slowdown ${SLOW:-unread}C - 3)"
+fi
 
 read_temp() { nvidia-smi -i "$GPU" --query-gpu=temperature.gpu --format=csv,noheader 2>/dev/null | tr -dc '0-9'; }
 read_row()  { nvidia-smi -i "$GPU" --query-gpu=temperature.gpu,power.draw,utilization.gpu,fan.speed \
@@ -117,6 +127,24 @@ fi
 [[ -n "$LOG" ]] && { [[ -s "$LOG" ]] || echo "iso_time,temp_c,power_w,util_pct,fan_pct" >> "$LOG"; }
 
 PEAK="$T0"
+SOFT=$(( ${SLOW:-92} - 12 ))  # lower the power limit from here
+LAST_STEP=0
+SUDO=""; [[ $EUID -eq 0 ]] || SUDO="sudo -n"
+cool() {
+  local now cur min new
+  now=$(date +%s); (( now - LAST_STEP >= 60 )) || return 0
+  LAST_STEP=$now
+  cur="$(nvidia-smi -i "$GPU" --query-gpu=power.limit --format=csv,noheader,nounits | cut -d. -f1 | tr -dc '0-9')"
+  min="$(nvidia-smi -i "$GPU" --query-gpu=power.min_limit --format=csv,noheader,nounits | cut -d. -f1 | tr -dc '0-9')"
+  [[ -n "$cur" && -n "$min" ]] || return 0
+  new=$(( cur - 10 )); (( new < min )) && new=$min
+  (( new < cur )) || return 0
+  if $SUDO nvidia-smi -i "$GPU" -pl "$new" >/dev/null 2>&1; then
+    echo "$(date -Is) GPU $GPU at $1C >= ${SOFT}C: power limit ${cur}W -> ${new}W"
+  else
+    echo "$(date -Is) GPU $GPU at $1C >= ${SOFT}C: could not lower the power limit (no root/sudo)" >&2
+  fi
+}
 sample() {
   local row t
   row="$(read_row)"; t="${row%%,*}"
@@ -124,6 +152,7 @@ sample() {
   (( t > PEAK )) && PEAK="$t"
   [[ -n "$LOG" ]] && echo "$(date -Is),$row" >> "$LOG"
   if (( t >= MAX_TEMP )); then return 2; fi
+  (( t >= SOFT )) && cool "$t"
   return 0
 }
 

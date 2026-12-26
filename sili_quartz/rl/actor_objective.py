@@ -502,7 +502,8 @@ class SelfPredictor(nn.Module):
     """A predictor of the model's own next state, for learning progress as a reward (--reward progress).
 
     State of a turn: the hidden state at the user turn's end, averaged within each of `groups` layer groups,
-    each projected to `dim` by a fixed random projection and scaled to unit RMS. A linear map predicts the
+    each averaged down to `dim` columns of adjacent units (not a fixed random projection: that was a frozen
+    random target), scaled to unit RMS. A linear map predicts the
     next turn's state from this one, trained on its own (inputs detached: it never changes the model) by
     mean squared error. `step` returns the error before the update; its fall over time is the learning
     progress (bend_proofs/learning_progress: 0 for a dark room and for noise, paid once per new learnable
@@ -511,9 +512,8 @@ class SelfPredictor(nn.Module):
     def __init__(self, d_model: int, n_layers: int, groups: int = 8, dim: int = 64, lr: float = 1e-3,
                  seed: int = 0):
         super().__init__()
-        g = torch.Generator().manual_seed(seed)
-        self.register_buffer("proj", torch.randn(d_model, dim, generator=g) / dim ** 0.5)
-        self.groups = groups
+        assert d_model % dim == 0, (d_model, dim)
+        self.groups, self.dim = groups, dim
         self.bounds = layer_group_bounds(n_layers, groups)
         self.lin = nn.Linear(groups * dim, groups * dim)
         self.opt = torch.optim.Adam(self.lin.parameters(), lr=lr)
@@ -522,7 +522,8 @@ class SelfPredictor(nn.Module):
     def state(self, hs, pos: int) -> Tensor:
         b = self.bounds
         x = torch.stack([torch.stack([hs[1 + l][0, pos] for l in range(b[g], b[g + 1])]).float().mean(0)
-                         for g in range(self.groups)]) @ self.proj
+                         for g in range(self.groups)])
+        x = x.view(self.groups, self.dim, -1).mean(-1)  # columns: averages of adjacent units
         x = x.flatten()
         return x / (x.pow(2).mean().sqrt() + 1e-6)
 
