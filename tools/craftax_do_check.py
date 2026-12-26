@@ -23,7 +23,8 @@ means the scene that drives DO exists, and 1 / p is the expected wait once in it
 
     python tools/craftax_do_check.py --run RUN_DIR --out OUT_DIR [--device cuda:0]
 
-GRU-core runs of examples/craftax_ctec.py (the hybrid core and examples/craftax_agent.py are not covered yet).
+Runs of examples/craftax_ctec.py, GRU or hybrid core (the hybrid: the search only; no bound through attention
+and normalization yet). examples/craftax_agent.py's network is not covered yet.
 """
 
 from __future__ import annotations
@@ -50,10 +51,13 @@ def load_net(run: Path, dev):
     import craftax_ctec as C
 
     args = json.loads((run / "log.jsonl").open().readline())["args"]
-    if args.get("core", "gru") != "gru":
-        raise SystemExit(f"{run}: core {args.get('core')}: not covered yet")
-    size, layers = int(args.get("layer_size", 512)), int(args.get("layers", 1))
-    net = C.ActorCriticRNN(64 * 64 * 3, 17, size, args.get("act", "relu"), "orthogonal", layers).to(dev)
+    size = int(args.get("layer_size", 512))
+    if args.get("core", "gru") == "hybrid":
+        net = C.HybridActorCritic(64 * 64 * 3, 17, size, args.get("init", "orthogonal"), int(args.get("layers", 4)),
+                                  int(args.get("seed", 0))).to(dev)
+    else:
+        net = C.ActorCriticRNN(64 * 64 * 3, 17, size, args.get("act", "relu"), "orthogonal",
+                               int(args.get("layers", 1))).to(dev)
     net.load_state_dict(torch.load(run / "final.pt", map_location=dev)["policy"])
     net.eval()
     for p in net.parameters():
@@ -130,8 +134,11 @@ def margin_and_p(net, frames_u8: torch.Tensor, K: int, do: int, grad: bool = Fal
     if grad:
         x.requires_grad_(True)
     N = x.shape[0]
-    h = torch.zeros(N, net.size * net.n_layers, device=x.device)
-    logits, _, _, _ = net(x[None].expand(K, -1, -1), torch.zeros(K, N, dtype=torch.bool, device=x.device), h)
+    if hasattr(net, "decoder"):  # the hybrid: the frame K times from a fresh carry (attention sees all K)
+        logits = net(x[None].expand(K, -1, -1), None, None)[0]
+    else:
+        h = torch.zeros(N, net.size * net.n_layers, device=x.device)
+        logits, _, _, _ = net(x[None].expand(K, -1, -1), torch.zeros(K, N, dtype=torch.bool, device=x.device), h)
     lg = logits[-1]
     others = torch.cat([lg[:, :do], lg[:, do + 1:]], 1)
     m = lg[:, do] - torch.logsumexp(others, 1)
@@ -278,7 +285,7 @@ def main() -> None:
                 out.append({k: v for k, v in r.items() if k != "view"})
                 if best is None or r["p_best"] > best[0]["p_best"]:
                     best = (r, frame)
-        ub = bound(net, sc, dir_frames, target, dev)
+        ub = None if hasattr(net, "decoder") else bound(net, sc, dir_frames, target, dev)  # no IBP through attention yet
         np.save(a.out / f"best_frame_{tname}.npy", best[1])
         res["targets"][tname] = {"p_best": best[0]["p_best"], "expected_wait": (1.0 / best[0]["p_best"]
                                  if best[0]["p_best"] > 0 else math.inf), "bound": ub, "best": best[0],
