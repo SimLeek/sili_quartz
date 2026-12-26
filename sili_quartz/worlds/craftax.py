@@ -49,6 +49,9 @@ from dataclasses import dataclass, field
 import numpy as np
 
 CLASSIC = "Craftax-Classic-Pixels-v1"
+# the inventory's items (state.inventory's fields; the vitals are drawn always, an item's icon once it is held)
+ITEMS = ("wood", "stone", "coal", "iron", "diamond", "sapling", "wood_pickaxe", "stone_pickaxe", "iron_pickaxe",
+         "wood_sword", "stone_sword", "iron_sword")
 FRAME = 64
 
 
@@ -92,12 +95,15 @@ class Coverage:
     steps: int = 0
     lives: list = field(default_factory=list)  # achievements unlocked in each finished life
     life_now: int = 0  # ... in the current life
+    held_steps: int = 0  # steps with any item in the inventory (its icons shown in the frame's bottom rows)
+    held: np.ndarray = field(init=False)  # each item kind (ITEMS) ever held
 
     def __post_init__(self):
         self.seen = np.zeros(self.map_shape, bool)
         self.walked = np.zeros(self.map_shape, bool)
         self.performed = np.zeros(self.n_actions, np.int64)
         self.achieved = np.zeros(self.n_achievements, bool)
+        self.held = np.zeros(len(ITEMS), bool)
 
     def start(self, block_map: np.ndarray, pos: np.ndarray, solid: set[int]) -> None:
         walkable = ~np.isin(block_map, list(solid))
@@ -117,7 +123,9 @@ class Coverage:
                 "actions": float((self.performed[1:] > 0).sum()) / (self.n_actions - 1),
                 "achievements": float(self.achieved.mean()),
                 "per_life": float(np.mean(self.lives if self.lives else [self.life_now])) / self.n_achievements,
-                "deaths": self.deaths, "steps": self.steps}
+                "deaths": self.deaths, "steps": self.steps,
+                "inv_share": self.held_steps / max(self.steps, 1), "inv_kinds": float(self.held.mean()),
+                "inv_ever": float(self.held.any())}
 
 
 class CraftaxWorlds:
@@ -191,11 +199,21 @@ class CraftaxWorlds:
             return st.replace(mob_map=mob_map, **out)
 
         self._clear_hostile = jax.jit(jax.vmap(clear_hostile))
+
+        def held_and_facing(st):
+            """One world: (items held (len(ITEMS),) int, the block type in front of the player)."""
+            inv = jnp.stack([getattr(st.inventory, k) for k in ITEMS])
+            h, w = st.map.shape
+            f = st.player_position + jnp.asarray(DIRECTIONS)[st.player_direction]
+            return inv, st.map[jnp.clip(f[0], 0, h - 1), jnp.clip(f[1], 0, w - 1)]
+
+        self._held_facing = jax.jit(jax.vmap(held_and_facing))
         maps, pos = np.asarray(self.state.map), np.asarray(self.state.player_position)
         self.coverage = [Coverage(maps.shape[1:], OBS_DIM, self.n_actions, len(Achievement)) for _ in range(n)]
         for c, m, p in zip(self.coverage, maps, pos):
             c.start(m, p, self.solid)
         self.frames = self._frames(obs)
+        self.facing = np.asarray(self._held_facing(self.state)[1])  # the block in front, at the next decision
 
     @staticmethod
     def _frames(obs) -> np.ndarray:
@@ -229,15 +247,19 @@ class CraftaxWorlds:
     def step(self, actions: np.ndarray) -> dict:
         """One step of every world. actions (n,) int. Returns {"frames": (n, 64, 64, 3) uint8, "died": (n,) bool,
         "effective": (n,) bool (the action's outcome differed from NOOP's), "dug": (n,) bool (a sapling dug up),
-        "reward": (n,) float32 (the game's reward; never used by the intrinsic agent)}."""
+        "reward": (n,) float32 (the game's reward; never used by the intrinsic agent), "facing": (n,) int (the block
+        type in front of the player after the step: evaluation only, e.g. p(DO) facing a tree)}."""
         jax = self.jax
         self.key, k = jax.random.split(self.key)
         obs, st, done, eff, dug, rew = self._step(jax.random.split(k, self.n), self.state, self.jnp.asarray(actions, self.jnp.int32))
         self.state = st
         died, eff, dug = np.asarray(done), np.asarray(eff), np.asarray(dug)
         pos, ach = np.asarray(st.player_position), np.asarray(st.achievements)
+        inv, facing = (np.asarray(x) for x in self._held_facing(st))
         for i, c in enumerate(self.coverage):
             c.steps += 1
+            c.held |= inv[i] > 0
+            c.held_steps += int((inv[i] > 0).any())
             c.visit(pos[i])
             if eff[i]:
                 c.performed[int(actions[i])] += 1
@@ -250,9 +272,12 @@ class CraftaxWorlds:
         if died.any():
             self._respawn(died)
             obs = self._render()  # the respawned view
+            facing = np.asarray(self._held_facing(self.state)[1])
+        self.facing = facing
         frames = self._frames(obs)
         self.frames = frames
-        return {"frames": frames, "died": died, "effective": eff, "dug": dug, "reward": np.asarray(rew, np.float32)}
+        return {"frames": frames, "died": died, "effective": eff, "dug": dug, "reward": np.asarray(rew, np.float32),
+                "facing": facing}
 
     def _render(self):
         if not hasattr(self, "_render_fn"):

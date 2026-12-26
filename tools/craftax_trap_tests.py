@@ -6,6 +6,9 @@ uniform policy has one test (nothing to freeze). A test waits for its run (the q
 
     python tools/craftax_trap_tests.py --code ~/sq_trap --out ~/results_data/craftax/traptest [--dry-run]
 
+--kind do_check submits instead, per GRU-core C-TeC run, tools/craftax_do_check.py (can the run ever take DO
+facing a tree or grass, i.e. ever fill the inventory bar: read off the network; CPU only).
+
 Runs (Bee ~/results_data/craftax): the first matrix in abl/ (seeds 0-2; seed 0 of four arms in v2_*; some data
 folders keep the arms' names from before the 2026-12-25 rename), the plus matrix in plus/ (seeds 0-4).
 """
@@ -75,6 +78,7 @@ def main() -> None:
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--order0", type=float, default=3000)
     ap.add_argument("--only", default="", help="comma list: these arms' tests only")
+    ap.add_argument("--kind", choices=("trap", "do_check"), default="trap")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     code, out, root = a.code.expanduser(), a.out.expanduser(), a.root.expanduser()
@@ -88,6 +92,25 @@ def main() -> None:
     queued = {j["id"] for j in json.loads(qpath.read_text())["jobs"]} if qpath.exists() else set()
     for name, seed, script, args, run, after in runs(root):
         if keep is not None and name not in keep:
+            continue
+        if a.kind == "do_check":
+            if script != "ctec" or name == "uniform_policy" or "--core hybrid" in args:
+                continue  # the agent's network and the hybrid core: not covered yet
+            k += 1
+            jid = f"DOCHK_{name}_s{seed}"
+            if jid in queued:
+                continue
+            test = out / f"{name}_s{seed}"
+            cmd = f"{py} tools/craftax_do_check.py --run {run} --out {test} > {test}.out 2>&1"
+            argv = [a.python, str(a.runner), "--queue", str(a.queue.expanduser()), "add", "--id", jid, "--order",
+                    str(a.order0 + k), "--cwd", str(code), "--gpu-any", "", "--mem", "0", "--cpu", "1",
+                    "--ram", "2.5", "--cmd", cmd, "--note", f"Craftax DO check (can it ever fill the inventory): "
+                    f"{name} seed {seed}"]
+            if after:
+                argv += ["--after", after]
+            print(jid, "after=" + (after or "-"), "ok" if (after or (run / "final.pt").exists()) else "MISSING final.pt")
+            if not a.dry_run:
+                subprocess.run(argv, check=True, env=os.environ.copy())
             continue
         modes = ("none",) if name == "uniform_policy" else ("frozen", "learning")
         for mode in modes:
