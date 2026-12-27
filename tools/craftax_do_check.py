@@ -265,7 +265,10 @@ def main() -> None:
     fd = fade(a.run)
     print(json.dumps({"fade": fd}), flush=True)
     args = json.loads((a.run / "log.jsonl").open().readline())["args"]
-    if "learner" in args or not (a.run / "final.pt").exists() or a.fade_only:  # the agent's network, no network
+    ck = a.run / "final.pt"
+    agent = "learner" in args or (ck.exists() and "policy" not in torch.load(ck, map_location="cpu", mmap=True,
+                                                                              weights_only=False))
+    if agent or not ck.exists() or a.fade_only:  # the agent's network (examples/craftax_agent.py) or none
         f = a.out / "do_check.json"
         old = json.loads(f.read_text()) if f.exists() else {"run": str(a.run), "targets": None}
         f.write_text(json.dumps(old | {"fade": fd}, indent=1))  # an earlier network check kept
