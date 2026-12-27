@@ -166,3 +166,62 @@ def test_a_large_job_that_does_not_fit_holds_its_card_against_later_jobs():
     # big (9 + 0.5 > 6 free) holds the P40: small waits, other goes to the 2060. huge can never fit the 2060
     # (above its cap), so it holds nothing.
     assert got == {"other": "2060"}
+
+
+def test_a_host_runs_at_most_max_jobs(monkeypatch):
+    import tools.run_queue as rq
+
+    monkeypatch.setattr(rq, "HOSTS", {"laptop": {"ssh": "u@h", "key": "k", "home": "/home/Bee", "root": "/r/bee",
+                                                 "python": "/r/py", "gpus": {"Ti": 5.5}, "cpu_slots": 4,
+                                                 "ram_free_gib": 4, "max_jobs": 2}})
+    monkeypatch.setattr(rq, "remote_ram", lambda name: 30.0)
+    q = {"jobs": [{"id": "R", "order": 0, "status": "running", "host": "laptop", "gpu_any": ["Ti"], "gpu": "Ti",
+                   "mem": 1.0, "cpu": 1.0, "pid": 1}]
+         + [{"id": f"J{i}", "order": i + 1, "status": "pending", "cmd": "x", "gpu_any": ["Ti"], "mem": 1.0,
+             "cpu": 1.0, "ram": 1.0} for i in range(3)]}
+    out = rq.next_jobs(q, {}, 14, {"Ti": (0, 5.8)})
+    # one running + one new = 2; memory (3 x 1 GiB) and CPU slots (4) would have allowed all three
+    assert [j["id"] for j in out] == ["J0"]
+
+
+def test_remote_status_with_an_empty_rc_file_does_not_crash(monkeypatch):
+    import types
+
+    import tools.run_queue as rq
+
+    monkeypatch.setattr(rq, "HOSTS", {"ai0": {"ssh": "u@h", "key": "k", "home": "/home/Bee", "root": "/r/bee",
+                                              "python": "/r/py", "gpus": {"1080": 7.0}}})
+    # A: rc file there but still empty, alive (ending); B: rc 0; C: rc 3; D: no rc file, gone
+    out = "A rc: alive\nB rc:0 gone\nC rc:3 gone\nD rc: gone\n"
+    monkeypatch.setattr(rq, "_ssh", lambda h, cmd: types.SimpleNamespace(stdout=out))
+    monkeypatch.setattr(rq, "_rsync", lambda *a, **k: None)
+    q = {"jobs": [{"id": i, "status": "running", "host": "ai0", "rrc": f"/r/{i}.rc", "rpid": 1, "rlog": "l",
+                   "log": "l"} for i in "ABCD"]}
+    rq.refresh_remote(q)
+    assert [(j["status"], j.get("rc")) for j in q["jobs"]] == [("running", None), ("done", 0), ("failed", 3),
+                                                              ("failed", None)]
+
+
+def test_finished_remote_results_are_freed_on_the_host_except_what_a_running_job_uses(monkeypatch):
+    import types
+
+    import tools.run_queue as rq
+
+    h = {"ssh": "u@h", "key": "k", "home": "/home/Bee", "root": "/r/bee", "python": "/r/py", "gpus": {"Ti": 5.5}}
+    monkeypatch.setattr(rq, "HOSTS", {"laptop": h})
+    calls = []
+
+    def ssh(host, cmd, timeout=None):
+        calls.append(cmd)
+        return types.SimpleNamespace(stdout="A rc:0 gone\nB rc: alive\n")
+
+    monkeypatch.setattr(rq, "_ssh", ssh)
+    monkeypatch.setattr(rq, "_rsync", lambda *a, **k: True)
+    T = "/home/Bee/results_data/craftax"
+    q = {"jobs": [{"id": "A", "status": "running", "host": "laptop", "rrc": "a.rc", "rpid": 1, "rlog": "l", "log": "l",
+                   "cmd": f"py x.py --resume {T}/run_s0/final.pt --out {T}/trap/a > {T}/trap/a.out 2>&1"},
+                  {"id": "B", "status": "running", "host": "laptop", "rrc": "b.rc", "rpid": 2, "rlog": "l", "log": "l",
+                   "cmd": f"py x.py --resume {T}/run_s0/final.pt --frozen --out {T}/trap/b > {T}/trap/b.out 2>&1"}]}
+    rq.refresh_remote(q)
+    # A's outputs go; the final.pt B still reads stays; nothing outside the host's results tree is named
+    assert calls[-1] == "rm -rf /r/bee/results_data/craftax/trap/a /r/bee/results_data/craftax/trap/a.out"

@@ -141,13 +141,27 @@ def remap(host: dict, text: str) -> str:
     return text.replace(host["home"].rstrip("/") + "/", host["root"].rstrip("/") + "/")
 
 
+def _result_paths(h: dict, cmd: str) -> set[str]:
+    """The host's copies of what a job writes or was given in the results tree: --out, the > log, --resume."""
+    parts, out = cmd.split(), set()
+    tree = h["root"].rstrip("/") + "/results_data/"
+    for k, tok in enumerate(parts[:-1]):
+        if tok in ("--out", ">", "--resume"):
+            p = remap(h, os.path.expanduser(parts[k + 1]))
+            if p.startswith(tree) and len(p) > len(tree):
+                out.add(p.rstrip("/"))
+    return out
+
+
 def refresh_remote(q: dict) -> None:
     """Remote running jobs: done / failed from their rc file (one ssh per host); results copied back."""
     for name, h in HOSTS.items():
         jobs = [j for j in q["jobs"] if j.get("status") == "running" and j.get("host") == name]
         if not jobs:
             continue
-        probe = "; ".join(f"echo {j['id']} $(cat {j['rrc']} 2>/dev/null || echo -) "
+        # rc: always marks the field: an rc file that exists but is still empty (the job is ending) left a
+        # two-field line and crashed the runner
+        probe = "; ".join(f"echo {j['id']} rc:$(cat {j['rrc']} 2>/dev/null) "
                           f"$(kill -0 {j['rpid']} 2>/dev/null && echo alive || echo gone)" for j in jobs)
         try:
             out = _ssh(h, probe).stdout
@@ -156,17 +170,26 @@ def refresh_remote(q: dict) -> None:
         state = {ln.split()[0]: ln.split()[1:] for ln in out.strip().splitlines() if ln.split()}
         finished = []
         for j in jobs:
-            rc_s, live = state.get(j["id"], ["-", "alive"])
-            if rc_s != "-" or live == "gone":
-                rc = int(rc_s) if rc_s not in ("-", "") else None
+            rc_s, live = state.get(j["id"], ["rc:", "alive"])
+            rc_s = rc_s.removeprefix("rc:")
+            if rc_s or live == "gone":
+                rc = int(rc_s) if rc_s.lstrip("-").isdigit() else None
                 j["rc"], j["ended"] = rc, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 j["status"] = "done" if rc == 0 else "failed"
                 finished.append(j)
         if finished:
             res = os.path.expanduser("~/results_data/")
-            _rsync(h, f"{h['ssh']}:{h['root'].rstrip('/')}/results_data/", res, ["--update"])
+            ok = _rsync(h, f"{h['ssh']}:{h['root'].rstrip('/')}/results_data/", res, ["--update"])
             for j in finished:
                 _rsync(h, f"{h['ssh']}:{j['rlog']}", j["log"])
+            if ok:  # copied here: free the host's disk (the laptop filled up), except what a running job uses
+                keep = set().union(*(_result_paths(h, k.get("cmd", "")) for k in jobs if k not in finished))
+                drop = sorted(set().union(*(_result_paths(h, j.get("cmd", "")) for j in finished)) - keep)
+                if drop:
+                    try:
+                        _ssh(h, "rm -rf " + " ".join(shlex.quote(p) for p in drop), timeout=60)
+                    except subprocess.SubprocessError:
+                        pass
 
 
 def refresh(q: dict) -> None:
@@ -272,6 +295,7 @@ def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = 
             used[j["gpu"]] = used.get(j["gpu"], 0.0) + float(j.get("mem", 0))
     cpu = sum(float(j.get("cpu", 1)) for j in running if packed(j) and not j.get("host"))
     host_cpu = {n: sum(float(j.get("cpu", 1)) for j in running if j.get("host") == n) for n in HOSTS}
+    host_jobs = {n: sum(1 for j in running if j.get("host") == n) for n in HOSTS}  # against a host's max_jobs
     host_ram = {}  # host -> available GiB less what is committed to recent / this pass's jobs
     free_now = {}  # GPU -> free GiB, less what this pass already placed
     held = set()  # GPUs reserved by the earliest packed job that does not fit yet: later jobs may not start there
@@ -296,6 +320,8 @@ def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = 
             if hn is not None:
                 h = HOSTS[hn]
                 if host_cpu[hn] + need_cpu > h.get("cpu_slots", float("inf")):
+                    continue
+                if host_jobs[hn] + 1 > h.get("max_jobs", float("inf")):  # e.g. the laptop: heat, not memory
                     continue
                 if hn not in host_ram:
                     host_ram[hn] = remote_ram(hn)
@@ -328,6 +354,7 @@ def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = 
             cpu += need_cpu
         else:
             host_cpu[hn] += need_cpu
+            host_jobs[hn] += 1
             host_ram[hn] -= float(j.get("ram", 2.0))
         out.append(j)
     return out
