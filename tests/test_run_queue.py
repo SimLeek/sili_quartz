@@ -151,3 +151,18 @@ def test_remote_host_packing_ram_floor_and_paths(monkeypatch):
     cmd = f"bash tools/gpu_guard.sh -- {rq.sys.executable} run.py --out /home/Bee/results_data/x > /home/Bee/results_data/x.out"
     assert rq.remap(h, cmd) == "bash tools/gpu_guard.sh -- /r/py run.py --out /r/bee/results_data/x > /r/bee/results_data/x.out"
     assert rq.host_of("1080") == "ai0" and rq.host_of("P40") is None
+
+
+def test_a_large_job_that_does_not_fit_holds_its_card_against_later_jobs():
+    rq = _rq()
+    table = {"Tesla P40": (0, 6.0), "NVIDIA GeForce RTX 2060": (1, 5.8)}
+    caps = {"P40": 22.0, "2060": 5.2}
+    jobs = [{"id": "r", "order": 1, "status": "running", "gpu_any": ["P40"], "gpu": "P40", "mem": 16.0, "pid": 1},
+            {"id": "big", "order": 2, "status": "pending", "gpu_any": ["P40"], "mem": 9.0},
+            {"id": "small", "order": 3, "status": "pending", "gpu_any": ["P40"], "mem": 2.0},
+            {"id": "other", "order": 4, "status": "pending", "gpu_any": ["P40", "2060"], "mem": 2.0},
+            {"id": "huge", "order": 0, "status": "pending", "gpu_any": ["2060"], "mem": 30.0}]
+    got = {j["id"]: j["gpu"] for j in rq.next_jobs({"jobs": jobs}, caps, 14, table)}
+    # big (9 + 0.5 > 6 free) holds the P40: small waits, other goes to the 2060. huge can never fit the 2060
+    # (above its cap), so it holds nothing.
+    assert got == {"other": "2060"}

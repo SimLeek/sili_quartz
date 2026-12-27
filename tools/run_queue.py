@@ -274,6 +274,7 @@ def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = 
     host_cpu = {n: sum(float(j.get("cpu", 1)) for j in running if j.get("host") == n) for n in HOSTS}
     host_ram = {}  # host -> available GiB less what is committed to recent / this pass's jobs
     free_now = {}  # GPU -> free GiB, less what this pass already placed
+    held = set()  # GPUs reserved by the earliest packed job that does not fit yet: later jobs may not start there
     done = {j["id"] for j in q["jobs"] if j.get("status") == "done"}
     out = []
     for j in sorted((j for j in q["jobs"] if j.get("status", "pending") == "pending"), key=lambda j: j["order"]):
@@ -300,7 +301,7 @@ def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = 
                     host_ram[hn] = remote_ram(hn)
                 if host_ram[hn] - float(j.get("ram", 2.0)) < h.get("ram_free_gib", 4.0):
                     continue
-            if g in excl or used.get(g, 0.0) + mem > {**caps, **(HOSTS[hn]["gpus"] if hn else {})}.get(g, 0.0):
+            if g in excl or g in held or used.get(g, 0.0) + mem > {**caps, **(HOSTS[hn]["gpus"] if hn else {})}.get(g, 0.0):
                 continue
             if g not in free_now:
                 row = find_gpu(table or {}, g)
@@ -309,6 +310,12 @@ def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = 
                 pick = g
                 break
         if j["gpu_any"] and pick is None:
+            # without this, smaller later jobs keep filling the card and a large job never starts (a 9 GiB
+            # profile waited 30 h on the P40); the card drains until it fits. Never for a job above the card's cap.
+            g = j["gpu_any"][0]
+            hn = host_of(g)
+            if g not in held and mem <= {**caps, **(HOSTS[hn]["gpus"] if hn else {})}.get(g, 0.0):
+                held.add(g)
             continue
         if not j["gpu_any"] and cpu + need_cpu > cpu_slots:
             continue
