@@ -614,6 +614,7 @@ def main() -> None:
         h0 = h.clone() if torch.is_tensor(h) else h
         if prefix and ctx_hist:  # --context: the window starts at the oldest kept rollout, its frames a prefix
             wc, pre, wtr = ctx_hist[0][1], torch.cat([e[0] for e in ctx_hist]).float() / 255.0, ctx_hist[0][2]
+            wtr = None if wtr is None else wtr.to(dev)  # kept in CPU RAM: only the window start's are needed here
         else:
             wc, pre, wtr = h0, None, trc
         recs = None
@@ -944,13 +945,30 @@ def main() -> None:
         mp(None)
         if memp:
             row["mem"] = {k: list(v) for k, v in memp.items()}
+            # what stays alive between updates: the live CUDA tensors by shape (a creep shows as a shape whose
+            # count rises update after update)
+            import gc
+            live: dict = {}
+            for o in gc.get_objects():
+                try:
+                    if torch.is_tensor(o) and o.is_cuda:
+                        k = f"{tuple(o.shape)} {str(o.dtype)[6:]}"
+                        c, b = live.get(k, (0, 0))
+                        live[k] = (c + 1, b + o.untyped_storage().nbytes())
+                except Exception:
+                    pass
+            row["mem_live"] = {"allocated": round(torch.cuda.memory_allocated(dev) / 2**30, 3),
+                               "by_shape": {k: [c, round(b / 2**30, 4)] for k, (c, b) in
+                                            sorted(live.items(), key=lambda kv: -kv[1][1])[:12]}}
         log.write(json.dumps(row) + "\n")
         log.flush()
         if upd % 10 == 0:
             print(json.dumps({k: row[k] for k in ("update", "steps", "t", "entropy", "intrinsic_raw", "crl_acc",
                                                   "life_game_return", "coverage") if k in row}), flush=True)
         if prefix and a.context > 1:
-            ctx_hist.append(((o_buf * 255.0).round().to(torch.uint8), h0, trc))
+            # the traces at each kept rollout's start go to CPU RAM (0.19 GiB each at 1024 frames; 15 on the GPU
+            # were 2.8 GiB, and only the oldest is read, at the window start)
+            ctx_hist.append(((o_buf * 255.0).round().to(torch.uint8), h0, None if trc is None else trc.to("cpu")))
             ctx_hist = ctx_hist[-(a.context - 1):]
         if a.ebptt and recs:  # the traces at the next rollout's start: this rollout's writes added
             if a.mem_profile and dev.type == "cuda":

@@ -137,3 +137,19 @@ def test_vectorized_update_matches_the_token_loop():
             print(f"layer {i}: relative error {err:.2e}")
             assert err < 1e-3, err
         assert torch.allclose(ref.slope[i], fast.slope[i], atol=1e-5)
+
+
+def test_recordings_are_freed_without_the_cycle_collector():
+    import gc
+    import weakref
+
+    dec = _dec()
+    gc.disable()
+    try:
+        with torch.no_grad(), E.record(dec) as recs:
+            dec(torch.randn(2, 8, 64))
+        ref = weakref.ref(next(iter(recs.values()))["u"])
+        del recs
+        assert ref() is None
+    finally:
+        gc.enable()

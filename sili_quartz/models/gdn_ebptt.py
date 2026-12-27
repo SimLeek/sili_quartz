@@ -63,6 +63,11 @@ class GDNTraces:
     def select(self, rows: Tensor) -> "GDNTraces":
         return self._map(lambda v: v[rows])
 
+    def to(self, device) -> "GDNTraces":
+        t = self._map(lambda v: v.to(device))
+        t.slope = {i: v.to(device) for i, v in self.slope.items()}
+        return t
+
 
 @contextlib.contextmanager
 def record(decoder):
@@ -108,6 +113,9 @@ def record(decoder):
             for name in ("u", "key", "value", "g", "beta"):
                 if isinstance(r[name], list):
                     r[name] = torch.cat(r[name], 1)
+        # wrap calls itself, so its closure cell holds it: a cycle through recs that only the cycle collector
+        # frees (a 1024-frame window's recordings piled up for ~20 rollouts, up to 1.5 GiB, between collections)
+        del wrap
 
 
 @torch.no_grad()
