@@ -240,3 +240,22 @@ def test_gpu_table_skips_a_host_printing_an_error_instead_of_gpus(monkeypatch):
         stdout=replies["laptop" if h["ssh"] == "u@h" else "ai0"]))
     monkeypatch.setattr(rq.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="garbage\n"))
     assert rq.gpu_table() == {"1080": (0, 7000 / 1024)}
+
+
+def test_two_alike_cards_on_a_host_are_told_apart_by_index(monkeypatch):
+    import types
+
+    import tools.run_queue as rq
+
+    monkeypatch.setattr(rq, "HOSTS", {"ai0": {"ssh": "u@h", "key": "k", "gpus": {"1080#0": 7.0, "1080#2": 7.0,
+                                                                                  "1660": 5.0}}})
+    smi = "0, NVIDIA GeForce GTX 1080, 7000\n1, NVIDIA GeForce GTX 1660 SUPER, 5000\n2, NVIDIA GeForce GTX 1080, 8000\n"
+    monkeypatch.setattr(rq, "_ssh", lambda h, cmd, timeout=None: types.SimpleNamespace(stdout=smi))
+    monkeypatch.setattr(rq.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout=""))
+    monkeypatch.setattr(rq, "remote_ram", lambda hn: 100.0)
+    table = rq.gpu_table()
+    assert table == {"1080#0": (0, 7000 / 1024), "1080#2": (2, 8000 / 1024), "1660": (1, 5000 / 1024)}
+    q = {"jobs": [{"id": f"j{k}", "order": k, "status": "pending", "gpu_any": ["P40", "1080"], "mem": 6.0,
+                   "cpu": 1, "ram": 2} for k in range(3)]}
+    picked = [j["gpu"] for j in rq.next_jobs(q, caps={"P40": 0.0}, cpu_slots=8, table=table)]
+    assert picked == ["1080#0", "1080#2"]  # one 6 GiB job per 7 GiB card; the third waits

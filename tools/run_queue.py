@@ -127,6 +127,24 @@ def _rsync(host: dict, src: str, dst: str, extra: list | None = None, timeout: f
         return False
 
 
+def _gpu_base(key: str) -> str:
+    """A GPU key's name part: "1080#2" -> "1080" (a host with two alike cards names each as NAME#INDEX)."""
+    return key.split("#")[0]
+
+
+def _gpu_index(key: str) -> int | None:
+    """The nvidia-smi index a NAME#INDEX key pins, else None."""
+    return int(key.split("#")[1]) if "#" in key else None
+
+
+def _gpu_keys(want: str, caps: dict) -> list[str]:
+    """The GPU keys a job's --gpu-any entry can use: itself, or every NAME#INDEX card of that name."""
+    if want in caps or any(want in h.get("gpus", {}) for h in HOSTS.values()):
+        return [want]
+    pinned = [k for h in HOSTS.values() for k in h.get("gpus", {}) if "#" in k and _gpu_base(k) == want]
+    return pinned or [want]
+
+
 def host_of(gpu: str | None) -> str | None:
     """The remote host whose GPU this is (None: this machine)."""
     for name, h in HOSTS.items():
@@ -273,7 +291,7 @@ def gpu_table() -> dict[str, tuple[int, float]]:
             continue
         for i, gname, free in _smi_rows(r.stdout):
             for short in h.get("gpus", {}):
-                if short in gname:
+                if _gpu_base(short) in gname and _gpu_index(short) in (None, int(i)):
                     rows[short] = (int(i), float(free) / 1024)
     try:
         out = subprocess.run(q_, capture_output=True, text=True, timeout=30).stdout
@@ -325,7 +343,8 @@ def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = 
             continue
         need_cpu = float(j.get("cpu", 1))
         mem, pick = float(j.get("mem", 0)), None
-        for g in j["gpu_any"]:
+        cands = [k for w in j["gpu_any"] for k in _gpu_keys(w, caps)]
+        for g in cands:
             hn = host_of(g)
             if hn is None and cpu + need_cpu > cpu_slots:
                 continue
@@ -350,7 +369,7 @@ def next_jobs(q: dict, caps: dict[str, float] | None = None, cpu_slots: float = 
         if j["gpu_any"] and pick is None:
             # without this, smaller later jobs keep filling the card and a large job never starts (a 9 GiB
             # profile waited 30 h on the P40); the card drains until it fits. Never for a job above the card's cap.
-            g = j["gpu_any"][0]
+            g = cands[0]
             hn = host_of(g)
             if g not in held and mem <= {**caps, **(HOSTS[hn]["gpus"] if hn else {})}.get(g, 0.0):
                 held.add(g)
@@ -409,7 +428,9 @@ def launch_remote(j: dict, logdir: Path, table: dict) -> bool:
     n = str(max(1, int(round(float(j.get("cpu", 1))))))
     env = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "OMP_NUM_THREADS": n, "MKL_NUM_THREADS": n,
            "OPENBLAS_NUM_THREADS": n, "XLA_FLAGS": f"--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads={n}",
-           "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "QUEUE_GPU": j["gpu"], "CUDA_VISIBLE_DEVICES": str(table[j["gpu"]][0]),
+           "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(table[j["gpu"]][0]),
+           # gpu_guard finds its card by name, or by index where the name is not unique (NAME#INDEX)
+           "QUEUE_GPU": j["gpu"] if _gpu_index(j["gpu"]) is None else str(table[j["gpu"]][0]),
            **h.get("env", {})}
     tag = time.strftime("%Y%m%dT%H%M%S", time.gmtime())  # per launch: a killed earlier launch cannot write this rc
     rlog, rrc = f"{logs}/{j['id']}.{tag}.log", f"{logs}/{j['id']}.{tag}.rc"
