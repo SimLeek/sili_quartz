@@ -284,6 +284,23 @@ class CraftaxWorlds:
             self._render_fn = self.jax.jit(self.jax.vmap(self.env.get_obs))
         return self._render_fn(self.state)
 
+    def state_dict(self) -> dict:
+        """Everything a continued run needs: every world's game state, the step key, spawns, coverage, the
+        current frames and facing blocks (numpy / plain Python, for torch.save)."""
+        return {"state": [np.asarray(x) for x in self.jax.tree_util.tree_leaves(self.state)],
+                "key": np.asarray(self.key), "spawn": self.spawn.copy(), "coverage": self.coverage,
+                "frames": self.frames.copy(), "facing": np.asarray(self.facing).copy()}
+
+    def load_state_dict(self, d: dict) -> None:
+        """Back to a state_dict() of worlds made with the same count and seed."""
+        jax, jnp = self.jax, self.jnp
+        leaves, tree = jax.tree_util.tree_flatten(self.state)
+        assert len(leaves) == len(d["state"]), "a state_dict of different worlds"
+        self.state = jax.tree_util.tree_unflatten(tree, [jnp.asarray(x) for x in d["state"]])
+        self.key = jnp.asarray(d["key"])
+        self.spawn, self.coverage = np.array(d["spawn"]), d["coverage"]
+        self.frames, self.facing = np.array(d["frames"]), np.array(d["facing"])  # writable copies
+
     def report(self) -> dict:
         """Coverage averaged over the worlds, and each world's."""
         per = [c.report() for c in self.coverage]

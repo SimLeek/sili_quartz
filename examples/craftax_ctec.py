@@ -574,10 +574,17 @@ def main() -> None:
     surp_v, surp_n, decisions = None, 0, 0
     r_count, r_mean, r_m2 = 0, 0.0, 0.0  # running mean / variance of the intrinsic reward (Welford, batched)
     n_updates = max(1, int(a.total_steps) // (a.num_steps * n))
-    log = (a.out / "log.jsonl").open("w")
+    # A save request mid-run (touch <out>/save.request; run_queue.py save NAME) writes <out>/resume.pt: the
+    # weights, optimizer states, counters, RNG and world state. Started again with the same command, the run
+    # continues from it (renamed resume.loaded.pt once loaded, so a later start does not reuse it).
+    resume_pt, cont = a.out / "resume.pt", None
+    if resume_pt.exists() and not a.resume:
+        cont = torch.load(resume_pt, map_location=dev, weights_only=False)
+    log = (a.out / "log.jsonl").open("a" if cont else "w")
     n_params = {"policy": sum(p.numel() for p in net.parameters()),
                 "critic": sum(p.numel() for p in critic.parameters())} if not a.uniform_policy else {}
-    log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "params": n_params}) + "\n")
+    if not cont:
+        log.write(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "params": n_params}) + "\n")
 
     def obs_now() -> torch.Tensor:
         return torch.from_numpy(worlds.frames).to(dev).float().flatten(1) / 255.0
@@ -600,6 +607,32 @@ def main() -> None:
     trc = EB.GDNTraces() if a.ebptt else None  # e-BPTT traces at the current rollout's start (h0)
     last_reset = torch.ones(n, dtype=torch.bool, device=dev)  # a life starts at the first step
     t0, upd, life_ret, rets = time.time(), 0, np.zeros(n), []
+    mods = {"policy": net, "critic": critic, "idm_head": idm_head, "pred": pred, "selfpred": selfpred}
+    opts = {"opt": opt, "copt": copt, "selfpred_opt": getattr(selfpred, "opt", None)}
+    if cont:
+        for k, m in mods.items():
+            if m is not None:
+                m.load_state_dict(cont["mods"][k])
+        for k, o in opts.items():
+            if o is not None:
+                o.load_state_dict(cont["opts"][k])
+        worlds.load_state_dict(cont["worlds"])
+        v = cont["vars"]
+        upd, life_ret, rets, decisions, surp_v, surp_n = v["upd"], v["life_ret"], v["rets"], v["decisions"], v["surp_v"], v["surp_n"]
+        r_count, r_mean, r_m2, h, last_reset, trc, ctx_hist = v["r_count"], v["r_mean"], v["r_m2"], v["h"], v["last_reset"], v["trc"], v["ctx_hist"]
+        tonic, frust_level, frust_ema, dual, norms = v["tonic"], v["frust_level"], v["frust_ema"], v["dual"], v["norms"]
+        twitch, episodic, lc_meters, bursts, progress = v["twitch"], v["episodic"], v["lc_meters"], v["bursts"], v["progress"]
+        t0 = time.time() - v["t"]
+        torch.set_rng_state(cont["rng"]["torch"])
+        if cont["rng"]["cuda"] is not None and dev.type == "cuda":
+            torch.cuda.set_rng_state(cont["rng"]["cuda"], dev)
+        rng.bit_generator.state = cont["rng"]["np"]
+        gen.set_state(cont["rng"]["gen"])
+        log.write(json.dumps({"update": upd, "continued": True, "steps": int(worlds.coverage[0].steps)}) + "\n")
+        log.flush()
+        resume_pt.rename(a.out / "resume.loaded.pt")
+        print(json.dumps({"continued_from_update": upd, "steps": int(worlds.coverage[0].steps)}), flush=True)
+        del cont
     while (not a.seconds or time.time() - t0 < a.seconds) and worlds.coverage[0].steps * n < a.total_steps:
         T = a.num_steps
         o_buf = torch.zeros(T, n, obs_dim, device=dev)
@@ -983,6 +1016,30 @@ def main() -> None:
         upd += 1
         if not a.uniform_policy and a.checkpoint_every and upd % a.checkpoint_every == 0:  # a long run survives a crash
             torch.save({"policy": net.state_dict(), "critic": critic.state_dict(), "update": upd}, a.out / "ckpt.pt")
+        if (a.out / "save.request").exists():
+            if energy is not None or a.trap_every:  # their own state (sites, traps) is not in resume.pt yet
+                row_ = {"update": upd, "resume_saved": False, "why": "not supported with --energy / --trap-every"}
+            else:
+                ck_ = {"mods": {k: None if m is None else m.state_dict() for k, m in mods.items()},
+                       "opts": {k: None if o is None else o.state_dict() for k, o in opts.items()},
+                       "worlds": worlds.state_dict(),
+                       "vars": {"upd": upd, "t": time.time() - t0, "life_ret": life_ret, "rets": rets,
+                                "decisions": decisions, "surp_v": surp_v, "surp_n": surp_n, "r_count": r_count,
+                                "r_mean": r_mean, "r_m2": r_m2, "h": h, "last_reset": last_reset, "trc": trc,
+                                "ctx_hist": ctx_hist, "tonic": tonic, "frust_level": frust_level,
+                                "frust_ema": frust_ema, "dual": dual, "norms": norms, "twitch": twitch,
+                                "episodic": episodic, "lc_meters": lc_meters, "bursts": bursts, "progress": progress},
+                       "rng": {"torch": torch.get_rng_state(),
+                               "cuda": torch.cuda.get_rng_state(dev) if dev.type == "cuda" else None,
+                               "np": rng.bit_generator.state, "gen": gen.get_state()}}
+                torch.save(ck_, a.out / "resume.pt.tmp")
+                os.replace(a.out / "resume.pt.tmp", resume_pt)  # whole or absent: a stop mid-save leaves the old one
+                del ck_
+                row_ = {"update": upd, "resume_saved": True, "steps": int(worlds.coverage[0].steps)}
+            (a.out / "save.request").unlink(missing_ok=True)
+            log.write(json.dumps(row_) + "\n")
+            log.flush()
+            print(json.dumps(row_), flush=True)
     if not a.uniform_policy:
         torch.save({"policy": net.state_dict(), "critic": critic.state_dict()}, a.out / "final.pt")
     rep = worlds.report()

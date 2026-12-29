@@ -259,3 +259,55 @@ def test_two_alike_cards_on_a_host_are_told_apart_by_index(monkeypatch):
                    "cpu": 1, "ram": 2} for k in range(3)]}
     picked = [j["gpu"] for j in rq.next_jobs(q, caps={"P40": 0.0}, cpu_slots=8, table=table)]
     assert picked == ["1080#0", "1080#2"]  # one 6 GiB job per 7 GiB card; the third waits
+
+
+def test_save_asks_a_running_job_for_resume_pt_then_stops_and_holds_it(tmp_path):
+    """The job answers a save.request (as craftax_ctec.py does after an update) with resume.pt."""
+    path, out = tmp_path / "queue.json", tmp_path / "run"
+    out.mkdir()
+    cmd = (f": --out {out} ; while true; do if [ -e {out}/save.request ]; then echo w > {out}/resume.pt; "
+           f"rm {out}/save.request; fi; sleep 0.2; done")
+    q(path, "add", "--id", "j", "--order", "1", "--cmd", cmd)
+    runner = threading.Thread(target=q, args=(path, "run", "--poll", "0.2", "--once"))
+    runner.start()
+    time.sleep(1.0)
+    r = subprocess.run([sys.executable, str(TOOL), "--queue", str(path), "save", "j", "--hold", "--wait", "20"],
+                       capture_output=True, text=True)
+    runner.join(timeout=10)
+    assert r.returncode == 0, r.stderr
+    assert (out / "resume.pt").read_text() == "w\n" and not (out / "save.request").exists()
+    assert json.loads(path.read_text())["jobs"][0]["status"] == "hold"  # --stop: pending (started again)
+
+
+def test_save_withdraws_its_request_when_the_job_never_answers(tmp_path):
+    path, out = tmp_path / "queue.json", tmp_path / "run"
+    out.mkdir()
+    q(path, "add", "--id", "j", "--order", "1", "--cmd", f": --out {out} ; sleep 30")
+    runner = threading.Thread(target=q, args=(path, "run", "--poll", "0.2", "--once"))
+    runner.start()
+    time.sleep(1.0)
+    r = subprocess.run([sys.executable, str(TOOL), "--queue", str(path), "save", "j", "--wait", "1"],
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and not (out / "save.request").exists()
+    q(path, "stop", "j")
+    runner.join(timeout=10)
+
+
+def test_a_saved_run_is_shipped_whole_to_the_host_that_continues_it(monkeypatch, tmp_path):
+    import types
+
+    import tools.run_queue as rq
+
+    out = tmp_path / "results_data" / "run"
+    out.mkdir(parents=True)
+    (out / "resume.pt").write_text("w")
+    (out / "log.jsonl").write_text("{}\n")
+    monkeypatch.setattr(rq, "HOSTS", {"ai0": {"ssh": "u@h", "key": "k", "home": str(tmp_path), "root": "/r",
+                                              "python": "/r/py", "gpus": {"1080": 7.0}}})
+    synced = []
+    monkeypatch.setattr(rq, "_rsync", lambda h, src, dst, extra=None, timeout=600: synced.append((src, dst)) or True)
+    monkeypatch.setattr(rq, "_ssh", lambda h, cmd, timeout=60: types.SimpleNamespace(stdout="4242\n"))
+    j = {"id": "j", "cmd": f"python x.py --out {out}", "gpu": "1080", "cwd": str(tmp_path)}
+    assert rq.launch_remote(j, tmp_path / "logs", {"1080": (0, 7.0)})
+    assert (str(out) + "/", "u@h:/r/results_data/run/") in synced
+    assert not (out / "resume.pt").exists() and (out / "resume.shipped.pt").exists()

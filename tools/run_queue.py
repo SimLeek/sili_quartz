@@ -6,6 +6,8 @@
     python tools/run_queue.py --queue ~/runs/queue.json set NAME order=15        (or status=hold, note=...)
     python tools/run_queue.py --queue ~/runs/queue.json remove NAME
     python tools/run_queue.py --queue ~/runs/queue.json stop NAME [--requeue]    (kills it and everything below it, incl. gpu_guard workloads)
+    python tools/run_queue.py --queue ~/runs/queue.json save NAME [--stop|--hold] (the run writes <out>/resume.pt mid-run;
+        --stop then stops it and requeues it, --hold stops and holds it: started again anywhere, it continues)
     python tools/run_queue.py --queue ~/runs/queue.json run                      (the runner; one per machine)
 
 Packed jobs (--gpu-any NAMES --mem GIB [--cpu SLOTS]) share GPUs: the runner puts each on the first listed
@@ -157,6 +159,65 @@ def remap(host: dict, text: str) -> str:
     """Local paths in a command to the host's: the python first, then home -> root."""
     text = text.replace(sys.executable, host["python"])
     return text.replace(host["home"].rstrip("/") + "/", host["root"].rstrip("/") + "/")
+
+
+def _out_dir(cmd: str) -> str | None:
+    """A job's --out directory (this machine's path), if it has one."""
+    parts = cmd.split()
+    for k, tok in enumerate(parts[:-1]):
+        if tok == "--out":
+            return os.path.expanduser(parts[k + 1]).rstrip("/")
+    return None
+
+
+def save_resume(path: Path, jid: str, then: str | None = None, wait: float = 1800.0) -> bool:
+    """Ask a running job for <out>/resume.pt (a save.request file it checks after each update), wait for it,
+    and copy a remote job's run directory back here. then="stop" / "hold": stop it after, requeued / held. A
+    job started again with resume.pt in its run directory continues from it (anywhere: see launch_remote)."""
+    with locked(path):
+        j = dict(job(load(path), jid))
+    out = _out_dir(j["cmd"])
+    if j.get("status") != "running" or out is None:
+        print(f"{jid}: not running, or no --out", file=sys.stderr)
+        return False
+    h = HOSTS.get(j["host"]) if j.get("host") else None
+    rout = remap(h, out) if h else out
+
+    def sh(c: str) -> str:
+        if h:
+            return _ssh(h, c, timeout=60).stdout
+        return subprocess.run(["bash", "-c", c], capture_output=True, text=True, timeout=60).stdout
+
+    res, req = shlex.quote(rout + "/resume.pt"), shlex.quote(rout + "/save.request")
+    before = sh(f"stat -c %Y {res} 2>/dev/null").strip()
+    sh(f"touch {req}")
+    t_end = time.time() + wait
+    while time.time() < t_end and sh(f"test -e {req} && echo wait").strip() == "wait":
+        time.sleep(5)
+    after = sh(f"stat -c %Y {res} 2>/dev/null").strip()
+    if sh(f"test -e {req} && echo wait").strip() == "wait":
+        sh(f"rm -f {req}")
+        print(f"{jid}: no save within {wait:.0f} s (request withdrawn)", file=sys.stderr)
+        return False
+    if not after or after == before:
+        print(f"{jid}: the run did not write resume.pt (see its log: resume_saved false)", file=sys.stderr)
+        return False
+    if h and not _rsync(h, f"{h['ssh']}:{rout}/", out + "/"):
+        print(f"{jid}: saved on {j['host']} but the copy back failed", file=sys.stderr)
+        return False
+    print(f"{jid}: resume.pt saved ({out})")
+    if then:
+        with locked(path):
+            q = load(path)
+            jj = job(q, jid)
+            if jj.get("status") == "running":
+                stop_job(jj)
+            jj["status"] = "pending" if then == "stop" else "hold"
+            for key in ("pid", "gpu", "host", "rpid", "rlog", "rrc"):
+                jj.pop(key, None)
+            save(path, q)
+        print(f"{jid}: stopped, {'requeued' if then == 'stop' else 'held'}")
+    return True
 
 
 def _result_paths(h: dict, cmd: str) -> set[str]:
@@ -423,6 +484,10 @@ def launch_remote(j: dict, logdir: Path, table: dict) -> bool:
         if tok == "--resume":
             src = os.path.expanduser(parts[k + 1])
             ok = ok and _rsync(h, src, f"{h['ssh']}:{remap(h, src)}")
+    out = _out_dir(j["cmd"])
+    shipped = bool(out and os.path.exists(out + "/resume.pt"))
+    if shipped:  # a saved run continues there: its whole run directory (log.jsonl goes on growing)
+        ok = ok and _rsync(h, out + "/", f"{h['ssh']}:{remap(h, out)}/")
     if not ok:
         return False
     n = str(max(1, int(round(float(j.get("cpu", 1))))))
@@ -446,6 +511,8 @@ def launch_remote(j: dict, logdir: Path, table: dict) -> bool:
         rpid = int(r.stdout.strip().splitlines()[-1])
     except (subprocess.SubprocessError, ValueError, IndexError):
         return False
+    if shipped:  # the host's copy is the live one now: this one must not start the run over again later
+        os.replace(out + "/resume.pt", out + "/resume.shipped.pt")
     logdir.mkdir(parents=True, exist_ok=True)
     REMOTE_STARTED.setdefault(hn, []).append((time.time(), float(j.get("ram", 2.0))))
     j.update(status="running", host=hn, rpid=rpid, rlog=rlog, rrc=rrc, log=str(logdir / f"{j['id']}.log"),
@@ -551,6 +618,11 @@ def main() -> None:
     st = sub.add_parser("stop")
     st.add_argument("id")
     st.add_argument("--requeue", action="store_true", help="set it back to pending (else: hold)")
+    sv = sub.add_parser("save")
+    sv.add_argument("id")
+    sv.add_argument("--stop", action="store_true", help="then stop it and requeue it (it continues when started)")
+    sv.add_argument("--hold", action="store_true", help="then stop it and hold it")
+    sv.add_argument("--wait", type=float, default=1800.0, help="seconds to wait for the save")
     ru = sub.add_parser("run")
     ru.add_argument("--poll", type=float, default=30.0)
     ru.add_argument("--stop-file", type=Path, default=None)
@@ -570,6 +642,9 @@ def main() -> None:
         caps = {k: float(v) for k, v in (kv.split("=") for kv in args.gpu_mem.split(",") if kv)}
         run(path, args.poll, args.stop_file or path.with_suffix(".stop"), args.once, caps, args.cpu_slots)
         return
+    if args.op == "save":  # outside the lock: the run takes up to an update to answer
+        ok = save_resume(path, args.id, "stop" if args.stop else "hold" if args.hold else None, args.wait)
+        sys.exit(0 if ok else 1)
     with locked(path):
         q = load(path)
         if args.op == "add":

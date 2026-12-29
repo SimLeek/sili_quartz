@@ -52,3 +52,31 @@ def test_zero_init_ctec_heads_unlock_with_energy_on_their_outputs():
         got += float(heads.phi.weight.grad.abs().sum() + heads.psi.weight.grad.abs().sum())
         energy.end_step()
     assert got > 0
+
+
+def test_a_run_saved_mid_way_continues_exactly_as_it_would_have_gone_on(tmp_path):
+    """A save request (save.request) after update 1 writes resume.pt; a run started from that file ends with the
+    same weights and coverage as the run that went on uninterrupted (CPU: bitwise)."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    cmd = [sys.executable, str(root / "examples" / "craftax_ctec.py"), "--critic", "columns", "--core", "hybrid",
+           "--context", "2", "--layer-size", "64", "--worlds", "8", "--num-steps", "16", "--total-steps", "512",
+           "--device", "cpu", "--seed", "1", "--checkpoint-every", "0"]
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "QUEUE_SHOW": "0"}
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir(), b.mkdir()
+    (a / "save.request").touch()
+    subprocess.run(cmd + ["--out", str(a)], env=env, cwd=root, check=True, capture_output=True)
+    assert not (a / "save.request").exists()
+    (b / "resume.pt").write_bytes((a / "resume.pt").read_bytes())
+    subprocess.run(cmd + ["--out", str(b)], env=env, cwd=root, check=True, capture_output=True)
+    assert (b / "resume.loaded.pt").exists() and not (b / "resume.pt").exists()
+    fa, fb = torch.load(a / "final.pt"), torch.load(b / "final.pt")
+    for part in fa:
+        for k in fa[part]:
+            assert torch.equal(fa[part][k], fb[part][k]), (part, k)
+    assert json.loads((a / "coverage.json").read_text()) == json.loads((b / "coverage.json").read_text())
