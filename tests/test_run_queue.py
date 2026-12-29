@@ -225,3 +225,18 @@ def test_finished_remote_results_are_freed_on_the_host_except_what_a_running_job
     rq.refresh_remote(q)
     # A's outputs go; the final.pt B still reads stays; nothing outside the host's results tree is named
     assert calls[-1] == "rm -rf /r/bee/results_data/craftax/trap/a /r/bee/results_data/craftax/trap/a.out"
+
+
+def test_gpu_table_skips_a_host_printing_an_error_instead_of_gpus(monkeypatch):
+    import types
+
+    import tools.run_queue as rq
+
+    monkeypatch.setattr(rq, "HOSTS", {"laptop": {"ssh": "u@h", "key": "k", "gpus": {"Ti": 5.5}},
+                                      "ai0": {"ssh": "u@h2", "key": "k", "gpus": {"1080": 7.0}}})
+    replies = {"laptop": "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n",
+               "ai0": "0, NVIDIA GeForce GTX 1080, 7000\n1, oops, [N/A]\n"}
+    monkeypatch.setattr(rq, "_ssh", lambda h, cmd, timeout=None: types.SimpleNamespace(
+        stdout=replies["laptop" if h["ssh"] == "u@h" else "ai0"]))
+    monkeypatch.setattr(rq.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="garbage\n"))
+    assert rq.gpu_table() == {"1080": (0, 7000 / 1024)}

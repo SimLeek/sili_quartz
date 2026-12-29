@@ -247,6 +247,20 @@ def stop_job(j: dict) -> None:
             pass
 
 
+def _smi_rows(out: str) -> list[tuple[str, str, str]]:
+    """index, name, free MiB per GPU line; skips anything else (a host mid-reboot prints an error instead)."""
+    rows = []
+    for line in out.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 3 and parts[0].isdigit():
+            try:
+                float(parts[2])
+            except ValueError:
+                continue
+            rows.append((parts[0], parts[1], parts[2]))
+    return rows
+
+
 def gpu_table() -> dict[str, tuple[int, float]]:
     """GPU name substring -> (nvidia-smi index (PCI order), free GiB now): this machine's, and each remote
     host's under its own names (a host that does not answer has none). Empty without nvidia-smi."""
@@ -257,8 +271,7 @@ def gpu_table() -> dict[str, tuple[int, float]]:
             r = _ssh(h, " ".join(q_), timeout=30)
         except subprocess.SubprocessError:
             continue
-        for line in r.stdout.strip().splitlines():
-            i, gname, free = (x.strip() for x in line.split(","))
+        for i, gname, free in _smi_rows(r.stdout):
             for short in h.get("gpus", {}):
                 if short in gname:
                     rows[short] = (int(i), float(free) / 1024)
@@ -266,8 +279,7 @@ def gpu_table() -> dict[str, tuple[int, float]]:
         out = subprocess.run(q_, capture_output=True, text=True, timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
         return rows
-    for line in out.strip().splitlines():
-        i, name, free = (x.strip() for x in line.split(","))
+    for i, name, free in _smi_rows(out):
         rows[name] = (int(i), float(free) / 1024)
     return rows
 
