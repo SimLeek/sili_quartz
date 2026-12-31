@@ -69,18 +69,32 @@ class RunningStd:
         return x / (math.sqrt(self.m2 / self.n) + 1e-8)
 
 
+def ppo_policy_loss(lp_new: torch.Tensor, lp_old: torch.Tensor, adv: torch.Tensor, chose: torch.Tensor,
+                    eps: float = 0.2, dual_clip: float = 3.0) -> torch.Tensor:
+    """PPO's clipped surrogate (Schulman et al. 2017) with dual-clip (Ye et al. 2020, Tianshou's dual_clip): for a
+    negative advantage the surrogate is at least dual_clip * A, so an action the learner now likes far more than
+    the actor did (the actor runs a higher energy dose than the learner) cannot scale the loss without bound.
+    lp_old: the log-prob under the distribution the action was sampled from (Twitch's mask included);
+    chose: 0 where the action was forced (no policy term). Mean over the chosen steps."""
+    ratio = torch.exp(lp_new - lp_old)
+    surr = torch.min(ratio * adv, ratio.clamp(1 - eps, 1 + eps) * adv)
+    surr = torch.where(adv < 0, torch.max(surr, dual_clip * adv), surr)
+    return -(surr * chose).sum() / chose.sum().clamp(min=1.0)
+
+
 def _rows(states: list, idx: torch.Tensor, n: int) -> list:
     """Energy states (each (n * width,) world-major, or None) for the worlds idx."""
     return [None if st is None or st.numel() % n else st.view(n, -1)[idx].reshape(-1).clone() for st in states]
 
 
-def ctec_ppo(agent, energy, value_head, opt, params, Zs, PAs, carry_start, acts_t, logp_old, died, r, start_states,
-             frac: float, seed: int, dose: float, n_tr: int, epochs: int = 4, minibatches: int = 8,
+def ctec_ppo(agent, energy, value_head, opt, params, Zs, PAs, carry_start, acts_t, logp_old, mask, chose, died, r,
+             start_states, frac: float, seed: int, dose: float, n_tr: int, epochs: int = 4, minibatches: int = 8,
              gamma: float = 0.99, lam: float = 0.8, clip: float = 0.2, ent_w: float = 0.01, vf: float = 0.5,
              lr: float = 2e-4) -> dict:
     """--learner ctec: C-TeC's PPO (examples/craftax_ctec.py) on one segment. r (B, n_tr): the summed,
     normalized drives for transitions t -> t + 1. Each minibatch reruns the decoder on its worlds from the
-    segment's start (its carry and the learner's energy rows), with gradients."""
+    segment's start (its carry and the learner's energy rows), with gradients. mask (B, T, A): the actions Twitch
+    blocked (masked as when acting); chose (B, T): 0 where Twitch forced the action (no policy term)."""
     B = Zs.shape[0]
     dones = torch.stack(died).float().T[:, :n_tr]  # (B, n_tr): the step's action ended the life
     with torch.no_grad():
@@ -110,26 +124,27 @@ def ctec_ppo(agent, energy, value_head, opt, params, Zs, PAs, carry_start, acts_
             idx = perm[k * per:(k + 1) * per]
             energy.states = _rows(start_states, idx, B)
             o = agent.run(Zs[idx], PAs[idx], None if carry_start is None else carry_start.select(idx))
-            lg = o["logits"][:, :n_tr].float()
+            lg = o["logits"][:, :n_tr].float().masked_fill(mask[idx, :n_tr], -1e9)
             v = value_head(o["h"][:, :n_tr].float()).squeeze(-1)
             dist = torch.distributions.Categorical(logits=lg)
             ratio = (dist.log_prob(acts_t[idx, :n_tr]) - logp_old[idx, :n_tr]).exp()
             ad = adv[idx]
             ad = (ad - ad.mean()) / (ad.std() + 1e-8)
-            pg = -torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad).mean()
+            ch = chose[idx, :n_tr]
+            pg = (-torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad) * ch).sum() / ch.sum().clamp(min=1.0)
             vo = v_all[idx, :n_tr]
             v_c = vo + (v - vo).clamp(-clip, clip)
             vl = 0.5 * torch.max((v - ret[idx]).pow(2), (v_c - ret[idx]).pow(2)).mean()
             ent = dist.entropy().mean()
             loss = pg + vf * vl - ent_w * ent
             opt.zero_grad(set_to_none=True)
-            if not bool(torch.isfinite(loss)):
-                continue
-            loss.backward()
-            gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
-            if math.isfinite(gn):
-                opt.step()
-            stats.append((float(pg), float(vl), float(ent), gn))
+            if bool(torch.isfinite(loss)):
+                loss.backward()
+                gn = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
+                if math.isfinite(gn):
+                    opt.step()
+                stats.append((float(pg), float(vl), float(ent), gn))
+            del o, lg, v, v_c, dist, ratio, pg, vl, ent, loss  # a skipped step's graph is not kept into the next
     energy.end_step()
     s = np.mean(stats, 0) if stats else [float("nan")] * 4
     return {"swap_pg": round(float(s[0]), 4), "swap_v": round(float(s[1]), 4), "swap_entropy": round(float(s[2]), 4),
@@ -171,6 +186,8 @@ def main() -> None:
                          "it still keeps its states. Pair with --w-health 0 for no energy health at all")
     ap.add_argument("--gamma", type=float, default=0.9)
     ap.add_argument("--ppo-eps", type=float, default=0.2)
+    ap.add_argument("--dual-clip", type=float, default=3.0, help="dual-clip PPO's bound for negative advantages "
+                                                                    "(Ye et al. 2020; their c = 3)")
     ap.add_argument("--learner", choices=("agent", "ctec"), default="agent",
                     help="ctec: C-TeC's PPO in place of ours (examples/craftax_ctec.py's settings): each drive over "
                          "its running std, summed (no RewardMix); a value head with GAE; 4 epochs x 8 minibatches "
@@ -298,32 +315,41 @@ def main() -> None:
         energy.adapt_rates = False
         energy.trace_sites = None
         clip = [prev_frame, cur_frame]
-        Z, PA, ACT, LOGP, DIED = [], [], [], [], []
+        Z, PA, ACT, LOGP, DIED, MASK, FORCED = [], [], [], [], [], [], []
         forced = blocked = 0
         n_eff = n_died = n_dug = 0
         for t in range(T):
-            Z.append(agent.encode_now(clip[-2], clip[-1]))
-            PA.append(prev_action)
-            with torch.no_grad():
+            with torch.no_grad():  # the decoder's losses never train the encoder (opt_enc clears those grads)
+                Z.append(agent.encode_now(clip[-2], clip[-1]))
+                PA.append(prev_action)
                 out = agent.run(torch.stack(Z, 1), torch.stack(PA, 1), carry_start)
             logits = out["logits"][:, -1].float().cpu()
-            logp_all = torch.log_softmax(logits, -1)
             acts = torch.empty(B, dtype=torch.long)
+            # Twitch: invalid-action masking (Huang & Ontanon 2020), as craftax_ctec.py: the actions it blocked
+            # are masked for the actor and the learner alike, so the PPO ratio is against the distribution the
+            # action was sampled from; a forced action was not the policy's choice and trains no policy term
+            masked = logits.clone()
+            is_forced = torch.zeros(B, dtype=torch.bool)
             for b in range(B):
                 if a.no_twitch:  # the policy's own sample: nothing blocked or forced
                     acts[b] = int(torch.multinomial(torch.softmax(logits[b], -1), 1, generator=None))
                     continue
                 lg, take = twitch[b].adjust(logits[b].clone())
+                masked[b] = lg
                 if take is not None:
                     acts[b] = take
                     twitch[b].took(take)
                     forced += 1
+                    is_forced[b] = True
                 else:
                     acts[b] = int(torch.multinomial(torch.softmax(lg, -1), 1, generator=None))
                 blocked += len(twitch[b].blocked)
                 twitch[b].end_decision({int(acts[b]): 1.0}, DECISION_S, charge=True,
                                        scale=float(frust_level[b] + tonic[b]))
-            LOGP.append(logp_all.gather(1, acts[:, None])[:, 0])  # the policy's own log-prob, twitched or not
+            mask = ~torch.isfinite(masked)
+            LOGP.append(torch.log_softmax(logits.masked_fill(mask, -1e9), -1).gather(1, acts[:, None])[:, 0])
+            MASK.append(mask.to(dev))
+            FORCED.append(is_forced.to(dev))
             ACT.append(acts.to(dev))
             res = worlds.step(acts.numpy())
             n_eff += int(res["effective"].sum())
@@ -351,6 +377,7 @@ def main() -> None:
         # ---- learning: decoder -----------------------------------------------------------------------
         Zs, PAs = torch.stack(Z, 1), torch.stack(PA, 1)
         acts_t, logp_old = torch.stack(ACT, 1), torch.stack(LOGP, 1).to(dev)
+        mask_t, chose = torch.stack(MASK, 1), (~torch.stack(FORCED, 1)).float()  # (B, T, A), (B, T)
         frames = torch.stack(clip, 1)  # (B, T + 2, 3, H, W): f_{-1}, f_0 .. f_T
         ls_start = [None if x is None else x.clone() for x in learner_states]  # --learner ctec reruns from here
         energy.states = learner_states
@@ -415,6 +442,7 @@ def main() -> None:
                 per_drive["noop_dev"] = 0.5 * ((targets[:, :-1] - P_0).pow(2) / surp_v.clamp(min=1e-6)).sum((-1, -2))
         loss_pg = torch.zeros((), device=dev)
         adv_t, critic_loss, critic_info = None, None, {}
+        log_ratio_max = None
         r_swap = None
         if swap and per_drive and len(per_drive) == len(drives):  # C-TeC's learner: rewards for the PPO below
             r_swap = sum(norms[k].scale(v.float()) for k, v in per_drive.items())  # (B, n_tr)
@@ -431,9 +459,13 @@ def main() -> None:
                     adv_t[b, t] = v
             critic_loss = torch.stack(losses).mean() if losses else None
             adv_d = adv_t.to(dev)
-            lp_new = torch.log_softmax(logits[:, :n_tr].float(), -1).gather(2, acts_t[:, :n_tr, None])[..., 0]
-            ratio = torch.exp(lp_new - logp_old[:, :n_tr])
-            loss_pg = -torch.min(ratio * adv_d, ratio.clamp(1 - a.ppo_eps, 1 + a.ppo_eps) * adv_d).mean()
+            lg_new = logits[:, :n_tr].float().masked_fill(mask_t[:, :n_tr], -1e9)
+            lp_new = torch.log_softmax(lg_new, -1).gather(2, acts_t[:, :n_tr, None])[..., 0]
+            ch = chose[:, :n_tr]
+            loss_pg = ppo_policy_loss(lp_new, logp_old[:, :n_tr], adv_d, ch, a.ppo_eps, a.dual_clip)
+            with torch.no_grad():
+                lr_ = (lp_new - logp_old[:, :n_tr])[ch > 0]
+                log_ratio_max = float(lr_.abs().max()) if lr_.numel() else 0.0
         pr = torch.stack([participation_ratio(out["mid"][b]) for b in range(B)]).mean()
         # PR is 0 / 0 while the layer outputs nothing (zero init, before energy breaks the symmetry): no health
         # term then, and the dual's floor is set from defined readings only
@@ -456,6 +488,13 @@ def main() -> None:
                 skipped = True
         if pr_ok:
             dual.update(float(pr.detach()))
+        with torch.no_grad():  # the log row's numbers, then nothing of this step's graph outlives it
+            ent_v = float(-(torch.softmax(logits, -1) * torch.log_softmax(logits, -1)).sum(-1).mean())
+            loss_pg_v, loss_pred_v, pr_v = float(loss_pg), float(loss_pred), float(pr)
+            loss_cl_v = None if loss_cl is None else float(loss_cl)
+        out = h = logits = P_a = targets = loss = loss_pg = loss_h = loss_cl = loss_pred = critic_loss = pr = None
+        lp_new = lg_new = p_ = q_ = qf = losses = l_ = None
+        energy.trace, energy.trace_signed = {}, {}
         e_aux, e_kl = energy.aux_loss(), energy.kl_loss()
         forced_share = energy.forced_share()
         energy.end_step()
@@ -463,7 +502,7 @@ def main() -> None:
         swap_info = {}
         if r_swap is not None:
             swap_info = ctec_ppo(agent, energy, value_head, opt_dec, dec_params + list(value_head.parameters()),
-                                 Zs, PAs, carry_start, acts_t, logp_old, DIED, r_swap, ls_start,
+                                 Zs, PAs, carry_start, acts_t, logp_old, mask_t, chose, DIED, r_swap, ls_start,
                                  frac=max(0.0, 1.0 - seg / a.segments), seed=a.seed * 1_000_003 + seg + 750_000_000,
                                  dose=a.dose, n_tr=n_tr, lr=swap_lr)
         # frustration: each world's advantage, 10-decision average, while the critic predicts
@@ -506,22 +545,22 @@ def main() -> None:
         row = {"seg": seg, "decisions": decisions, "t": round(time.time() - t0, 1),
                "act_s": round(t_act, 2), "learn_s": round(time.time() - t_seg - t_act, 2),
                "effective": round(n_eff / (B * T), 4), "died": n_died, "dug": n_dug, "forced": forced, "blocked": blocked,
-               "loss_pg": round(float(loss_pg), 4), "loss_pred": round(float(loss_pred), 5),
-               "pr": round(float(pr), 3), "dec_step_skipped": skipped, "lam": round(dual.lam, 4), "gn_dec": round(gn_dec, 3),
+               "loss_pg": round(loss_pg_v, 4), "loss_pred": round(loss_pred_v, 5), "log_ratio_max": log_ratio_max,
+               "pr": round(pr_v, 3), "dec_step_skipped": skipped, "lam": round(dual.lam, 4), "gn_dec": round(gn_dec, 3),
                "gn_enc": round(gn_enc, 3), "col_loss": round(float(col_loss), 5),
                "merger_loss": round(float(merger_loss), 4), **{k: round(v, 4) for k, v in enc_stats.items()},
                "tokens_pr": round(participation_ratio_np(Zs.reshape(-1, Zs.shape[-1])[:4096].float()), 2),
-               "entropy": round(float(-(torch.softmax(logits, -1) * torch.log_softmax(logits, -1)).sum(-1).mean()), 4),
+               "entropy": round(ent_v, 4),
                "actions": np.bincount(acts_t.reshape(-1).cpu().numpy(), minlength=spec.n_actions).tolist(),
                "energy_forced": round(forced_share, 5),
                "energy_aux": None if e_aux is None else round(float(e_aux), 4),
                "energy_kl": None if e_kl is None else round(float(e_kl), 4),
-               "gpu_gib": round(torch.cuda.max_memory_allocated(dev) / 2**30, 2) if dev.type == "cuda" else 0,
+               "gpu_gib": round(torch.cuda.max_memory_allocated(dev) / 2**30, 3) if dev.type == "cuda" else 0,
                "frustrated": frustrated, "frust_level": round(float(frust_level.mean()), 4), "beta": round(beta, 4),
                "tonic": round(float(tonic.mean()), 4),
                **{f"reward_{k}": round(float(v.mean()), 4) for k, v in per_drive.items()},
-               **({"ctec_loss": round(float(loss_cl), 4), "ctec_acc": round(cl_acc, 4),
-                   "ctec_temp": round(float(ctec_heads.log_temp.exp()), 4)} if loss_cl is not None else {}),
+               **({"ctec_loss": round(loss_cl_v, 4), "ctec_acc": round(cl_acc, 4),
+                   "ctec_temp": round(float(ctec_heads.log_temp.exp()), 4)} if loss_cl_v is not None else {}),
                **{f"critic_{k}": v for k, v in critic_info.get("energy", {}).items()},
                **swap_info}
         if seg % a.report_every == 0 or seg == 1:

@@ -646,7 +646,7 @@ def main() -> None:
         forced_buf = torch.zeros(T, n, dtype=torch.bool, device=dev) if twitch else None
         h0 = h.clone() if torch.is_tensor(h) else h
         if prefix and ctx_hist:  # --context: the window starts at the oldest kept rollout, its frames a prefix
-            wc, pre, wtr = ctx_hist[0][1], torch.cat([e[0] for e in ctx_hist]).float() / 255.0, ctx_hist[0][2]
+            wc, pre, wtr = ctx_hist[0][1], torch.cat([e[0] for e in ctx_hist]), ctx_hist[0][2]  # uint8
             wtr = None if wtr is None else wtr.to(dev)  # kept in CPU RAM: only the window start's are needed here
         else:
             wc, pre, wtr = h0, None, trc
@@ -656,7 +656,11 @@ def main() -> None:
 
         def window(x, idx=None):
             """The hybrid's input: the kept rollouts' frames (for the worlds idx), then x."""
-            return x if pre is None else torch.cat([pre if idx is None else pre[:, idx], x])
+            if pre is None:
+                return x
+            # the kept frames stay uint8: only the worlds this forward needs become float (a 1024-frame window
+            # as one float copy was 432 MB on top of the bytes, and ran a trap test out of memory)
+            return torch.cat([(pre if idx is None else pre[:, idx]).float().div_(255.0), x])
         hist = np.zeros(n_act, np.int64)
         died_n = forced = blocked = 0
         if energy is not None:
