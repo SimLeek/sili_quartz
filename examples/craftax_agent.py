@@ -44,6 +44,7 @@ from sili_quartz.rl.critic import WarmCritic  # noqa: E402
 from sili_quartz.rl.ctec import infonce, sample_futures  # noqa: E402
 from sili_quartz.rl.ctec import mc_reward as ctec_mc  # noqa: E402
 from sili_quartz.rl.twitch import FrustrationBursts, Twitch  # noqa: E402
+from sili_quartz.resume import restore as snapshot_restore, snapshot  # noqa: E402
 from sili_quartz.vision.column_encoder import EncoderSpec, clear_energy_logs  # noqa: E402
 from sili_quartz.worlds.craftax import CraftaxWorlds  # noqa: E402
 from sili_quartz.worlds.trap import TrappedWorlds  # noqa: E402
@@ -295,6 +296,44 @@ def main() -> None:
     prev_action = torch.full((B,), spec.n_actions, dtype=torch.long, device=dev)  # none yet
     carry = None
     seg, decisions, t0, last_ckpt = 0, 0, time.time(), time.time()
+    # A save request mid-run (touch <out>/save.request; run_queue.py save NAME) writes <out>/resume.pt after the
+    # segment (sili_quartz/resume.py: the models' whole state, the optimizers, every meter, the worlds, the RNGs).
+    # Started again with the same command, the run continues from it (renamed resume.loaded.pt once loaded, so a
+    # later start does not reuse it).
+    resume_pt = a.out / "resume.pt"
+    roots = {"agent": agent, "critic": critic, "value_head": value_head, "selfpred": selfpred}
+    keep = ("seg", "decisions", "progress", "lc_meters", "tonic", "episodic", "mix", "dual", "bursts", "twitch",
+            "frust_level", "frust_ema", "norms", "actor_states", "learner_states", "surp_v", "surp_n",
+            "prev_frame", "cur_frame", "prev_action", "carry", "opt_enc", "opt_dec")
+    if resume_pt.exists() and not a.resume:
+        assert not a.trap_every, "the traps' state is not in resume.pt"
+        loc = locals()
+        saved, cont = snapshot_restore(resume_pt, roots, {k: loc[k] for k in keep}, dev)
+        (seg, decisions, progress, lc_meters, tonic, episodic, mix, dual, bursts, twitch, frust_level, frust_ema,
+         norms, actor_states, learner_states, surp_v, surp_n, prev_frame, cur_frame, prev_action, carry, opt_enc,
+         opt_dec) = (saved[k] for k in keep)
+        del loc, saved
+        worlds.load_state_dict(cont["worlds"])
+        torch.set_rng_state(cont["rng"]["torch"])
+        if cont["rng"]["cuda"] is not None and dev.type == "cuda":
+            torch.cuda.set_rng_state(cont["rng"]["cuda"], dev)
+        rng.bit_generator.state = cont["rng"]["np"]
+        ctec_gen.set_state(cont["rng"]["gen"])
+        t0 = time.time() - cont["t"]
+        del cont
+        resume_pt.rename(a.out / "resume.loaded.pt")
+        log.write(json.dumps({"continued_from_seg": seg, "decisions": decisions}) + "\n")
+        log.flush()
+        print(json.dumps({"continued_from_seg": seg}), flush=True)
+
+    def save_resume(loc: dict) -> dict:  # loc: main's locals() at the end of a segment
+        if a.trap_every:
+            return {"seg_saved": seg, "resume_saved": False, "why": "not supported with --trap-every"}
+        snapshot(resume_pt, roots, {k: loc[k] for k in keep}, {
+            "worlds": worlds.state_dict(), "t": time.time() - t0,
+            "rng": {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state(dev) if dev.type == "cuda" else None,
+                    "np": rng.bit_generator.state, "gen": ctec_gen.get_state()}})
+        return {"seg_saved": seg, "resume_saved": True, "decisions": decisions}
 
     def save(path: Path) -> None:
         torch.save({"agent": agent.state_dict(), "critic": critic.state_dict(), "value_head": value_head.state_dict(),
@@ -574,6 +613,12 @@ def main() -> None:
         if time.time() - last_ckpt > a.checkpoint_every:
             last_ckpt = time.time()
             save(a.out / f"seg_{seg:06d}.pt")
+        if (a.out / "save.request").exists():
+            row_ = save_resume(locals())
+            (a.out / "save.request").unlink(missing_ok=True)
+            log.write(json.dumps(row_) + "\n")
+            log.flush()
+            print(json.dumps(row_), flush=True)
     save(a.out / "final.pt")
     rep = worlds.report()
     (a.out / "coverage.json").write_text(json.dumps(rep, indent=1))

@@ -93,3 +93,30 @@ def test_the_policy_loss_is_bounded_whatever_the_ratio():
     lp_old_same = torch.tensor([-1.0, -1.0, -1.0])
     plain = mod.ppo_policy_loss(lp_new.detach(), lp_old_same, torch.tensor([-2.0, 1.0, 5.0]), chose)
     assert torch.isclose(plain, torch.tensor(0.5))  # ratio 1: -(A) mean over the chosen steps
+
+
+def test_a_run_saved_mid_way_continues_exactly_as_it_would_have_gone_on(tmp_path):
+    """A save request (save.request) after segment 1 writes resume.pt; a run started from that file ends with the
+    same weights and coverage as the run that went on uninterrupted (CPU: bitwise)."""
+    import subprocess
+
+    cmd = [sys.executable, str(ROOT / "examples" / "craftax_agent.py"), "--init", "lecun", "--tonic", "--worlds", "4",
+           "--segment", "8", "--segments", "4", "--device", "cpu", "--seed", "1", "--silent",
+           "--checkpoint-every", "1e9"]
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "QUEUE_SHOW": "0"}
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir(), b.mkdir()
+    (a / "save.request").touch()
+    subprocess.run(cmd + ["--out", str(a)], env=env, cwd=ROOT, check=True, capture_output=True)
+    assert not (a / "save.request").exists()
+    (b / "resume.pt").write_bytes((a / "resume.pt").read_bytes())
+    subprocess.run(cmd + ["--out", str(b)], env=env, cwd=ROOT, check=True, capture_output=True)
+    assert (b / "resume.loaded.pt").exists() and not (b / "resume.pt").exists()
+    rows_b = [json.loads(x) for x in (b / "log.jsonl").read_text().splitlines()]
+    assert [x["seg"] for x in rows_b if "seg" in x] == [2, 3, 4]
+    assert any(x.get("continued_from_seg") == 1 for x in rows_b)
+    fa, fb = torch.load(a / "final.pt", weights_only=False), torch.load(b / "final.pt", weights_only=False)
+    for part in ("agent", "critic", "value_head"):
+        for k in fa[part]:
+            assert torch.equal(fa[part][k], fb[part][k]), (part, k)
+    assert json.loads((a / "coverage.json").read_text()) == json.loads((b / "coverage.json").read_text())
