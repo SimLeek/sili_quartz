@@ -189,6 +189,9 @@ def main() -> None:
     ap.add_argument("--ppo-eps", type=float, default=0.2)
     ap.add_argument("--dual-clip", type=float, default=3.0, help="dual-clip PPO's bound for negative advantages "
                                                                     "(Ye et al. 2020; their c = 3)")
+    ap.add_argument("--entropy-w", type=float, default=0.0,
+                    help="our learner's entropy bonus (PPO's usual 0.01), on the distribution the action is sampled "
+                         "from (Twitch's mask included), as --learner ctec has it")
     ap.add_argument("--learner", choices=("agent", "ctec"), default="agent",
                     help="ctec: C-TeC's PPO in place of ours (examples/craftax_ctec.py's settings): each drive over "
                          "its running std, summed (no RewardMix); a value head with GAE; 4 epochs x 8 minibatches "
@@ -481,7 +484,7 @@ def main() -> None:
                 per_drive["noop_dev"] = 0.5 * ((targets[:, :-1] - P_0).pow(2) / surp_v.clamp(min=1e-6)).sum((-1, -2))
         loss_pg = torch.zeros((), device=dev)
         adv_t, critic_loss, critic_info = None, None, {}
-        log_ratio_max = None
+        log_ratio_max = ent_masked_v = None
         r_swap = None
         if swap and per_drive and len(per_drive) == len(drives):  # C-TeC's learner: rewards for the PPO below
             r_swap = sum(norms[k].scale(v.float()) for k, v in per_drive.items())  # (B, n_tr)
@@ -499,10 +502,15 @@ def main() -> None:
             critic_loss = torch.stack(losses).mean() if losses else None
             adv_d = adv_t.to(dev)
             lg_new = logits[:, :n_tr].float().masked_fill(mask_t[:, :n_tr], -1e9)
-            lp_new = torch.log_softmax(lg_new, -1).gather(2, acts_t[:, :n_tr, None])[..., 0]
+            lp_all = torch.log_softmax(lg_new, -1)
+            lp_new = lp_all.gather(2, acts_t[:, :n_tr, None])[..., 0]
             ch = chose[:, :n_tr]
             loss_pg = ppo_policy_loss(lp_new, logp_old[:, :n_tr], adv_d, ch, a.ppo_eps, a.dual_clip)
+            ent_masked = -(lp_all.exp() * lp_all).sum(-1).mean()
+            if a.entropy_w:
+                loss_pg = loss_pg - a.entropy_w * ent_masked
             with torch.no_grad():
+                ent_masked_v = round(float(ent_masked), 4)
                 lr_ = (lp_new - logp_old[:, :n_tr])[ch > 0]
                 log_ratio_max = float(lr_.abs().max()) if lr_.numel() else 0.0
         pr = torch.stack([participation_ratio(out["mid"][b]) for b in range(B)]).mean()
@@ -532,7 +540,7 @@ def main() -> None:
             loss_pg_v, loss_pred_v, pr_v = float(loss_pg), float(loss_pred), float(pr)
             loss_cl_v = None if loss_cl is None else float(loss_cl)
         out = h = logits = P_a = targets = loss = loss_pg = loss_h = loss_cl = loss_pred = critic_loss = pr = None
-        lp_new = lg_new = p_ = q_ = qf = losses = l_ = None
+        lp_new = lp_all = ent_masked = lg_new = p_ = q_ = qf = losses = l_ = None
         energy.trace, energy.trace_signed = {}, {}
         e_aux, e_kl = energy.aux_loss(), energy.kl_loss()
         forced_share = energy.forced_share()
@@ -589,7 +597,7 @@ def main() -> None:
                "gn_enc": round(gn_enc, 3), "col_loss": round(float(col_loss), 5),
                "merger_loss": round(float(merger_loss), 4), **{k: round(v, 4) for k, v in enc_stats.items()},
                "tokens_pr": round(participation_ratio_np(Zs.reshape(-1, Zs.shape[-1])[:4096].float()), 2),
-               "entropy": round(ent_v, 4),
+               "entropy": round(ent_v, 4), "entropy_masked": ent_masked_v,
                "actions": np.bincount(acts_t.reshape(-1).cpu().numpy(), minlength=spec.n_actions).tolist(),
                "energy_forced": round(forced_share, 5),
                "energy_aux": None if e_aux is None else round(float(e_aux), 4),

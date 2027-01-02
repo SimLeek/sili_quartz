@@ -8,7 +8,8 @@ Our agent (examples/craftax_agent.py), each arm one change from the full agent (
   full_lecun, full_zero (zero init); without one reward drive: no_energy_drive, no_episodic, no_progress,
   no_noop_dev; without the health dual: no_health; without the decoder's energy effects: no_decoder_energy;
   without Twitch: no_twitch; C-TeC's reward in place of the energy drive: ctec_drive_lecun, ctec_drive_zero;
-  and that with the decoder's energy and health dual off: ctec_drive_no_energy.
+  and that with the decoder's energy and health dual off: ctec_drive_no_energy; with PPO's usual entropy
+  bonus, which our learner lacks: entropy_bonus (2027-01-01).
 Controls (examples/craftax_ctec.py), never trained on the game's reward: ctec (as published), ctec_columns
 (its critic as heads on its own GRU), frozen_target (frozen-target novelty, i.e. RND), uniform_policy (every action equally likely, CPU only).
 
@@ -55,6 +56,7 @@ AGENT = {
     "ctec_drive_lecun": f"--init lecun --reward {CTEC_ONLY}",
     "ctec_drive_zero": f"--init zero --reward {CTEC_ONLY}",
     "ctec_drive_no_energy": f"--init lecun --reward {CTEC_ONLY} --no-decoder-energy --w-health 0",
+    "entropy_bonus": "--init lecun --entropy-w 0.01",
 }
 PLUS_COLS = {
     "cols": "",
