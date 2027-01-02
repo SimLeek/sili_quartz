@@ -6,3 +6,8 @@ __pycache__/
 runs/
 *.pt
 docs/results/data/
+
+# game ROMs and emulator save states: the user's own copies, never committed
+*.gb
+*.gbc
+*.state

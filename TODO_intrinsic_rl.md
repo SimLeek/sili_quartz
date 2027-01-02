@@ -667,6 +667,11 @@ as much about the world as possible (often the same as becoming as competent as 
   (evaluation only) and next-frame prediction vs a random policy and a no-energy control.
 - Thoughts (short trained thoughts) are not in the current setup; restore from
   `history/examples/gamescaling_{actor,trainer}_2026-12-20.py` if wanted.
+- **Twitch fatigue never recovered without frustration (fixed 2026-12-22, user: a bug):** `Twitch.end_decision`
+  scaled every column's drive by the frustration gate, so with no frustration a tired column sat at the
+  shut-off threshold for good and was blocked on about half the decisions (noise), 4-5 of the 17 Craftax
+  actions per decision. Now a column below 0 recharges at the base drive whatever the gate; only the charge
+  toward a twitch is gated. The Minecraft runs with Twitch (ENL33*, FX*, TRAP_*) had the same behaviour.
 - **Fold Twitch into the main energy (user, 2026-12-20):** a few runs to find how much of
   `sili_quartz/rl/twitch.py` can move into the model's own energy. Extend energy to the action output
   (the action head's columns as an energy site, like the other sites), and credit every forced fire as

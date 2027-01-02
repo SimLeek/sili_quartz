@@ -165,7 +165,7 @@ def main() -> None:
     for name, ck in todo:
         try:
             if ck is None:
-                enc, unit, mm, info = ColumnEncoder(EncoderSpec(), "random", seed=1, energy=False), True, None, {}
+                enc, unit, mm, info = ColumnEncoder(EncoderSpec(), "lecun", seed=1, energy=False), True, None, {}
             else:
                 enc, unit, mm, info = load(ck)
             enc = enc.to(a.device).eval()

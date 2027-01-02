@@ -66,7 +66,7 @@ def test_energy_fires_a_zero_init_encoder_and_gradients_flow():
 
 def test_random_init_loss_and_stats():
     s = EncoderSpec()
-    enc = ColumnEncoder(s, "random", energy=True)
+    enc = ColumnEncoder(s, "lecun", energy=True)
     loss, stats = column_loss(enc, moving_squares(2, 5, s.frame, np.random.default_rng(1), "cpu"))
     assert torch.isfinite(loss)
     assert set(stats) == {f"col{i}{k}" for i in range(s.depth // s.chunk + 1) for k in ("_vs_copy", "_w_vs_copy")}
@@ -122,7 +122,7 @@ def _energy_grads(enc, clips, params, paired: bool):
 def test_paired_backward_matches_two_backwards():
     s = EncoderSpec()
     torch.manual_seed(0)
-    enc = ColumnEncoder(s, "random", seed=0, energy=True)
+    enc = ColumnEncoder(s, "lecun", seed=0, energy=True)
     clips = torch.rand(2, 4, 3, s.frame, s.frame) * 2 - 1
     for _ in range(3):  # let the states and setpoints move off rest
         column_loss(enc, clips)
@@ -171,7 +171,7 @@ def test_old_gpu_paths_match_transformers_versions():
     clips = (torch.rand(2, 4, 3, s.frame, s.frame) * 2 - 1).double()
     outs = []
     for attention, patch_embed in (("per_image", "conv"), ("one_call", "linear")):
-        enc = ColumnEncoder(s, "random", seed=3, energy=False, attention=attention, patch_embed=patch_embed).double()
+        enc = ColumnEncoder(s, "lecun", seed=3, energy=False, attention=attention, patch_embed=patch_embed).double()
         merged, cols = enc(clips)
         (merged.pow(2).sum() + sum(c.pow(2).sum() for c in cols)).backward()
         outs.append((merged.detach(), [c.detach() for c in cols], enc.model.blocks[0].attn.qkv.weight.grad.clone(),
@@ -187,7 +187,7 @@ def test_old_gpu_paths_match_transformers_versions():
 
 def test_mlp_columns_average_the_hidden_units_after_energy():
     s = EncoderSpec()
-    enc = ColumnEncoder(s, "random", seed=3, energy=True, input_member=True, column_from="mlp")
+    enc = ColumnEncoder(s, "lecun", seed=3, energy=True, input_member=True, column_from="mlp")
     seen = []
     hooks = [blk.mlp.act_fn.register_forward_hook(lambda _m, _a, out: seen.append(out))
              for blk in enc.model.blocks]
@@ -212,7 +212,7 @@ def test_mlp_columns_average_the_hidden_units_after_energy():
 @pytest.mark.parametrize("target", ["copy", "predict"])
 def test_energy_target_drives_each_mlp_neuron_toward_its_values_input(target, column_from):
     s = EncoderSpec()
-    enc = ColumnEncoder(s, "random", seed=3, energy=True, input_member=True, column_from=column_from,
+    enc = ColumnEncoder(s, "lecun", seed=3, energy=True, input_member=True, column_from=column_from,
                         energy_target=target)
     clips = torch.rand(1, 3, 3, s.frame, s.frame)  # pixels in [0, 1]
     enc(clips)

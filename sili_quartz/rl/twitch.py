@@ -12,7 +12,8 @@ once through `ScanEnergy.apply`, so `energy_scan`'s dynamics, thresholds and dos
     c = e (1 - decay) + drive + noise,   e <- c - cost * use
 
 - e >= 2: **fire**, the next decision presses the key once (one sub-step, about a 0.5 s twitch), e = 0;
-- e <= -2: **shut off**, the next decision cannot press it (a brief release); e is held at -2 and recharges.
+- e <= -2: **shut off**, the next decision cannot press it (a brief release); e is held at -2 and recharges
+  (below 0 at the base drive, gated or not; only the charge above 0 toward a twitch is gated).
 
 The site's dose (`ScanEnergy._dose_values`: cost = site cost, drive = cost * mean * drive_mult, decay =
 drive / decay_div, noise) is per second here and multiplied by each decision's dt (noise by sqrt(dt)). The
@@ -113,10 +114,20 @@ class Twitch:
         """used: column -> share of the decision's key slots holding it. Steps the site once over dt seconds;
         returns (columns that fire next decision, columns shut off for it). charge False: drive_mult 0 this
         decision (twitching gated off); scale: drive_mult otherwise (a frustration burst's level, the LC
-        tonic scale). Use still tires held keys either way."""
-        self.site.drive_mult = max(0.0, scale) if charge else 0.0
+        tonic scale). Use still tires held keys either way, and a tired column (energy below 0) recharges at
+        the base drive whatever the gate: the gate scales only the charge toward a twitch. (Gating every
+        column's drive left a tired column at the shut-off threshold for good while not frustrated, blocked
+        on about half the decisions by the noise: 4-5 of 17 Craftax actions per decision, 2026-12-22.)"""
+        gate = max(0.0, scale) if charge else 0.0
+        self.site.drive_mult = 1.0
         drive, cost, decay, expl = self.energy._dose_values(self.site)
-        self.energy.doses[0] = torch.tensor([drive * dt, cost * dt, decay * dt, expl * math.sqrt(max(dt, 0.0))])
+        self.site.drive_mult = gate
+        n = len(self.cols)
+        e0 = self.energy.states[0]
+        tired_now = (e0 < 0).float() if e0 is not None else torch.zeros(n)
+        mult = tired_now + (1.0 - tired_now) * gate  # per column: the base drive while recharging, else gated
+        self.energy.doses[0] = torch.stack([drive * dt * mult, torch.full((n,), cost * dt), decay * dt * mult,
+                                            torch.full((n,), expl * math.sqrt(max(dt, 0.0)))])
         x = torch.zeros(1, 1, len(self.cols))
         for k, u in used.items():
             x[0, 0, k] = float(u)

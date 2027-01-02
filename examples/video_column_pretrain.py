@@ -1,6 +1,6 @@
-"""Train a small zero- or random-init Qwen3.5 vision tower by column-average next-frame prediction.
+"""Train a small zero- or LeCun-init Qwen3.5 vision tower by column-average next-frame prediction.
 
-    python examples/video_column_pretrain.py --out RUN.jsonl --init zero|random [--no-energy]
+    python examples/video_column_pretrain.py --out RUN.jsonl --init zero|lecun [--no-energy]
         [--data ~/datasets/ucf101/prep_64_10fps --split 1 | --synthetic] [--steps N] [--seconds S]
         [--batch 4] [--length 6] [--lr 3e-4] [--seed 0] [--save RUN.pt] [--silent]
 
@@ -115,7 +115,7 @@ def prediction_panels(clips, keep, spec: EncoderSpec, regions: list[int], aspect
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--init", choices=("zero", "random"), required=True)
+    ap.add_argument("--init", choices=("zero", "lecun"), required=True)
     ap.add_argument("--no-energy", action="store_true")
     ap.add_argument("--dose", type=float, default=0.33)
     ap.add_argument("--stagger", action="store_true", help="energy states start uniform in [0, 2)")

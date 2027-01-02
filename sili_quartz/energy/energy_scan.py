@@ -396,6 +396,9 @@ class ScanEnergy:
         # trace_sites: record, per call, the share of each position's neurons that energy
         # forced to fire or shut off (batch 1), in trace[site] (T,); None = off
         self.trace_sites: set[int] | None = None
+        # trace_rows: also trace calls with several batch rows; trace[site] is then (T, B), one column per row
+        # (e.g. one per world when a batch steps several independent worlds)
+        self.trace_rows = False
         self.trace: dict[int, Tensor] = {}
         # trace_mode "setpoint" also keeps the signed gap, mean(energy - setpoint) per position: above 0 =
         # the site's neurons spend less than they charge (underactive, "groggy"), below 0 = overactive
@@ -533,7 +536,8 @@ class ScanEnergy:
                 recompute = True
             gen = torch.Generator(device=h.device).manual_seed(self.step_seed * 1000 + i)
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32, generator=gen)
-        tracing = self.trace_sites is not None and i in self.trace_sites and b == 1 and not one_step
+        tracing = (self.trace_sites is not None and i in self.trace_sites and (b == 1 or self.trace_rows)
+                   and not one_step)
         grad_on = torch.is_grad_enabled() and x.requires_grad
         want_aux = self.reactivity > 0 and grad_on
         want_wake = self.wake_gradient > 0 and grad_on and self.effects
@@ -638,10 +642,14 @@ class ScanEnergy:
             if self.trace_mode == "setpoint":
                 # energy after the token's activity cost, before the fire / shut-off reset
                 e_after = c - dose[1] * (x.detach().float() / site.scale).abs()
-                self.trace[i] = (e_after - self.setpoint).abs().mean(-1)
-                self.trace_signed[i] = (e_after - self.setpoint).mean(-1)
+                gap = (e_after - self.setpoint).reshape(t, b, n)
+                self.trace[i], self.trace_signed[i] = gap.abs().mean(-1), gap.mean(-1)
+                if b == 1:  # (T,), as before trace_rows
+                    self.trace_signed[i] = self.trace_signed[i][:, 0]
             else:
-                self.trace[i] = hit.float().mean(-1).detach()
+                self.trace[i] = hit.float().reshape(t, b, n).mean(-1).detach()
+            if b == 1:
+                self.trace[i] = self.trace[i][:, 0]
         out = out.reshape(t, b, n).transpose(0, 1)
         return out[:, 0] if one_step else out
 
